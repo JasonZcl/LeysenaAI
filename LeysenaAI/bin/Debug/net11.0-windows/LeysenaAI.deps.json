@@ -1,0 +1,23 @@
+{
+  "runtimeTarget": {
+    "name": ".NETCoreApp,Version=v11.0",
+    "signature": ""
+  },
+  "compilationOptions": {},
+  "targets": {
+    ".NETCoreApp,Version=v11.0": {
+      "LeysenaAI/1.0.0": {
+        "runtime": {
+          "LeysenaAI.dll": {}
+        }
+      }
+    }
+  },
+  "libraries": {
+    "LeysenaAI/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    }
+  }
+}

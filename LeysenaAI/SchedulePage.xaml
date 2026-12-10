@@ -1,0 +1,143 @@
+<UserControl x:Class="LeysenaAI.SchedulePage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:LeysenaAI">
+    <Grid MaxWidth="1050" Margin="31,31,31,25">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <DockPanel Margin="0,0,0,20">
+            <Button DockPanel.Dock="Right" Style="{StaticResource AccentButton}" Click="New_Click" Height="39" VerticalAlignment="Center"
+                    AutomationProperties.Name="新建定时任务">
+                <StackPanel Orientation="Horizontal">
+                    <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconAdd}" Width="17" Height="17" Margin="0,0,5,0" />
+                    <TextBlock Text="新建定时任务" />
+                </StackPanel>
+            </Button>
+            <StackPanel>
+                <TextBlock Text="定时任务" FontSize="30" FontWeight="Bold" />
+                <TextBlock Text="按 Windows 本机时间执行。最小化后也会继续运行。" Style="{StaticResource MutedText}" Margin="0,6,0,0" />
+            </StackPanel>
+        </DockPanel>
+
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="260" />
+                <ColumnDefinition Width="14" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <Border Background="White" BorderBrush="{StaticResource DividerBrush}" BorderThickness="1" Padding="8" CornerRadius="14">
+                <DockPanel>
+                    <TextBlock DockPanel.Dock="Top" Text="执行计划" FontWeight="SemiBold" Margin="9,6,0,7" />
+                    <Grid>
+                        <TextBlock Text="暂无定时计划" HorizontalAlignment="Center" Margin="0,24,0,0"
+                                   VerticalAlignment="Top">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock" BasedOn="{StaticResource MutedText}">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Automation.HasJobs}" Value="True"><Setter Property="Visibility" Value="Collapsed" /></DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                        <ListBox x:Name="JobList" ItemsSource="{Binding Automation.Jobs}" SelectedItem="{Binding Automation.SelectedJob, Mode=TwoWay}"
+                                 ItemContainerStyle="{StaticResource SelectableRow}" BorderThickness="0" Background="Transparent"
+                                 AutomationProperties.Name="执行计划">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate DataType="{x:Type local:ScheduledJob}">
+                                    <DockPanel>
+                                        <Border DockPanel.Dock="Left" Width="35" Height="35" CornerRadius="9" Background="#F0E9FC" Margin="0,0,8,0">
+                                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconSchedule}"
+                                                            Foreground="{StaticResource AccentBrush}" Width="18" Height="18" />
+                                        </Border>
+                                        <StackPanel>
+                                            <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                            <TextBlock Foreground="{StaticResource MutedBrush}" FontSize="11" Margin="0,4,0,0">
+                                                <Run Text="{Binding RepeatLabel, Mode=OneWay}" /><Run Text=" · " /><Run Text="{Binding StatusLabel, Mode=OneWay}" />
+                                            </TextBlock>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </Grid>
+                </DockPanel>
+            </Border>
+
+            <Grid Grid.Column="2">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Border Background="#F1EAFD" BorderBrush="#E4D8F6" BorderThickness="1" CornerRadius="14" Padding="15,13" Margin="0,0,0,13"
+                        Visibility="{Binding Automation.HasSelection, Converter={StaticResource VisibilityOf}}">
+                    <StackPanel DataContext="{Binding Automation.SelectedJob}">
+                        <TextBlock Text="{Binding Name}" FontSize="18" FontWeight="Bold" TextWrapping="Wrap" />
+                        <TextBlock Text="{Binding NextLabel}" Foreground="{StaticResource AccentBrush}" FontSize="13" Margin="0,5,0,0" />
+                        <TextBlock Text="{Binding Prompt}" Style="{StaticResource MutedText}" TextTrimming="CharacterEllipsis" TextWrapping="Wrap"
+                                   MaxHeight="49" Margin="0,6,0,10" />
+                        <WrapPanel>
+                            <Button Style="{StaticResource AccentButton}" Click="Run_Click" Content="立即运行" Margin="0,0,5,0"
+                                    IsEnabled="{Binding DataContext.IsIdle, RelativeSource={RelativeSource AncestorType=UserControl}}" />
+                            <Button Style="{StaticResource ButtonBase}" Click="Edit_Click" Content="编辑" Margin="0,0,4,0" />
+                            <Button Click="Toggle_Click" Margin="0,0,4,0">
+                                <Button.Style>
+                                    <Style TargetType="Button" BasedOn="{StaticResource ButtonBase}">
+                                        <Setter Property="Content" Value="启用" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding Enabled}" Value="True"><Setter Property="Content" Value="暂停" /></DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Button.Style>
+                            </Button>
+                            <Button Style="{StaticResource ButtonBase}" Click="Remove_Click" Content="移除计划" Foreground="#923B50" />
+                        </WrapPanel>
+                    </StackPanel>
+                </Border>
+
+                <Border Grid.Row="1" Background="White" BorderBrush="{StaticResource DividerBrush}" BorderThickness="1" CornerRadius="14" Padding="13,12">
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Top" Text="运行记录" Style="{StaticResource SectionTitle}" Margin="2,0,0,10" />
+                        <Grid>
+                            <TextBlock Text="任务运行后，点击此处的记录查看会话与成果。" TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}" Margin="2,8,0,0">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding Automation.HasRuns}" Value="True"><Setter Property="Visibility" Value="Collapsed" /></DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                <ItemsControl ItemsSource="{Binding Automation.RecentRuns}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate DataType="{x:Type local:ScheduledRun}">
+                                            <Border Background="#FAF8FD" BorderBrush="{StaticResource DividerBrush}" BorderThickness="1" CornerRadius="9"
+                                                    Padding="9,7" Margin="0,0,0,6">
+                                                <DockPanel>
+                                                    <Button DockPanel.Dock="Right" Style="{StaticResource ButtonBase}" Content="打开会话" Click="OpenRun_Click"
+                                                            VerticalAlignment="Center" Visibility="{Binding CanOpen, Converter={StaticResource VisibilityOf}}" />
+                                                    <StackPanel>
+                                                        <TextBlock FontWeight="SemiBold" TextTrimming="CharacterEllipsis">
+                                                            <Run Text="{Binding JobName, Mode=OneWay}" /><Run Text="  ·  " />
+                                                            <Run Text="{Binding StatusLabel, Mode=OneWay}" Foreground="{StaticResource AccentBrush}" />
+                                                        </TextBlock>
+                                                        <TextBlock Text="{Binding StartedLabel}" Foreground="{StaticResource MutedBrush}" FontSize="11" Margin="0,3,0,0" />
+                                                        <TextBlock Text="{Binding Notice}" Style="{StaticResource FeedbackText}" Margin="0,4,0,0" />
+                                                    </StackPanel>
+                                                </DockPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
+                        </Grid>
+                    </DockPanel>
+                </Border>
+            </Grid>
+        </Grid>
+        <TextBlock Grid.Row="2" Text="{Binding Automation.Notice}" Style="{StaticResource FeedbackText}" AutomationProperties.LiveSetting="Polite" />
+    </Grid>
+</UserControl>

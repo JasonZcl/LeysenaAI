@@ -1,0 +1,185 @@
+<Window x:Class="LeysenaAI.ModelSettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:LeysenaAI"
+        Title="模型中心 · LeysenaAI" Icon="/LeysenaAI;component/Assets/LeysenaAI.ico" Width="940" Height="730" MinWidth="766" MinHeight="550"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" UseLayoutRounding="True"
+        FontFamily="{StaticResource UiFont}" Background="{StaticResource CanvasBrush}" Foreground="{StaticResource TextBrush}">
+    <Window.Resources>
+        <Style TargetType="TextBox" BasedOn="{StaticResource TextField}" />
+        <Style TargetType="PasswordBox" BasedOn="{StaticResource PasswordField}" />
+        <Style TargetType="ComboBox" BasedOn="{StaticResource SelectField}" />
+        <Style x:Key="OutlinedAction" TargetType="Button" BasedOn="{StaticResource ButtonBase}">
+            <Setter Property="Background" Value="#FAF7FF" />
+            <Setter Property="BorderBrush" Value="#E2D8F0" />
+            <Setter Property="Foreground" Value="{StaticResource AccentBrush}" />
+        </Style>
+    </Window.Resources>
+
+    <Grid Background="{StaticResource CanvasBrush}">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="239" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <Border BorderBrush="#2D314B" BorderThickness="0,0,1,0" Background="{StaticResource SidebarBrush}" Padding="19,24,19,16">
+            <DockPanel LastChildFill="True">
+                <StackPanel DockPanel.Dock="Top">
+                    <StackPanel Orientation="Horizontal">
+                        <Image Source="/LeysenaAI;component/Assets/LeysenaAI.png" Width="44" Height="44" Margin="0,0,9,0" />
+                        <TextBlock Text="模型中心" Foreground="White" FontWeight="Bold" FontSize="21" VerticalAlignment="Center" />
+                    </StackPanel>
+                    <Button Style="{StaticResource AccentButton}" Content="+  添加模型" Click="Add_Click" Height="37" Margin="0,22,0,16" />
+                    <TextBlock Text="已配置的模型" Foreground="{StaticResource SidebarMutedBrush}" Margin="4,0,0,8" FontWeight="SemiBold" />
+                </StackPanel>
+                <Grid>
+                    <TextBlock x:Name="EmptyProfiles" Text="添加模型后，可在输入框中切换。" Foreground="{StaticResource SidebarMutedBrush}"
+                               TextWrapping="Wrap" Margin="4,8,4,0" VerticalAlignment="Top" />
+                    <ListBox x:Name="ProfilesBox" SelectionChanged="Profile_Changed" Background="Transparent" BorderThickness="0"
+                             AutomationProperties.Name="已配置的模型" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem">
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                <Setter Property="Margin" Value="0,0,0,5" />
+                                <Setter Property="Padding" Value="9,8" />
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="ListBoxItem">
+                                            <Border x:Name="ItemSurface" Background="Transparent" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                                                <ContentPresenter />
+                                            </Border>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="ItemSurface" Property="Background" Value="#2A2D49" />
+                                                </Trigger>
+                                                <Trigger Property="IsSelected" Value="True">
+                                                    <Setter TargetName="ItemSurface" Property="Background" Value="#39385A" />
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate DataType="{x:Type local:ModelSettings}">
+                                <StackPanel>
+                                    <TextBlock Text="{Binding Label}" Foreground="White" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Text="{Binding ConnectionHint}" Foreground="{StaticResource SidebarMutedBrush}" FontSize="11"
+                                               TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Margin="0,4,0,0" />
+                                </StackPanel>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </Grid>
+            </DockPanel>
+        </Border>
+
+        <Grid Grid.Column="1">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Margin="28,22,28,18">
+                    <Border CornerRadius="16" BorderBrush="#E4D8F5" BorderThickness="1" Padding="17,13">
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                <GradientStop Color="#F0E8FE" Offset="0" />
+                                <GradientStop Color="#EDEEFF" Offset="1" />
+                            </LinearGradientBrush>
+                        </Border.Background>
+                        <DockPanel>
+                            <Border DockPanel.Dock="Left" Width="44" Height="44" CornerRadius="12" Background="#FFFFFF" Margin="0,0,12,0">
+                                <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconModel}" Foreground="{StaticResource AccentBrush}"
+                                                Width="23" Height="23" />
+                            </Border>
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock x:Name="EditorTitle" FontSize="23" FontWeight="Bold" />
+                                <TextBlock Text="配置用于对话和定时任务的模型连接。" Style="{StaticResource MutedText}" FontSize="12" Margin="0,4,0,0" />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                    <Border Background="White" BorderBrush="{StaticResource DividerBrush}" BorderThickness="1" CornerRadius="15" Padding="19,0,19,16" Margin="0,13,0,0">
+                        <StackPanel x:Name="Editor">
+                            <TextBlock Text="服务商" Style="{StaticResource FieldLabel}" />
+                            <ComboBox x:Name="PresetBox" SelectionChanged="Preset_Changed" DisplayMemberPath="Name" AutomationProperties.Name="服务商" />
+                            <TextBlock x:Name="ProtocolHint" Style="{StaticResource MutedText}" FontSize="12" Margin="1,5,0,0" />
+                            <StackPanel x:Name="CustomProtocol" Visibility="Collapsed">
+                                <TextBlock Text="接口协议" Style="{StaticResource FieldLabel}" />
+                                <ComboBox x:Name="ProtocolBox" SelectionChanged="Endpoint_Changed" AutomationProperties.Name="接口协议">
+                                    <ComboBoxItem Content="OpenAI Chat Completions" Tag="{x:Static local:ModelProvider.Compatible}" />
+                                    <ComboBoxItem Content="OpenAI Responses" Tag="{x:Static local:ModelProvider.OpenAI}" />
+                                    <ComboBoxItem Content="Anthropic Messages" Tag="{x:Static local:ModelProvider.Claude}" />
+                                    <ComboBoxItem Content="Gemini GenerateContent" Tag="{x:Static local:ModelProvider.Gemini}" />
+                                </ComboBox>
+                            </StackPanel>
+
+                            <TextBlock Text="API 基础地址" Style="{StaticResource FieldLabel}" />
+                            <TextBox x:Name="AddressBox" AutomationProperties.Name="API 基础地址" MaxLength="1024" TextChanged="Endpoint_Changed" />
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="3*" />
+                                    <ColumnDefinition Width="2*" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Margin="0,0,13,0">
+                                    <TextBlock Text="模型 ID" Style="{StaticResource FieldLabel}" />
+                                    <DockPanel>
+                                        <Button x:Name="FetchModelsButton" DockPanel.Dock="Right" Style="{StaticResource OutlinedAction}"
+                                                Content="拉取模型" Click="FindModels_Click" MinWidth="77" Margin="7,0,0,0" />
+                                        <ComboBox x:Name="ModelBox" IsEditable="True" IsTextSearchEnabled="True" AutomationProperties.Name="模型 ID"
+                                                  Tag="可直接输入模型 ID，或点击「拉取模型」。" />
+                                    </DockPanel>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock Text="显示名称（选填）" Style="{StaticResource FieldLabel}" />
+                                    <TextBox x:Name="NameBox" AutomationProperties.Name="显示名称" MaxLength="64" />
+                                </StackPanel>
+                            </Grid>
+
+                            <DockPanel Margin="1,7,0,0" MinHeight="25">
+                                <Button x:Name="CatalogActionButton" DockPanel.Dock="Right" Style="{StaticResource ButtonBase}"
+                                        Content="打开官网目录" Click="CatalogAction_Click" Foreground="{StaticResource AccentBrush}" Padding="6,4" />
+                                <ProgressBar x:Name="CatalogProgress" DockPanel.Dock="Left" Width="36" Height="4" Margin="0,0,8,0"
+                                             VerticalAlignment="Center" Foreground="{StaticResource AccentBrush}" Visibility="Collapsed"
+                                             AutomationProperties.Name="模型目录加载进度" />
+                                <TextBlock x:Name="CatalogHint" Style="{StaticResource MutedText}" FontSize="12" VerticalAlignment="Center"
+                                           AutomationProperties.LiveSetting="Polite" />
+                            </DockPanel>
+                            <Border Background="{StaticResource DividerBrush}" Height="1" Margin="0,10,0,0" />
+
+                            <TextBlock Text="API 密钥" Style="{StaticResource FieldLabel}" />
+                            <PasswordBox x:Name="KeyBox" AutomationProperties.Name="API 密钥" MaxLength="4096"
+                                         PasswordChanged="Key_Changed" />
+                            <TextBlock x:Name="KeyHint" Style="{StaticResource MutedText}" FontSize="12" Margin="1,6,0,0" />
+                            <CheckBox x:Name="RememberKeyBox" Content="使用 Windows 加密并记住此密钥" Foreground="{StaticResource TextBrush}"
+                                      Margin="0,10,0,0" VerticalContentAlignment="Center" />
+                        </StackPanel>
+                    </Border>
+                    <TextBlock Text="发送对话或任务时，相关上下文和资料会发给当前选中的模型服务。"
+                               Style="{StaticResource MutedText}" FontSize="12" Margin="2,11,0,0" />
+                </StackPanel>
+            </ScrollViewer>
+
+            <Border Grid.Row="1" Background="#FDFCFF" BorderBrush="{StaticResource DividerBrush}" BorderThickness="0,1,0,0" Padding="21,11,21,14">
+                <StackPanel>
+                    <TextBlock x:Name="StatusLine" Visibility="Collapsed" TextWrapping="Wrap" FontSize="12"
+                               Margin="0,0,0,10" AutomationProperties.LiveSetting="Polite" />
+                    <DockPanel LastChildFill="False">
+                        <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                            <Button x:Name="RemoveButton" Content="移除配置" Style="{StaticResource ButtonBase}" Click="Remove_Click"
+                                    Foreground="#99384B" Visibility="Collapsed" Margin="0,0,4,0" />
+                            <Button x:Name="TestButton" Content="测试连接" Style="{StaticResource OutlinedAction}" Click="Test_Click" />
+                        </StackPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button Style="{StaticResource ButtonBase}" IsCancel="True" Content="关闭" Margin="0,0,4,0" />
+                            <Button x:Name="SaveButton" Style="{StaticResource OutlinedAction}" Click="Save_Click" Content="保存" MinWidth="67" Margin="0,0,7,0" />
+                            <Button x:Name="SaveAndUseButton" Style="{StaticResource AccentButton}" Click="SaveAndUse_Click" Content="保存并使用" MinWidth="104" />
+                        </StackPanel>
+                    </DockPanel>
+                </StackPanel>
+            </Border>
+        </Grid>
+    </Grid>
+</Window>
