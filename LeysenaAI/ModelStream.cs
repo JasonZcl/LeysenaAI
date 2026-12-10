@@ -1,0 +1,182 @@
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
+
+namespace LeysenaAI;
+
+internal static class ModelStream
+{
+    private const int ReplyLimit = 120_000;
+    private const int EventLimit = 2_000_000;
+
+    private readonly record struct Chunk(string? Text = null, bool Complete = false, bool Refusal = false);
+
+    public static async Task<string> ReadAsync(Stream stream, ModelProvider provider, bool artifact,
+        Action<string> update, CancellationToken cancellationToken, string key)
+    {
+        var result = new StringBuilder();
+        var complete = false;
+        var refusal = false;
+        await foreach (var data in ReadEventsAsync(stream, cancellationToken))
+        {
+            if (data == "[DONE]")
+            {
+                complete |= provider == ModelProvider.Compatible;
+                break;
+            }
+
+            using var json = JsonDocument.Parse(data);
+            var root = json.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                throw new JsonException();
+            if (Property(root, "error").ValueKind is JsonValueKind.Object or JsonValueKind.String || Text(root, "type") == "error")
+                throw new AssistantException(ModelClient.ServiceErrorDetails(root, key) ??
+                    "模型服务报告请求失败，请检查模型配置或稍后重试。");
+
+            var chunk = provider switch
+            {
+                ModelProvider.OpenAI => ReadResponses(root),
+                ModelProvider.Claude => ReadClaude(root),
+                ModelProvider.Gemini => ReadGemini(root),
+                _ => ReadCompletions(root)
+            };
+            refusal |= chunk.Refusal;
+            if (chunk.Text is { Length: > 0 } delta)
+            {
+                if (result.Length + delta.Length > ReplyLimit)
+                    throw new AssistantException("回复超过工作台可显示的长度，请缩小任务范围。");
+                result.Append(delta);
+                update(delta);
+            }
+
+            if (chunk.Complete)
+            {
+                complete = true;
+                break;
+            }
+        }
+
+        if (!complete)
+            throw new AssistantException("模型连接在回复完成前断开，请重试。");
+        if (refusal && artifact)
+            throw new AssistantException("模型没有生成可保存的任务文档。");
+
+        var text = result.ToString().Trim();
+        return text.Length > 0 ? text : throw new AssistantException("模型返回了空回复，请检查模型是否支持文本生成。");
+    }
+
+    private static Chunk ReadResponses(JsonElement root) => Text(root, "type") switch
+    {
+        "response.output_text.delta" => new Chunk(Text(root, "delta")),
+        "response.refusal.delta" => new Chunk(Text(root, "delta"), Refusal: true),
+        "response.completed" => new Chunk(Complete: true),
+        "response.incomplete" => throw LengthLimit(),
+        "response.failed" => throw new AssistantException("模型未能完成回复，请重试或检查模型配置。"),
+        _ => default
+    };
+
+    private static Chunk ReadCompletions(JsonElement root)
+    {
+        var choice = FirstItem(root, "choices");
+        var delta = Property(choice, "delta");
+        var stop = Text(choice, "finish_reason");
+        if (stop == "length")
+            throw LengthLimit();
+        if (stop is "content_filter" or "tool_calls" or "function_call" or "error")
+            throw NoText();
+
+        var refusal = Text(delta, "refusal");
+        var content = Property(delta, "content");
+        var text = content.ValueKind == JsonValueKind.Array
+            ? string.Concat(content.EnumerateArray().Where(part => Text(part, "type") == "text").Select(part => Text(part, "text")))
+            : Text(delta, "content");
+        return new Chunk(text ?? refusal, stop == "stop", !string.IsNullOrEmpty(refusal));
+    }
+
+    private static Chunk ReadClaude(JsonElement root)
+    {
+        var delta = Property(root, "delta");
+        switch (Text(root, "type"))
+        {
+            case "content_block_delta" when Text(delta, "type") == "text_delta":
+                return new Chunk(Text(delta, "text"));
+            case "content_block_start" when Text(Property(root, "content_block"), "type") == "text":
+                return new Chunk(Text(Property(root, "content_block"), "text"));
+            case "message_stop":
+                return new Chunk(Complete: true);
+            case "message_delta":
+                return Text(delta, "stop_reason") switch
+                {
+                    "max_tokens" or "model_context_window_exceeded" => throw LengthLimit(),
+                    "tool_use" or "pause_turn" => throw NoText(),
+                    "refusal" => new Chunk(Refusal: true),
+                    _ => default
+                };
+            default:
+                return default;
+        }
+    }
+
+    private static Chunk ReadGemini(JsonElement root)
+    {
+        if (Text(Property(root, "promptFeedback"), "blockReason") is { Length: > 0 } reason &&
+            reason != "BLOCK_REASON_UNSPECIFIED")
+            throw NoText();
+
+        var candidate = FirstItem(root, "candidates");
+        var finish = Text(candidate, "finishReason");
+        if (finish == "MAX_TOKENS")
+            throw LengthLimit();
+        if (finish is not (null or "STOP" or "FINISH_REASON_UNSPECIFIED"))
+            throw NoText();
+
+        var parts = Property(Property(candidate, "content"), "parts");
+        var text = parts.ValueKind == JsonValueKind.Array
+            ? string.Concat(parts.EnumerateArray().Where(part => Property(part, "thought").ValueKind != JsonValueKind.True)
+                .Select(part => Text(part, "text")))
+            : null;
+        return new Chunk(text, finish == "STOP");
+    }
+
+    private static async IAsyncEnumerable<string> ReadEventsAsync(Stream stream,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        var data = new StringBuilder();
+        while (await reader.ReadLineAsync(cancellationToken) is { } line)
+        {
+            if (line.StartsWith("data:", StringComparison.Ordinal))
+            {
+                if (data.Length + line.Length > EventLimit)
+                    throw new AssistantException("模型返回的数据块超过可读取的大小。");
+                data.AppendLine(line[5..].TrimStart(' '));
+            }
+            else if (line.Length == 0 && data.Length > 0)
+            {
+                var packet = data.ToString().Trim();
+                data.Clear();
+                if (packet.Length > 0)
+                    yield return packet;
+            }
+        }
+    }
+
+    private static AssistantException LengthLimit() => new("回复达到模型的长度限制，请缩短输入或重试。");
+    private static AssistantException NoText() => new("模型未返回完整的文本回复，请检查模型或调整输入。");
+
+    private static JsonElement FirstItem(JsonElement element, string key)
+    {
+        var value = Property(element, key);
+        return value.ValueKind == JsonValueKind.Array && value.GetArrayLength() > 0 ? value[0] : default;
+    }
+
+    internal static JsonElement Property(JsonElement element, string key) =>
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(key, out var value) ? value : default;
+
+    internal static string? Text(JsonElement element, string key)
+    {
+        var value = Property(element, key);
+        return value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+    }
+}

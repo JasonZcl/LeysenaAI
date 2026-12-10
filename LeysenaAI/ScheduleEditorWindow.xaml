@@ -1,0 +1,103 @@
+<Window x:Class="LeysenaAI.ScheduleEditorWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:LeysenaAI"
+        Icon="/LeysenaAI;component/Assets/LeysenaAI.ico" Width="722" Height="764" MinWidth="628" MinHeight="526"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" UseLayoutRounding="True"
+        FontFamily="{StaticResource UiFont}" Background="{StaticResource CanvasBrush}" Foreground="{StaticResource TextBrush}">
+    <Grid Background="{StaticResource CanvasBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Margin="24,19,24,20">
+                <Border Background="#EFE8FD" BorderBrush="#E4D8F4" BorderThickness="1" CornerRadius="14" Padding="14,11" Margin="0,0,12,11">
+                    <DockPanel>
+                        <Border DockPanel.Dock="Left" Background="#FCFAFF" Width="42" Height="42" CornerRadius="10" Margin="0,0,10,0">
+                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconSchedule}" Foreground="{StaticResource AccentBrush}"
+                                            Width="21" Height="21" />
+                        </Border>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="{Binding Title, RelativeSource={RelativeSource AncestorType=Window}}" FontSize="22" FontWeight="Bold" />
+                            <TextBlock Text="选择时间、模型和任务需要参考的资料。" Style="{StaticResource MutedText}" FontSize="12" Margin="0,3,0,0" />
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+
+                <TextBlock Text="任务名称" Style="{StaticResource FieldLabel}" />
+                <TextBox x:Name="NameBox" Style="{StaticResource TextField}" AutomationProperties.Name="任务名称" MaxLength="80" />
+
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Margin="0,0,10,0">
+                        <TextBlock Text="重复频率" Style="{StaticResource FieldLabel}" />
+                        <ComboBox x:Name="FrequencyBox" Style="{StaticResource SelectField}" AutomationProperties.Name="重复频率">
+                            <ComboBoxItem Content="单次" Tag="{x:Static local:ScheduleFrequency.Once}" />
+                            <ComboBoxItem Content="每天" Tag="{x:Static local:ScheduleFrequency.Daily}" />
+                            <ComboBoxItem Content="工作日" Tag="{x:Static local:ScheduleFrequency.Weekdays}" />
+                            <ComboBoxItem Content="每周" Tag="{x:Static local:ScheduleFrequency.Weekly}" />
+                        </ComboBox>
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Margin="0,0,10,0">
+                        <TextBlock Text="起始日期" Style="{StaticResource FieldLabel}" />
+                        <Border Background="#FCFBFE" BorderBrush="#E0D8ED" BorderThickness="1" CornerRadius="8" Height="41" Padding="6,0">
+                            <DatePicker x:Name="DateBox" VerticalAlignment="Center" AutomationProperties.Name="起始日期" />
+                        </Border>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2">
+                        <TextBlock Text="执行时间（24 小时制）" Style="{StaticResource FieldLabel}" />
+                        <TextBox x:Name="TimeBox" Style="{StaticResource TextField}" AutomationProperties.Name="执行时间" MaxLength="5" />
+                    </StackPanel>
+                </Grid>
+
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Margin="0,0,10,0">
+                        <TextBlock Text="执行模型" Style="{StaticResource FieldLabel}" />
+                        <ComboBox x:Name="ModelBox" Style="{StaticResource SelectField}" DisplayMemberPath="Label" AutomationProperties.Name="执行模型" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1">
+                        <TextBlock Text="文档类型" Style="{StaticResource FieldLabel}" />
+                        <ComboBox x:Name="WorkflowBox" Style="{StaticResource SelectField}" AutomationProperties.Name="文档类型">
+                            <ComboBoxItem Content="工作文档" Tag="{x:Static local:WorkflowKind.Document}" />
+                            <ComboBoxItem Content="会议纪要" Tag="{x:Static local:WorkflowKind.Meeting}" />
+                            <ComboBoxItem Content="资料摘要" Tag="{x:Static local:WorkflowKind.Summary}" />
+                            <ComboBoxItem Content="工作周报" Tag="{x:Static local:WorkflowKind.Weekly}" />
+                        </ComboBox>
+                    </StackPanel>
+                </Grid>
+
+                <TextBlock Text="任务指令" Style="{StaticResource FieldLabel}" />
+                <TextBox x:Name="PromptBox" Style="{StaticResource TextField}" AcceptsReturn="True" TextWrapping="Wrap" Height="104"
+                         VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto" MaxLength="16000" AutomationProperties.Name="任务指令" />
+                <TextBlock Text="引用资料（可选，最多四份）" Style="{StaticResource FieldLabel}" />
+                <Border x:Name="DocumentsSurface" Background="White" BorderBrush="{StaticResource DividerBrush}" BorderThickness="1" CornerRadius="9" Padding="4">
+                    <ListBox x:Name="DocumentsBox" SelectionMode="Multiple" DisplayMemberPath="Name" ItemContainerStyle="{StaticResource SelectableRow}"
+                             MaxHeight="112" BorderThickness="0" Background="Transparent" AutomationProperties.Name="引用资料"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled" />
+                </Border>
+                <TextBlock x:Name="DocumentsHint" Style="{StaticResource FeedbackText}" />
+                <CheckBox x:Name="EnabledBox" Content="启用定时运行" Margin="0,13,0,0" VerticalContentAlignment="Center" />
+            </StackPanel>
+        </ScrollViewer>
+
+        <Border Grid.Row="1" Background="#FFF" BorderBrush="{StaticResource DividerBrush}" BorderThickness="0,1,0,0" Padding="20,11,20,12">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Style="{StaticResource ButtonBase}" IsCancel="True" Content="取消" MinWidth="66" Margin="0,0,7,0" />
+                    <Button Style="{StaticResource AccentButton}" Click="Save_Click" Content="保存计划" MinWidth="92" />
+                </StackPanel>
+                <TextBlock x:Name="ErrorText" Foreground="#98364C" TextWrapping="Wrap" Margin="0,0,10,0" VerticalAlignment="Center"
+                           AutomationProperties.LiveSetting="Polite" />
+            </DockPanel>
+        </Border>
+    </Grid>
+</Window>

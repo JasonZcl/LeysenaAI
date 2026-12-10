@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="ClaudeCodeTabState">
+    <option name="tabSessions">
+      <map>
+        <entry key="0">
+          <value>
+            <TabSessionState>
+              <option name="projectPath" value="E:\Jason\MyGit\LeysenaAI" />
+              <option name="provider" value="codex" />
+              <option name="sessionId" value="01a24437-6dc9-7e81-afd4-ea97ead621fd" />
+              <option name="cwd" value="E:\Jason\MyGit\LeysenaAI" />
+              <option name="model" value="gpt-6.2-sol" />
+              <option name="permissionMode" value="bypassPermissions" />
+              <option name="claudeSupplierId" value="4b4c17ce-f4a0-46de-be89-3f10b77a0a0e" />
+              <option name="codexSupplierId" value="__codex_cli_login__" />
+              <option name="ompApprovalMode" value="" />
+              <option name="reviewTargetId" value="28cded0e-74d7-46e5-8fe1-04d2c2f97778" />
+            </TabSessionState>
+          </value>
+        </entry>
+      </map>
+    </option>
+  </component>
+</project>
