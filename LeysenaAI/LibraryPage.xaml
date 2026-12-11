@@ -28,14 +28,14 @@
                 <ColumnDefinition Width="14" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
-            <Border Background="White" BorderBrush="{StaticResource DividerBrush}" BorderThickness="1" Padding="8" CornerRadius="14">
+            <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" Padding="8" CornerRadius="14">
                 <DockPanel>
                     <Grid DockPanel.Dock="Top" Margin="2,2,2,8">
                         <TextBox x:Name="LibrarySearchBox" Style="{StaticResource TextField}" Text="{Binding Library.Query, UpdateSourceTrigger=PropertyChanged}"
                                  AutomationProperties.Name="搜索资料" Padding="31,8,9,8" MaxLength="120" />
-                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconSearch}" Foreground="{StaticResource SubtleBrush}"
+                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconSearch}" Foreground="{DynamicResource SubtleBrush}"
                                         Width="16" Height="16" HorizontalAlignment="Left" Margin="10,0,0,0" />
-                        <TextBlock Text="搜索标题或正文" Margin="32,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{StaticResource SubtleBrush}">
+                        <TextBlock Text="搜索标题或正文" Margin="32,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{DynamicResource SubtleBrush}">
                             <TextBlock.Style>
                                 <Style TargetType="TextBlock">
                                     <Setter Property="Visibility" Value="Collapsed" />
@@ -53,13 +53,13 @@
                         <ListBox.ItemTemplate>
                             <DataTemplate DataType="{x:Type local:LibraryDocument}">
                                 <DockPanel>
-                                    <Border DockPanel.Dock="Left" Width="34" Height="35" CornerRadius="8" Background="#F0E9FC" Margin="0,0,8,0">
-                                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconFile}" Foreground="{StaticResource AccentBrush}"
+                                    <Border DockPanel.Dock="Left" Width="34" Height="35" CornerRadius="8" Background="{DynamicResource AccentLightBrush}" Margin="0,0,8,0">
+                                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconFile}" Foreground="{DynamicResource AccentBrush}"
                                                         Width="17" Height="17" />
                                     </Border>
                                     <StackPanel VerticalAlignment="Center">
                                         <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
-                                        <TextBlock Foreground="{StaticResource MutedBrush}" FontSize="11" Margin="0,3,0,0">
+                                        <TextBlock Foreground="{DynamicResource MutedBrush}" FontSize="11" Margin="0,3,0,0">
                                             <Run Text="{Binding Format, Mode=OneWay}" /><Run Text="  ·  " />
                                             <Run Text="{Binding ImportedAt, Mode=OneWay, StringFormat={}{0:MM-dd HH:mm}}" />
                                         </TextBlock>
@@ -71,7 +71,7 @@
                 </DockPanel>
             </Border>
 
-            <Border Grid.Column="2" Background="White" BorderBrush="{StaticResource DividerBrush}" BorderThickness="1" CornerRadius="14">
+            <Border Grid.Column="2" Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" CornerRadius="14">
                 <Grid>
                     <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Margin="20">
                         <StackPanel.Style>
@@ -81,47 +81,28 @@
                                 </Style.Triggers>
                             </Style>
                         </StackPanel.Style>
-                        <Border Width="48" Height="48" CornerRadius="13" Background="{StaticResource AccentLightBrush}" Margin="0,0,0,12">
-                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconArchive}" Foreground="{StaticResource AccentBrush}"
+                        <Border Width="48" Height="48" CornerRadius="13" Background="{DynamicResource AccentLightBrush}" Margin="0,0,0,12">
+                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconArchive}" Foreground="{DynamicResource AccentBrush}"
                                             Width="24" Height="24" />
                         </Border>
                         <TextBlock Text="{Binding Library.EmptyText}" Style="{StaticResource SectionTitle}" HorizontalAlignment="Center" />
-                        <TextBlock Text="支持 TXT、Markdown 和 CSV。" Style="{StaticResource MutedText}" HorizontalAlignment="Center" Margin="0,6,0,0" />
+                        <TextBlock Text="支持 Word（.docx）、PDF、TXT、Markdown 和 CSV。" Style="{StaticResource MutedText}"
+                                   TextAlignment="Center" HorizontalAlignment="Center" Margin="0,6,0,0" />
                     </StackPanel>
                     <DockPanel Visibility="{Binding Library.HasSelection, Converter={StaticResource VisibilityOf}}">
-                        <Border DockPanel.Dock="Top" BorderBrush="{StaticResource DividerBrush}" BorderThickness="0,0,0,1" Padding="13,9">
+                        <Border DockPanel.Dock="Top" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,0,0,1" Padding="13,9">
                             <DockPanel>
                                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                                    <Button Style="{StaticResource ButtonBase}" Click="Remove_Click" Content="移除" Foreground="#96364D" Margin="0,0,4,0" />
+                                    <Button Style="{StaticResource ButtonBase}" Click="Remove_Click" Content="移除" Foreground="{DynamicResource ErrorBrush}" Margin="0,0,4,0" />
                                     <Button Style="{StaticResource AccentButton}" Click="Reference_Click" Content="引用到对话" />
                                 </StackPanel>
                                 <TextBlock Text="{Binding Library.Selected.Name}" FontWeight="SemiBold" FontSize="14" VerticalAlignment="Center"
                                            TextTrimming="CharacterEllipsis" Margin="0,0,8,0" />
                             </DockPanel>
                         </Border>
-                        <ScrollViewer x:Name="PreviewScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
-                                      DataContext="{Binding Library.Selected}">
-                            <Grid Margin="19,17,16,18">
-                                <local:MarkdownText Markdown="{Binding Text, FallbackValue=''}" FontSize="15" TextWrapping="Wrap">
-                                    <local:MarkdownText.Style>
-                                        <Style TargetType="local:MarkdownText">
-                                            <Setter Property="Visibility" Value="Collapsed" />
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding Format}" Value="MD"><Setter Property="Visibility" Value="Visible" /></DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </local:MarkdownText.Style>
-                                </local:MarkdownText>
-                                <TextBlock Text="{Binding Text}" TextWrapping="Wrap" FontSize="14" LineHeight="24">
-                                    <TextBlock.Style>
-                                        <Style TargetType="TextBlock">
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding Format}" Value="MD"><Setter Property="Visibility" Value="Collapsed" /></DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </TextBlock.Style>
-                                </TextBlock>
-                            </Grid>
+                        <ScrollViewer x:Name="PreviewScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <ContentPresenter Content="{Binding Library.Selected}" ContentTemplate="{StaticResource LibraryDocumentPreview}"
+                                              Margin="19,17,16,18" />
                         </ScrollViewer>
                     </DockPanel>
                 </Grid>

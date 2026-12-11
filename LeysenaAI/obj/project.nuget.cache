@@ -1,8 +1,12 @@
 {
   "version": 2,
-  "dgSpecHash": "GUQ5lEG63PE=",
+  "dgSpecHash": "hAqh0alUV+s=",
   "success": true,
   "projectFilePath": "E:\\Jason\\MyGit\\LeysenaAI\\LeysenaAI\\LeysenaAI.csproj",
-  "expectedPackageFiles": [],
+  "expectedPackageFiles": [
+    "C:\\Users\\adm\\.nuget\\packages\\documentformat.openxml\\3.5.1\\documentformat.openxml.3.5.1.nupkg.sha512",
+    "C:\\Users\\adm\\.nuget\\packages\\documentformat.openxml.framework\\3.5.1\\documentformat.openxml.framework.3.5.1.nupkg.sha512",
+    "C:\\Users\\adm\\.nuget\\packages\\pdfpig\\0.1.16\\pdfpig.0.1.16.nupkg.sha512"
+  ],
   "logs": []
 }

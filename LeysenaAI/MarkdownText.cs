@@ -25,17 +25,23 @@ public sealed partial class MarkdownText : TextBlock
     private void Render()
     {
         Inlines.Clear();
-        if (string.IsNullOrEmpty(Markdown))
+        if (!string.IsNullOrEmpty(Markdown))
+            RenderInlines(Inlines, Markdown, State == ReplyState.Running, FontSize, FontWeight);
+    }
+
+    internal static void RenderInlines(InlineCollection inlines, string text, bool plain, double fontSize, FontWeight fontWeight)
+    {
+        if (text.Length == 0)
             return;
-        if (State == ReplyState.Running)
+        if (plain)
         {
-            Inlines.Add(new Run(Markdown));
+            inlines.Add(new Run(text));
             return;
         }
 
         var codeBlock = false;
         var separator = false;
-        foreach (var rawLine in Markdown.ReplaceLineEndings("\n").Split('\n'))
+        foreach (var rawLine in text.ReplaceLineEndings("\n").Split('\n'))
         {
             var line = rawLine.TrimEnd();
             if (line.TrimStart().StartsWith("```", StringComparison.Ordinal))
@@ -45,38 +51,38 @@ public sealed partial class MarkdownText : TextBlock
             }
 
             if (separator)
-                Inlines.Add(new LineBreak());
+                inlines.Add(new LineBreak());
             separator = true;
 
             if (codeBlock)
             {
-                Inlines.Add(new Run(rawLine) { FontFamily = CodeFont, FontSize = 13 });
+                inlines.Add(new Run(rawLine) { FontFamily = CodeFont, FontSize = 13 });
                 continue;
             }
 
-            var heading = Heading().Match(line);
+            var heading = ReadHeading(line);
             if (heading.Success)
             {
                 var level = heading.Groups[1].Length;
-                AddInline(heading.Groups[2].Value, level == 1 ? 23 : level == 2 ? 18 : 16, FontWeights.SemiBold);
+                AddInline(inlines, heading.Groups[2].Value, level == 1 ? 23 : level == 2 ? 18 : 16, FontWeights.SemiBold);
                 continue;
             }
 
             var trimmed = line.TrimStart();
             if (trimmed.StartsWith("- ") || trimmed.StartsWith("* ") || trimmed.StartsWith("+ "))
                 line = line[..(line.Length - trimmed.Length)] + "•  " + trimmed[2..];
-            AddInline(line, FontSize, FontWeight);
+            AddInline(inlines, line, fontSize, fontWeight);
         }
     }
 
-    private void AddInline(string line, double size, FontWeight weight)
+    private static void AddInline(InlineCollection inlines, string line, double size, FontWeight weight)
     {
         var offset = 0;
         foreach (Match match in InlineFormatting().Matches(line))
         {
             AddRun(line[offset..match.Index], weight);
             if (match.Value[0] == '`')
-                Inlines.Add(new Run(match.Value[1..^1]) { FontFamily = CodeFont, FontSize = Math.Max(13, size - 1) });
+                inlines.Add(new Run(match.Value[1..^1]) { FontFamily = CodeFont, FontSize = Math.Max(13, size - 1) });
             else
                 AddRun(match.Value[2..^2], FontWeights.Bold);
             offset = match.Index + match.Length;
@@ -86,9 +92,21 @@ public sealed partial class MarkdownText : TextBlock
         void AddRun(string value, FontWeight runWeight)
         {
             if (value.Length > 0)
-                Inlines.Add(new Run(value) { FontSize = size, FontWeight = runWeight });
+                inlines.Add(new Run(value) { FontSize = size, FontWeight = runWeight });
         }
     }
+
+    internal static string[]? ReadTableCells(string line)
+    {
+        var trimmed = line.Trim();
+        return trimmed.Length > 2 && trimmed[0] == '|' && trimmed[^1] == '|'
+            ? trimmed[1..^1].Split('|', StringSplitOptions.TrimEntries) : null;
+    }
+
+    internal static bool IsTableSeparator(string[]? cells, int count) =>
+        cells?.Length == count && cells.All(cell => cell.Trim(':') is { Length: >= 3 } dashes && dashes.All(ch => ch == '-'));
+
+    internal static Match ReadHeading(string line) => Heading().Match(line);
 
     [GeneratedRegex("^(#{1,6})[ \t]+(.+)$")]
     private static partial Regex Heading();

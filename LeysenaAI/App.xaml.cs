@@ -3,8 +3,31 @@ using System.Windows;
 
 namespace LeysenaAI;
 
+internal enum Appearance { Standard, Dark }
+
 public partial class App : Application
 {
+    private Appearance? _appearance;
+
+    internal void ApplyAppearance(Appearance appearance)
+    {
+        if (_appearance == appearance)
+            return;
+
+        var dictionaries = Resources.MergedDictionaries;
+        var previous = dictionaries.First(dictionary =>
+            dictionary.Source?.OriginalString.EndsWith("Palette.xaml", StringComparison.Ordinal) == true);
+        var paletteFile = appearance == Appearance.Dark ? "DarkPalette.xaml" : "StandardPalette.xaml";
+        dictionaries[dictionaries.IndexOf(previous)] = new ResourceDictionary
+        {
+            Source = new Uri($"/LeysenaAI;component/{paletteFile}", UriKind.Relative)
+        };
+#pragma warning disable WPF0001
+        ThemeMode = appearance == Appearance.Dark ? System.Windows.ThemeMode.Dark : System.Windows.ThemeMode.Light;
+#pragma warning restore WPF0001
+        _appearance = appearance;
+    }
+
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);

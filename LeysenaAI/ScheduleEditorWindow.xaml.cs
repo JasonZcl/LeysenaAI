@@ -8,6 +8,8 @@ public partial class ScheduleEditorWindow : Window
 {
     private readonly WorkspaceSession _workspace;
     private readonly Guid _jobId;
+    private readonly ModelSettings? _selectedVariant;
+    private readonly ModelSelection? _selection;
 
     internal ScheduleEditorWindow(WorkspaceSession workspace, ScheduledJob? job)
     {
@@ -19,14 +21,23 @@ public partial class ScheduleEditorWindow : Window
         NameBox.Text = job?.Name ?? "";
         DateBox.SelectedDate = job?.FirstDate.ToDateTime(TimeOnly.MinValue) ?? initial.Date;
         TimeBox.Text = (job?.Time ?? TimeOnly.FromDateTime(initial)).ToString("HH:mm", CultureInfo.InvariantCulture);
+        IntervalBox.Text = (job?.IntervalMinutes ?? 5).ToString(CultureInfo.InvariantCulture);
         FrequencyBox.SelectedIndex = (int)(job?.Frequency ?? ScheduleFrequency.Once);
         WorkflowBox.SelectedIndex = (int)(job?.Workflow ?? WorkflowKind.Document);
         PromptBox.Text = job?.Prompt ?? "";
         EnabledBox.IsChecked = job?.Enabled ?? true;
 
-        ModelBox.ItemsSource = workspace.ConfiguredModels;
-        ModelBox.SelectedItem = workspace.ConfiguredModels.FirstOrDefault(model => model.Id == (job?.ModelId ?? workspace.Settings.Id))
-            ?? (job == null ? workspace.ConfiguredModels.FirstOrDefault(model => model.IsAvailable) : null);
+        var modelId = job?.ModelId ?? workspace.Settings.Id;
+        _selection = job == null ? workspace.CurrentModelSelection : job.ModelSelection;
+        var models = workspace.ConfiguredModels.Where(model => model.IsValid).ToList();
+        if (_selection != null && workspace.ResolveModel(modelId, _selection) is { IsValid: true } variant)
+        {
+            _selectedVariant = variant;
+            models.Insert(0, variant);
+        }
+        ModelBox.ItemsSource = models;
+        ModelBox.SelectedItem = _selectedVariant ?? models.FirstOrDefault(model => model.Id == modelId)
+            ?? (job == null ? models.FirstOrDefault(model => model.IsAvailable) : null);
 
         DocumentsBox.ItemsSource = workspace.Library.Documents;
         if (job != null)
@@ -42,6 +53,13 @@ public partial class ScheduleEditorWindow : Window
         }
         else if (job != null && DocumentsBox.SelectedItems.Count != job.DocumentIds.Count)
             DocumentsHint.Text = "有引用资料已移除，可为计划选择新的资料。";
+    }
+
+    private void Frequency_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (IntervalOptions != null)
+            IntervalOptions.Visibility = FrequencyBox.SelectedItem is ComboBoxItem { Tag: ScheduleFrequency.Interval }
+                ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void Save_Click(object sender, RoutedEventArgs e)
@@ -62,35 +80,49 @@ public partial class ScheduleEditorWindow : Window
             ShowError("请选择执行模型。可在模型中心添加连接。", ModelBox);
             return;
         }
-        if (string.IsNullOrWhiteSpace(PromptBox.Text))
+        var prompt = PromptBox.Text.Trim();
+        if (prompt.Length == 0)
         {
             ShowError("请说明到点后要生成的文档。", PromptBox);
             return;
         }
-        if (DocumentsBox.SelectedItems.Count > TextAttachments.MaxCount)
+        var references = DocumentsBox.SelectedItems.OfType<LibraryDocument>().ToArray();
+        var referenceIssue = TextAttachments.GetRequestLimitIssue(references.Length,
+            prompt.Length + references.Sum(document => (long)document.Text.Length));
+        if (referenceIssue != null)
         {
-            ShowError($"每条计划最多引用 {TextAttachments.MaxCount} 份资料。", DocumentsBox);
+            ShowError(referenceIssue, DocumentsBox);
             return;
         }
 
         var frequency = FrequencyBox.SelectedItem is ComboBoxItem { Tag: ScheduleFrequency repeat } ? repeat : ScheduleFrequency.Once;
+        var minutes = 5;
+        if (frequency == ScheduleFrequency.Interval &&
+            (!int.TryParse(IntervalBox.Text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out minutes) || minutes <= 0))
+        {
+            ShowError("请填写正整数分钟数。", IntervalBox);
+            return;
+        }
         var workflow = WorkflowBox.SelectedItem is ComboBoxItem { Tag: WorkflowKind kind } ? kind : WorkflowKind.Document;
         var job = new ScheduledJob
         {
             Id = _jobId,
             Name = NameBox.Text.Trim(),
-            Prompt = PromptBox.Text.Trim(),
+            Prompt = prompt,
             ModelId = model.Id,
+            ModelSelection = ReferenceEquals(model, _selectedVariant) ? _selection : null,
             Workflow = workflow,
             Frequency = frequency,
+            IntervalMinutes = minutes,
             FirstDate = DateOnly.FromDateTime(date),
             Time = time,
-            DocumentIds = DocumentsBox.SelectedItems.OfType<LibraryDocument>().Select(document => document.Id).ToArray(),
+            DocumentIds = references.Select(document => document.Id).ToArray(),
             Enabled = EnabledBox.IsChecked == true
         };
 
         var existing = _workspace.Automation.Jobs.FirstOrDefault(item => item.Id == _jobId);
-        var sameTime = existing != null && existing.FirstDate == job.FirstDate && existing.Time == time && existing.Frequency == frequency;
+        var sameTime = existing != null && existing.FirstDate == job.FirstDate && existing.Time == time &&
+            existing.Frequency == frequency && existing.IntervalMinutes == minutes;
         var next = sameTime && existing!.NextRunAt is { } oldRun ? oldRun : ScheduleTime.NextAfter(job, DateTimeOffset.UtcNow);
         if (job.Enabled && next == null)
         {

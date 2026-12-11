@@ -3,8 +3,8 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:LeysenaAI"
         Title="LeysenaAI" Icon="/LeysenaAI;component/Assets/LeysenaAI.ico" Width="1320" Height="850" MinWidth="980" MinHeight="640"
-        FontFamily="{StaticResource UiFont}" Foreground="{StaticResource TextBrush}"
-        Background="{StaticResource CanvasBrush}" WindowStartupLocation="CenterScreen"
+        FontFamily="{StaticResource UiFont}" Foreground="{DynamicResource TextBrush}"
+        Background="{DynamicResource CanvasBrush}" WindowStartupLocation="CenterScreen"
         WindowStyle="None" ResizeMode="CanResize" UseLayoutRounding="True"
         TextOptions.TextFormattingMode="Display" PreviewKeyDown="Window_PreviewKeyDown">
     <WindowChrome.WindowChrome>
@@ -13,7 +13,7 @@
 
     <Window.Resources>
         <Style x:Key="PlainAction" TargetType="Button" BasedOn="{StaticResource ButtonBase}">
-            <Setter Property="Foreground" Value="{StaticResource MutedBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
             <Setter Property="Padding" Value="7,4" />
         </Style>
         <Style x:Key="HideEmptyText" TargetType="TextBlock">
@@ -21,11 +21,70 @@
                 <Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed" /></Trigger>
             </Style.Triggers>
         </Style>
+        <Style x:Key="SelectableMessage" TargetType="{x:Type TextBoxBase}">
+            <Setter Property="IsReadOnly" Value="True" />
+            <Setter Property="IsUndoEnabled" Value="False" />
+            <Setter Property="FontSize" Value="15" />
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+            <Setter Property="SelectionBrush" Value="{DynamicResource AccentBrush}" />
+            <Setter Property="IsInactiveSelectionHighlightEnabled" Value="True" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type TextBoxBase}">
+                        <Border Background="Transparent">
+                            <Decorator x:Name="PART_ContentHost" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="ContextMenu">
+                <Setter.Value>
+                    <ContextMenu>
+                        <MenuItem Header="复制选中文字" Command="ApplicationCommands.Copy"
+                                  CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                        <MenuItem Header="全选此条文字" Command="ApplicationCommands.SelectAll"
+                                  CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                    </ContextMenu>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="{x:Type local:MessageText}" BasedOn="{StaticResource SelectableMessage}">
+            <Style.Triggers>
+                <Trigger Property="ContentText" Value=""><Setter Property="Visibility" Value="Collapsed" /></Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="UserMessageText" TargetType="TextBox" BasedOn="{StaticResource SelectableMessage}">
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Style.Triggers>
+                <Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed" /></Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="MessageCopyAction" TargetType="Button" BasedOn="{StaticResource PlainAction}">
+            <Setter Property="Content" Value="复制" />
+            <Setter Property="AutomationProperties.Name" Value="复制整条消息" />
+            <Setter Property="ToolTip" Value="复制整条消息" />
+            <Setter Property="ContentTemplate">
+                <Setter.Value>
+                    <DataTemplate>
+                        <StackPanel Orientation="Horizontal">
+                            <ContentControl Style="{StaticResource Icon}" Width="14" Height="14" Content="{StaticResource IconCopy}" Margin="0,0,5,0" />
+                            <TextBlock Text="{Binding}" />
+                        </StackPanel>
+                    </DataTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding Text}" Value=""><Setter Property="Visibility" Value="Collapsed" /></DataTrigger>
+                <DataTrigger Binding="{Binding Tag, RelativeSource={RelativeSource Self}}" Value="True">
+                    <Setter Property="Content" Value="已复制" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
         <DataTemplate x:Key="AttachmentLabel">
-            <Border Background="#F1ECFA" CornerRadius="7" Padding="7,4" Margin="0,0,6,4">
+            <Border Background="{DynamicResource SecondarySurfaceBrush}" CornerRadius="7" Padding="7,4" Margin="0,0,6,4">
                 <StackPanel Orientation="Horizontal">
                     <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconFile}" Width="13" Height="13"
-                                    Foreground="{StaticResource AccentBrush}" Margin="0,0,5,0" />
+                                    Foreground="{DynamicResource AccentBrush}" Margin="0,0,5,0" />
                     <TextBlock Text="{Binding Name}" MaxWidth="195" TextTrimming="CharacterEllipsis" FontSize="12" />
                 </StackPanel>
             </Border>
@@ -43,39 +102,76 @@
                     <ContentControl.Style>
                         <Style TargetType="ContentControl" BasedOn="{StaticResource Icon}">
                             <Setter Property="Content" Value="{StaticResource IconClock}" />
-                            <Setter Property="Foreground" Value="{StaticResource SubtleBrush}" />
+                            <Setter Property="Foreground" Value="{DynamicResource SubtleBrush}" />
                             <Style.Triggers>
                                 <DataTrigger Binding="{Binding State}" Value="Running">
-                                    <Setter Property="Foreground" Value="{StaticResource AccentBrush}" />
+                                    <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
                                 </DataTrigger>
                                 <DataTrigger Binding="{Binding State}" Value="Complete">
                                     <Setter Property="Content" Value="{StaticResource IconTick}" />
-                                    <Setter Property="Foreground" Value="#267960" />
+                                    <Setter Property="Foreground" Value="{DynamicResource SuccessBrush}" />
                                 </DataTrigger>
                                 <DataTrigger Binding="{Binding State}" Value="Failed">
                                     <Setter Property="Content" Value="{StaticResource IconInfo}" />
-                                    <Setter Property="Foreground" Value="#A34147" />
+                                    <Setter Property="Foreground" Value="{DynamicResource ErrorBrush}" />
                                 </DataTrigger>
                             </Style.Triggers>
                         </Style>
                     </ContentControl.Style>
                 </ContentControl>
                 <TextBlock Grid.Column="1" Text="{Binding Label}" FontSize="13" />
-                <TextBlock Grid.Column="2" Text="{Binding StateLabel}" Foreground="{StaticResource MutedBrush}" FontSize="12" />
+                <TextBlock Grid.Column="2" Text="{Binding StateLabel}" Foreground="{DynamicResource MutedBrush}" FontSize="12" />
             </Grid>
         </DataTemplate>
 
         <DataTemplate x:Key="UserMessage" DataType="{x:Type local:ChatMessage}">
-            <Border Background="#EDE7FF" CornerRadius="15,15,4,15" Padding="17,13"
+            <Border Background="{DynamicResource AccentLightBrush}" CornerRadius="15,15,4,15" Padding="17,13"
                     HorizontalAlignment="Right" MaxWidth="660" Margin="76,0,0,18">
                 <StackPanel>
                     <ItemsControl ItemsSource="{Binding Attachments}" ItemsPanel="{StaticResource WrapItems}"
                                   ItemTemplate="{StaticResource AttachmentLabel}" />
-                    <TextBlock Style="{StaticResource HideEmptyText}" Text="{Binding Text}" TextWrapping="Wrap" FontSize="15" LineHeight="24" />
+                    <ItemsControl ItemsSource="{Binding Images}" ItemsPanel="{StaticResource WrapItems}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate DataType="{x:Type local:ImageAttachment}">
+                                <Border Background="{DynamicResource TintedSurfaceBrush}" BorderBrush="{DynamicResource AccentBorderBrush}" BorderThickness="1" CornerRadius="8"
+                                        Margin="0,0,6,5" Padding="4">
+                                    <Image Source="{Binding Preview}" Width="144" Height="92" Stretch="Uniform"
+                                           AutomationProperties.Name="{Binding Name}" />
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <TextBox Style="{StaticResource UserMessageText}" Text="{Binding Text, Mode=OneWay}" />
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,3,-7,-6">
+                        <Button Style="{StaticResource PlainAction}" Click="ScheduleFromMessage_Click" Content="设为定时任务"
+                                Visibility="{Binding CanCreateSchedule, Converter={StaticResource VisibilityOf}}" />
+                        <Button Style="{StaticResource MessageCopyAction}" Click="Copy_Click" />
+                    </StackPanel>
                 </StackPanel>
             </Border>
         </DataTemplate>
 
+        <DataTemplate x:Key="ScheduleMessage" DataType="{x:Type local:ChatMessage}">
+            <Border HorizontalAlignment="Left" Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}"
+                    BorderThickness="1" CornerRadius="12" Margin="0,0,0,22" Padding="13,11">
+                <DockPanel>
+                    <Border DockPanel.Dock="Left" Width="34" Height="34" CornerRadius="8"
+                            VerticalAlignment="Top" Background="{DynamicResource AccentLightBrush}" Margin="0,0,10,0">
+                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconSchedule}"
+                                        Foreground="{DynamicResource AccentBrush}" Width="19" Height="19" />
+                    </Border>
+                    <StackPanel>
+                        <local:MessageText ContentText="{Binding Text}" FontSize="14" />
+                        <WrapPanel Margin="-7,3,0,0">
+                            <Button Style="{StaticResource PlainAction}" Click="EditScheduledMessage_Click" Content="编辑计划"
+                                    Foreground="{DynamicResource AccentBrush}" />
+                            <Button Style="{StaticResource PlainAction}" Click="ChatRuns_Click" Content="运行记录"
+                                    Foreground="{DynamicResource AccentBrush}" />
+                        </WrapPanel>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+        </DataTemplate>
         <DataTemplate x:Key="AssistantMessage" DataType="{x:Type local:ChatMessage}">
             <Grid Margin="0,0,0,28">
                 <Grid.ColumnDefinitions>
@@ -86,10 +182,10 @@
                 <StackPanel Grid.Column="1">
                     <StackPanel Orientation="Horizontal" Margin="0,5,0,10">
                         <TextBlock Text="LeysenaAI" FontWeight="SemiBold" FontSize="14" />
-                        <TextBlock Text="{Binding DisplayModel}" Foreground="{StaticResource MutedBrush}" FontSize="12"
+                        <TextBlock Text="{Binding DisplayModel}" Foreground="{DynamicResource MutedBrush}" FontSize="12"
                                    Margin="10,1,0,0" TextTrimming="CharacterEllipsis" MaxWidth="235" />
                     </StackPanel>
-                    <Border Background="White" BorderBrush="{StaticResource DividerBrush}" BorderThickness="1"
+                    <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1"
                             CornerRadius="12" Padding="14,11" Margin="0,0,0,12">
                         <Border.Style>
                             <Style TargetType="Border">
@@ -105,10 +201,10 @@
                             <ItemsControl ItemsSource="{Binding Steps}" ItemTemplate="{StaticResource ExecutionStep}" />
                         </StackPanel>
                     </Border>
-                    <local:MarkdownText Markdown="{Binding Text}" State="{Binding State}" FontSize="15" TextWrapping="Wrap" />
-                    <TextBlock Text="{Binding Notice}" Style="{StaticResource HideEmptyText}" Foreground="{StaticResource MutedBrush}"
-                               TextWrapping="Wrap" Margin="0,4,0,0" FontSize="13" />
-                    <Border BorderBrush="#DED4F8" BorderThickness="1" CornerRadius="12" Background="#F4EFFF"
+                    <local:MessageText ContentText="{Binding Text}" State="{Binding State}" FormatMarkdown="True" />
+                    <local:MessageText ContentText="{Binding Notice}" Foreground="{DynamicResource MutedBrush}"
+                                       Margin="0,4,0,0" FontSize="13" />
+                    <Border BorderBrush="{DynamicResource AccentBorderBrush}" BorderThickness="1" CornerRadius="12" Background="{DynamicResource TintedSurfaceBrush}"
                             Padding="11,8" Margin="0,14,0,5">
                         <Border.Style>
                             <Style TargetType="Border">
@@ -121,36 +217,23 @@
                         </Border.Style>
                         <DockPanel LastChildFill="True">
                             <Button DockPanel.Dock="Right" Style="{StaticResource ButtonBase}" Click="Export_Click"
-                                    BorderBrush="#DED4F8" Background="White" Margin="12,0,0,0">
+                                    BorderBrush="{DynamicResource AccentBorderBrush}" Background="{DynamicResource SurfaceBrush}" Margin="12,0,0,0">
                                 <StackPanel Orientation="Horizontal">
                                     <ContentControl Style="{StaticResource Icon}" Width="15" Height="15" Content="{StaticResource IconDownload}"
-                                                    Foreground="{StaticResource AccentBrush}" Margin="0,0,6,0" />
+                                                    Foreground="{DynamicResource AccentBrush}" Margin="0,0,6,0" />
                                     <TextBlock Text="导出" />
                                 </StackPanel>
                             </Button>
                             <Button DockPanel.Dock="Right" Style="{StaticResource ButtonBase}" Click="SaveArtifactToLibrary_Click"
-                                    Content="存入资料库" Foreground="{StaticResource AccentBrush}" Margin="4,0,0,0" />
+                                    Content="存入资料库" Foreground="{DynamicResource AccentBrush}" Margin="4,0,0,0" />
                             <ContentControl DockPanel.Dock="Left" Style="{StaticResource Icon}" Content="{StaticResource IconFile}"
-                                            Foreground="{StaticResource AccentBrush}" Margin="0,0,9,0" />
+                                            Foreground="{DynamicResource AccentBrush}" Margin="0,0,9,0" />
                             <TextBlock Text="{Binding Artifact.FileName}" FontSize="13" FontWeight="SemiBold"
                                        VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
                         </DockPanel>
                     </Border>
                     <StackPanel Orientation="Horizontal" Margin="-7,5,0,0">
-                        <Button Click="Copy_Click">
-                            <Button.Style>
-                                <Style TargetType="Button" BasedOn="{StaticResource PlainAction}">
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding Text}" Value=""><Setter Property="Visibility" Value="Collapsed" /></DataTrigger>
-                                        <DataTrigger Binding="{Binding State}" Value="Running"><Setter Property="Visibility" Value="Collapsed" /></DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </Button.Style>
-                            <StackPanel Orientation="Horizontal">
-                                <ContentControl Style="{StaticResource Icon}" Width="14" Height="14" Content="{StaticResource IconCopy}" Margin="0,0,5,0" />
-                                <TextBlock Text="复制" />
-                            </StackPanel>
-                        </Button>
+                        <Button Style="{StaticResource MessageCopyAction}" Click="Copy_Click" />
                         <Button Style="{StaticResource PlainAction}" Content="重试" Click="Retry_Click"
                                 Visibility="{Binding CanRetry, Converter={StaticResource VisibilityOf}}"
                                 IsEnabled="{Binding DataContext.IsIdle, RelativeSource={RelativeSource AncestorType=Window}}" />
@@ -160,13 +243,13 @@
         </DataTemplate>
     </Window.Resources>
 
-    <Grid Background="{StaticResource CanvasBrush}">
+    <Grid Background="{DynamicResource CanvasBrush}">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="228" />
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
-        <Border Background="{StaticResource SidebarBrush}" BorderBrush="#352A4E" BorderThickness="0,0,1,0">
+        <Border Background="{DynamicResource SidebarBrush}" BorderBrush="{DynamicResource SidebarDividerBrush}" BorderThickness="0,0,1,0">
             <Grid Margin="16,0">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="76" />
@@ -180,8 +263,8 @@
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="5,0">
                         <Image Source="/LeysenaAI;component/Assets/LeysenaAI.png" Width="42" Height="42" />
                         <StackPanel Margin="11,0,0,0" VerticalAlignment="Center">
-                            <TextBlock Text="LeysenaAI" FontSize="21" FontWeight="Bold" Foreground="White" />
-                            <TextBlock Text="智能办公工作台" FontSize="11" Foreground="{StaticResource SidebarMutedBrush}" Margin="0,3,0,0" />
+                            <TextBlock Text="LeysenaAI" FontSize="21" FontWeight="Bold" Foreground="{DynamicResource TextBrush}" />
+                            <TextBlock Text="智能办公工作台" FontSize="11" Foreground="{DynamicResource SidebarMutedBrush}" Margin="0,3,0,0" />
                         </StackPanel>
                     </StackPanel>
                 </Grid>
@@ -233,15 +316,26 @@
 
                 <DockPanel Grid.Row="3" Margin="0,24,0,12">
                     <StackPanel DockPanel.Dock="Top">
-                        <Border Background="#2B2243" BorderBrush="#493B62" BorderThickness="1" CornerRadius="9" Padding="8,4" Margin="0,0,0,16">
+                        <Border Background="{DynamicResource SidebarFieldBrush}" BorderThickness="1" CornerRadius="9" Padding="8,4" Margin="0,0,0,16">
+                            <Border.Style>
+                                <Style TargetType="Border">
+                                    <Setter Property="BorderBrush" Value="{DynamicResource SidebarFieldBorderBrush}" />
+                                    <Style.Triggers>
+                                        <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                            <Setter Property="BorderBrush" Value="{DynamicResource FocusBorderBrush}" />
+                                        </Trigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Border.Style>
                             <DockPanel>
                                 <ContentControl DockPanel.Dock="Left" Style="{StaticResource Icon}" Content="{StaticResource IconSearch}"
-                                                Width="16" Height="16" Foreground="{StaticResource SidebarMutedBrush}" Margin="0,0,6,0" />
+                                                Width="16" Height="16" Foreground="{DynamicResource SidebarMutedBrush}" Margin="0,0,6,0" />
                                 <Grid Height="25">
-                                    <TextBox x:Name="HistorySearchBox" Text="{Binding HistoryQuery, UpdateSourceTrigger=PropertyChanged}" MaxLength="100"
+                                    <TextBox x:Name="HistorySearchBox" Style="{StaticResource InlineSearchField}"
+                                             Text="{Binding HistoryQuery, UpdateSourceTrigger=PropertyChanged}" MaxLength="100"
                                              AutomationProperties.Name="搜索会话" ToolTip="搜索会话 · Ctrl+F" VerticalContentAlignment="Center"
-                                             Foreground="#FFF9FF" CaretBrush="White" Background="Transparent" BorderThickness="0" Padding="0" />
-                                    <TextBlock Text="搜索会话" Foreground="{StaticResource SidebarMutedBrush}" FontSize="12"
+                                             Foreground="{DynamicResource SidebarTextBrush}" />
+                                    <TextBlock Text="搜索会话" Foreground="{DynamicResource SidebarMutedBrush}" FontSize="12"
                                                IsHitTestVisible="False" VerticalAlignment="Center">
                                         <TextBlock.Style>
                                             <Style TargetType="TextBlock">
@@ -256,10 +350,10 @@
                             </DockPanel>
                         </Border>
                         <TextBlock Text="最近会话" Margin="9,0,0,7" FontSize="12"
-                                   Foreground="{StaticResource SidebarMutedBrush}" FontWeight="SemiBold" />
+                                   Foreground="{DynamicResource SidebarMutedBrush}" FontWeight="SemiBold" />
                     </StackPanel>
                     <Grid>
-                        <TextBlock Text="{Binding HistoryEmptyText}" Margin="9,7,0,0" FontSize="12" Foreground="{StaticResource SidebarMutedBrush}">
+                        <TextBlock Text="{Binding HistoryEmptyText}" Margin="9,7,0,0" FontSize="12" Foreground="{DynamicResource SidebarMutedBrush}">
                             <TextBlock.Style>
                                 <Style TargetType="TextBlock">
                                     <Style.Triggers>
@@ -288,7 +382,25 @@
                 </DockPanel>
 
                 <StackPanel Grid.Row="4" Margin="0,0,0,13">
-                    <Border Height="1" Background="#413452" Margin="2,0,2,10" />
+                    <Border Height="1" Background="{DynamicResource SidebarDividerBrush}" Margin="2,0,2,10" />
+                    <Button x:Name="AppearanceButton" Style="{StaticResource SidebarButton}" Click="Appearance_Click"
+                            AutomationProperties.Name="外观" Height="37" AutomationProperties.HelpText="{Binding Text, ElementName=AppearanceLabel}">
+                        <Button.ContextMenu>
+                            <ContextMenu Placement="Top" AutomationProperties.Name="外观">
+                                <MenuItem Header="标准" Tag="{x:Static local:Appearance.Standard}" Click="SetAppearance_Click" IsCheckable="True" />
+                                <MenuItem Header="深色" Tag="{x:Static local:Appearance.Dark}" Click="SetAppearance_Click" IsCheckable="True" />
+                            </ContextMenu>
+                        </Button.ContextMenu>
+                        <DockPanel>
+                            <ContentControl DockPanel.Dock="Left" Style="{StaticResource Icon}" Content="{StaticResource IconAppearance}" Margin="0,0,10,0" />
+                            <ContentControl DockPanel.Dock="Right" Style="{StaticResource Icon}" Content="{StaticResource IconChevron}" Width="14" Height="14" />
+                            <TextBlock x:Name="AppearanceLabel" DockPanel.Dock="Right" VerticalAlignment="Center"
+                                       Margin="0,0,4,0" Foreground="{DynamicResource SidebarMutedBrush}" FontSize="12" />
+                            <TextBlock Text="外观" VerticalAlignment="Center" />
+                        </DockPanel>
+                    </Button>
+                    <TextBlock x:Name="AppearanceError" Text="暂时无法保存外观设置。" FontSize="12" Margin="8,3"
+                               Foreground="{DynamicResource SidebarMutedBrush}" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
                     <Button Style="{StaticResource SidebarButton}" Click="Settings_Click" AutomationProperties.Name="模型中心">
                         <DockPanel>
                             <ContentControl DockPanel.Dock="Left" Style="{StaticResource Icon}" Content="{StaticResource IconSettings}" Margin="0,0,10,0" />
@@ -301,14 +413,18 @@
         </Border>
 
         <Grid Grid.Column="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
             <Grid.RowDefinitions>
                 <RowDefinition Height="57" />
                 <RowDefinition Height="*" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <Border BorderBrush="{StaticResource DividerBrush}" BorderThickness="0,0,0,1"
-                    Background="#FCFBFE" MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
+            <Border Grid.ColumnSpan="2" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,0,0,1"
+                    Background="{DynamicResource FieldBrush}" MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
                 <DockPanel Margin="24,0,10,0" LastChildFill="True">
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                         <Button Style="{StaticResource ChromeButton}" Click="Minimize_Click" ToolTip="最小化" AutomationProperties.Name="最小化">
@@ -333,8 +449,8 @@
                                 <Style TargetType="Button" BasedOn="{StaticResource ChromeButton}">
                                     <Style.Triggers>
                                         <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter Property="Background" Value="#F9E2E8" />
-                                            <Setter Property="Foreground" Value="#A34147" />
+                                            <Setter Property="Background" Value="{DynamicResource ErrorSurfaceBrush}" />
+                                            <Setter Property="Foreground" Value="{DynamicResource ErrorBrush}" />
                                         </Trigger>
                                     </Style.Triggers>
                                 </Style>
@@ -342,6 +458,13 @@
                             <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconClose}" Width="16" Height="16" />
                         </Button>
                     </StackPanel>
+                    <Button x:Name="ChatRunsButton" DockPanel.Dock="Right" Style="{StaticResource ButtonBase}" Click="ChatRuns_Click"
+                            Visibility="Collapsed" ToolTip="查看当前会话的定时任务运行记录" Margin="0,0,12,0" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal">
+                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconClock}" Width="15" Height="15" Margin="0,0,6,0" />
+                            <TextBlock Text="运行记录" />
+                        </StackPanel>
+                    </Button>
                     <TextBlock Text="{Binding PageTitle}" VerticalAlignment="Center" FontSize="14" FontWeight="SemiBold"
                                TextTrimming="CharacterEllipsis" Margin="0,0,10,0" />
                 </DockPanel>
@@ -351,12 +474,12 @@
                           Visibility="{Binding ShowWelcome, Converter={StaticResource VisibilityOf}}">
                 <Grid Margin="32,18,32,18">
                     <StackPanel MaxWidth="940" VerticalAlignment="Center">
-                        <Border Height="224" CornerRadius="20" BorderBrush="#E2D7F8" BorderThickness="1">
+                        <Border Height="224" CornerRadius="20" BorderBrush="{DynamicResource AccentBorderBrush}" BorderThickness="1">
                             <Border.Background>
                                 <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.9">
-                                    <GradientStop Color="#F4ECFF" Offset="0" />
-                                    <GradientStop Color="#EDE2FF" Offset="0.45" />
-                                    <GradientStop Color="#DDD0FA" Offset="1" />
+                                    <GradientStop Color="{DynamicResource HeroGradientStart}" Offset="0" />
+                                    <GradientStop Color="{DynamicResource HeroGradientMiddle}" Offset="0.45" />
+                                    <GradientStop Color="{DynamicResource HeroGradientEnd}" Offset="1" />
                                 </LinearGradientBrush>
                             </Border.Background>
                             <Grid ClipToBounds="True">
@@ -365,9 +488,9 @@
                                 <StackPanel Margin="35,0,0,0" VerticalAlignment="Center" HorizontalAlignment="Left">
                                     <Image Source="/LeysenaAI;component/Assets/LeysenaAI.png" Width="36" Height="36" HorizontalAlignment="Left" Margin="0,0,0,10" />
                                     <TextBlock Text="今天想完成什么？" Style="{StaticResource HeroTitle}" />
-                                    <TextBlock Text="选择模型，开始对话或整理手头的资料。" Foreground="#5F5077"
+                                    <TextBlock Text="选择模型，开始对话或整理手头的资料。" Foreground="{DynamicResource MutedBrush}"
                                                FontSize="15" TextWrapping="Wrap" Margin="2,9,0,0" />
-                                    <Button Style="{StaticResource AccentButton}" Content="添加模型" Click="Settings_Click" HorizontalAlignment="Left"
+                                    <Button Style="{StaticResource AccentButton}" Content="选择模型" Click="ModelPicker_Click" HorizontalAlignment="Left"
                                             Margin="2,13,0,0" Visibility="{Binding NeedsModel, Converter={StaticResource VisibilityOf}}" />
                                 </StackPanel>
                             </Grid>
@@ -386,11 +509,11 @@
                                     AutomationProperties.Name="整理会议纪要">
                                 <StackPanel>
                                     <DockPanel>
-                                        <Border DockPanel.Dock="Left" Background="#EEE8FF" Width="37" Height="37" CornerRadius="10">
-                                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconNotes}" Foreground="#6D4BDA" />
+                                        <Border DockPanel.Dock="Left" Background="{DynamicResource AccentLightBrush}" Width="37" Height="37" CornerRadius="10">
+                                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconNotes}" Foreground="{DynamicResource AccentBrush}" />
                                         </Border>
                                         <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconUpRight}" Width="15" Height="15"
-                                                        Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Top" />
+                                                        Foreground="{DynamicResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Top" />
                                     </DockPanel>
                                     <TextBlock Text="整理会议纪要" FontSize="15" FontWeight="SemiBold" Margin="0,12,0,4" />
                                     <TextBlock Text="从笔记提取决定和行动项" Style="{StaticResource MutedText}" FontSize="12" />
@@ -400,11 +523,11 @@
                                     AutomationProperties.Name="提炼资料摘要">
                                 <StackPanel>
                                     <DockPanel>
-                                        <Border DockPanel.Dock="Left" Background="#E5F2EF" Width="37" Height="37" CornerRadius="10">
-                                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconSummary}" Foreground="#237D68" />
+                                        <Border DockPanel.Dock="Left" Background="{DynamicResource SuccessSurfaceBrush}" Width="37" Height="37" CornerRadius="10">
+                                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconSummary}" Foreground="{DynamicResource SuccessBrush}" />
                                         </Border>
                                         <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconUpRight}" Width="15" Height="15"
-                                                        Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Top" />
+                                                        Foreground="{DynamicResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Top" />
                                     </DockPanel>
                                     <TextBlock Text="提炼资料摘要" FontSize="15" FontWeight="SemiBold" Margin="0,12,0,4" />
                                     <TextBlock Text="将选中的资料整理成要点" Style="{StaticResource MutedText}" FontSize="12" />
@@ -414,11 +537,11 @@
                                     AutomationProperties.Name="起草工作周报">
                                 <StackPanel>
                                     <DockPanel>
-                                        <Border DockPanel.Dock="Left" Background="#F9EBDD" Width="37" Height="37" CornerRadius="10">
-                                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconWeekly}" Foreground="#9D5A22" />
+                                        <Border DockPanel.Dock="Left" Background="{DynamicResource WarmSurfaceBrush}" Width="37" Height="37" CornerRadius="10">
+                                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconWeekly}" Foreground="{DynamicResource WarmBrush}" />
                                         </Border>
                                         <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconUpRight}" Width="15" Height="15"
-                                                        Foreground="{StaticResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Top" />
+                                                        Foreground="{DynamicResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Top" />
                                     </DockPanel>
                                     <TextBlock Text="起草工作周报" FontSize="15" FontWeight="SemiBold" Margin="0,12,0,4" />
                                     <TextBlock Text="按进展、风险和计划整理记录" Style="{StaticResource MutedText}" FontSize="12" />
@@ -431,6 +554,7 @@
 
             <ScrollViewer x:Name="ConversationScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                           ScrollChanged="Conversation_ScrollChanged" Visibility="{Binding ShowConversation, Converter={StaticResource VisibilityOf}}">
+                <StackPanel MaxWidth="1004">
                 <ItemsControl x:Name="MessageList" ItemsSource="{Binding Current.Messages}" MaxWidth="940" Margin="32,25,32,5">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate DataType="{x:Type local:ChatMessage}">
@@ -442,6 +566,9 @@
                                             <DataTrigger Binding="{Binding IsUser}" Value="True">
                                                 <Setter Property="ContentTemplate" Value="{StaticResource UserMessage}" />
                                             </DataTrigger>
+                                            <DataTrigger Binding="{Binding IsScheduleConfirmation}" Value="True">
+                                                <Setter Property="ContentTemplate" Value="{StaticResource ScheduleMessage}" />
+                                            </DataTrigger>
                                         </Style.Triggers>
                                     </Style>
                                 </ContentControl.Style>
@@ -449,6 +576,22 @@
                         </DataTemplate>
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
+                    <ItemsControl x:Name="ChatFollowUps" ItemsPanel="{StaticResource WrapItems}" Visibility="Collapsed" Margin="76,0,26,19">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Button Style="{StaticResource ButtonBase}" Click="FollowUp_Click" Background="{DynamicResource SurfaceBrush}"
+                                        BorderBrush="{DynamicResource DividerBrush}" Margin="0,0,7,6"
+                                        AutomationProperties.Name="{Binding Label}" ToolTip="{Binding Prompt}">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="{Binding Label}" />
+                                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconUpRight}"
+                                                        Width="13" Height="13" Margin="5,0,0,0" Foreground="{DynamicResource MutedBrush}" />
+                                    </StackPanel>
+                                </Button>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
             </ScrollViewer>
 
             <ScrollViewer Grid.Row="1" Grid.RowSpan="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
@@ -469,7 +612,7 @@
                             <TextBlock Text="筛选任务状态，点击任务返回原会话。" Style="{StaticResource MutedText}" Margin="0,8,0,0" />
                         </StackPanel>
                     </DockPanel>
-                    <Border Padding="30,41" BorderBrush="{StaticResource DividerBrush}" BorderThickness="1" Background="White" CornerRadius="15">
+                    <Border Padding="30,41" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" Background="{DynamicResource SurfaceBrush}" CornerRadius="15">
                         <Border.Style>
                             <Style TargetType="Border">
                                 <Style.Triggers>
@@ -478,12 +621,12 @@
                             </Style>
                         </Border.Style>
                         <StackPanel HorizontalAlignment="Center">
-                            <Border Background="{StaticResource AccentLightBrush}" CornerRadius="12" Width="48" Height="48" Margin="0,0,0,14">
-                                <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconTasks}" Foreground="{StaticResource AccentBrush}"
+                            <Border Background="{DynamicResource AccentLightBrush}" CornerRadius="12" Width="48" Height="48" Margin="0,0,0,14">
+                                <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconTasks}" Foreground="{DynamicResource AccentBrush}"
                                                 Width="23" Height="23" />
                             </Border>
                             <TextBlock Text="{Binding TaskEmptyText}" Style="{StaticResource SectionTitle}" HorizontalAlignment="Center" />
-                            <Button Style="{StaticResource ButtonBase}" Click="Home_Click" Content="返回工作台" Foreground="{StaticResource AccentBrush}"
+                            <Button Style="{StaticResource ButtonBase}" Click="Home_Click" Content="返回工作台" Foreground="{DynamicResource AccentBrush}"
                                     HorizontalAlignment="Center" Margin="0,10,0,0" />
                         </StackPanel>
                     </Border>
@@ -492,19 +635,19 @@
                             <DataTemplate DataType="{x:Type local:TaskEntry}">
                                 <Button Style="{StaticResource CardButton}" Click="Task_Click" Margin="0,0,0,9">
                                     <DockPanel>
-                                        <Border DockPanel.Dock="Left" Background="{StaticResource AccentLightBrush}" Width="40" Height="40"
+                                        <Border DockPanel.Dock="Left" Background="{DynamicResource AccentLightBrush}" Width="40" Height="40"
                                                 CornerRadius="10" Margin="0,0,12,0">
-                                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconFile}" Foreground="{StaticResource AccentBrush}" />
+                                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconFile}" Foreground="{DynamicResource AccentBrush}" />
                                         </Border>
                                         <ContentControl DockPanel.Dock="Right" Style="{StaticResource Icon}" Content="{StaticResource IconChevron}"
-                                                        Foreground="{StaticResource SubtleBrush}" Width="15" Height="15" Margin="14,0,0,0" />
+                                                        Foreground="{DynamicResource SubtleBrush}" Width="15" Height="15" Margin="14,0,0,0" />
                                         <Border DockPanel.Dock="Right" CornerRadius="8" Padding="8,4" VerticalAlignment="Center">
                                             <Border.Style>
                                                 <Style TargetType="Border">
-                                                    <Setter Property="Background" Value="#F1ECF8" />
+                                                    <Setter Property="Background" Value="{DynamicResource SecondarySurfaceBrush}" />
                                                     <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding Reply.State}" Value="Complete"><Setter Property="Background" Value="#E7F2EE" /></DataTrigger>
-                                                        <DataTrigger Binding="{Binding Reply.State}" Value="Failed"><Setter Property="Background" Value="#F9E8E8" /></DataTrigger>
+                                                        <DataTrigger Binding="{Binding Reply.State}" Value="Complete"><Setter Property="Background" Value="{DynamicResource SuccessSurfaceBrush}" /></DataTrigger>
+                                                        <DataTrigger Binding="{Binding Reply.State}" Value="Failed"><Setter Property="Background" Value="{DynamicResource ErrorSurfaceBrush}" /></DataTrigger>
                                                     </Style.Triggers>
                                                 </Style>
                                             </Border.Style>
@@ -512,7 +655,7 @@
                                         </Border>
                                         <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
                                             <TextBlock Text="{Binding Title}" FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock Text="{Binding Reply.CreatedAt, StringFormat={}{0:MM-dd HH:mm}}" Foreground="{StaticResource MutedBrush}"
+                                            <TextBlock Text="{Binding Reply.CreatedAt, StringFormat={}{0:MM-dd HH:mm}}" Foreground="{DynamicResource MutedBrush}"
                                                        FontSize="12" Margin="0,4,0,0" />
                                         </StackPanel>
                                     </DockPanel>
@@ -533,7 +676,7 @@
                     <TextBlock Text="成果库" FontSize="30" FontWeight="Bold" />
                     <TextBlock Text="预览、导出文档，或回到生成它的会话。" Style="{StaticResource MutedText}" Margin="0,7,0,0" />
                 </StackPanel>
-                <Border Grid.Row="1" Background="White" BorderBrush="{StaticResource DividerBrush}" BorderThickness="1"
+                <Border Grid.Row="1" Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1"
                         CornerRadius="14" VerticalAlignment="Top" Padding="22,36">
                     <Border.Style>
                         <Style TargetType="Border">
@@ -543,12 +686,12 @@
                         </Style>
                     </Border.Style>
                     <StackPanel HorizontalAlignment="Center">
-                        <Border Width="46" Height="46" Background="{StaticResource AccentLightBrush}" CornerRadius="11" Margin="0,0,0,12">
-                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconLibrary}" Foreground="{StaticResource AccentBrush}" />
+                        <Border Width="46" Height="46" Background="{DynamicResource AccentLightBrush}" CornerRadius="11" Margin="0,0,0,12">
+                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconLibrary}" Foreground="{DynamicResource AccentBrush}" />
                         </Border>
                         <TextBlock Text="还没有文档" Style="{StaticResource SectionTitle}" HorizontalAlignment="Center" />
                         <Button Style="{StaticResource ButtonBase}" Content="去工作台运行任务" Click="Home_Click"
-                                Foreground="{StaticResource AccentBrush}" HorizontalAlignment="Center" Margin="0,9,0,0" />
+                                Foreground="{DynamicResource AccentBrush}" HorizontalAlignment="Center" Margin="0,9,0,0" />
                     </StackPanel>
                 </Border>
 
@@ -558,7 +701,7 @@
                         <ColumnDefinition Width="14" />
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
-                    <Border Background="White" CornerRadius="14" BorderBrush="{StaticResource DividerBrush}" BorderThickness="1" Padding="7">
+                    <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="14" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" Padding="7">
                         <ListBox x:Name="ArtifactList" ItemsSource="{Binding Artifacts}" SelectedItem="{Binding SelectedArtifact, Mode=TwoWay}"
                                  Background="Transparent" BorderThickness="0" AutomationProperties.Name="成果文档"
                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled">
@@ -574,10 +717,10 @@
                                                 </Border>
                                                 <ControlTemplate.Triggers>
                                                     <Trigger Property="IsMouseOver" Value="True">
-                                                        <Setter TargetName="ArtifactRow" Property="Background" Value="#F4EFFB" />
+                                                        <Setter TargetName="ArtifactRow" Property="Background" Value="{DynamicResource HoverBrush}" />
                                                     </Trigger>
                                                     <Trigger Property="IsSelected" Value="True">
-                                                        <Setter TargetName="ArtifactRow" Property="Background" Value="#EEE7FB" />
+                                                        <Setter TargetName="ArtifactRow" Property="Background" Value="{DynamicResource SelectedBrush}" />
                                                     </Trigger>
                                                 </ControlTemplate.Triggers>
                                             </ControlTemplate>
@@ -588,13 +731,13 @@
                             <ListBox.ItemTemplate>
                                 <DataTemplate DataType="{x:Type local:TaskEntry}">
                                     <DockPanel>
-                                        <Border DockPanel.Dock="Left" Background="#F2EAFE" CornerRadius="8" Width="30" Height="32" Margin="0,0,8,0">
-                                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconFile}" Foreground="{StaticResource AccentBrush}"
+                                        <Border DockPanel.Dock="Left" Background="{DynamicResource AccentLightBrush}" CornerRadius="8" Width="30" Height="32" Margin="0,0,8,0">
+                                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconFile}" Foreground="{DynamicResource AccentBrush}"
                                                             Width="15" Height="15" />
                                         </Border>
                                         <StackPanel VerticalAlignment="Center">
                                             <TextBlock Text="{Binding Reply.Artifact.FileName}" FontWeight="SemiBold" FontSize="13" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock Text="{Binding Reply.CreatedAt, StringFormat={}{0:MM-dd HH:mm}}" Foreground="{StaticResource MutedBrush}"
+                                            <TextBlock Text="{Binding Reply.CreatedAt, StringFormat={}{0:MM-dd HH:mm}}" Foreground="{DynamicResource MutedBrush}"
                                                        FontSize="11" Margin="0,3,0,0" />
                                         </StackPanel>
                                     </DockPanel>
@@ -603,27 +746,27 @@
                         </ListBox>
                     </Border>
 
-                    <Border Grid.Column="2" Background="White" CornerRadius="14" BorderBrush="{StaticResource DividerBrush}" BorderThickness="1">
+                    <Border Grid.Column="2" Background="{DynamicResource SurfaceBrush}" CornerRadius="14" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1">
                         <DockPanel>
-                            <Border DockPanel.Dock="Top" Padding="14,10" BorderBrush="{StaticResource DividerBrush}" BorderThickness="0,0,0,1"
+                            <Border DockPanel.Dock="Top" Padding="14,10" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,0,0,1"
                                     DataContext="{Binding SelectedArtifact}">
                                 <DockPanel>
                                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                                         <Button Style="{StaticResource ButtonBase}" Click="Task_Click" Content="原会话" Margin="0,0,5,0" />
                                         <Button Style="{StaticResource ButtonBase}" Click="SaveArtifactToLibrary_Click" Content="存入资料库"
-                                                Foreground="{StaticResource AccentBrush}" Margin="0,0,5,0" />
+                                                Foreground="{DynamicResource AccentBrush}" Margin="0,0,5,0" />
                                         <Button Style="{StaticResource AccentButton}" Click="Export_Click" Content="导出"
                                                 AutomationProperties.Name="导出成果" Padding="12,7" />
                                     </StackPanel>
                                     <StackPanel Margin="0,0,7,0" VerticalAlignment="Center">
                                         <TextBlock Text="{Binding Reply.Artifact.FileName}" FontWeight="SemiBold" FontSize="14" TextTrimming="CharacterEllipsis" />
-                                        <TextBlock Text="{Binding Reply.DisplayModel}" Foreground="{StaticResource MutedBrush}"
+                                        <TextBlock Text="{Binding Reply.DisplayModel}" Foreground="{DynamicResource MutedBrush}"
                                                    FontSize="11" TextTrimming="CharacterEllipsis" Margin="0,3,0,0" />
                                     </StackPanel>
                                 </DockPanel>
                             </Border>
                             <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource HideEmptyText}" Text="{Binding Notice}" Margin="15,8"
-                                       TextWrapping="Wrap" Foreground="{StaticResource AccentBrush}" AutomationProperties.LiveSetting="Polite" />
+                                       TextWrapping="Wrap" Foreground="{DynamicResource AccentBrush}" AutomationProperties.LiveSetting="Polite" />
                             <ScrollViewer x:Name="ArtifactPreviewScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                                 <local:MarkdownText Markdown="{Binding SelectedArtifact.Reply.Text, TargetNullValue=''}" FontSize="15"
                                                     TextWrapping="Wrap" Margin="22,18,18,22" />
@@ -636,29 +779,109 @@
             <local:LibraryPage Grid.Row="1" Grid.RowSpan="2" Visibility="{Binding ShowLibrary, Converter={StaticResource VisibilityOf}}" />
             <local:SchedulePage Grid.Row="1" Grid.RowSpan="2" Visibility="{Binding ShowSchedules, Converter={StaticResource VisibilityOf}}" />
 
+            <Border x:Name="ChatRunsPanel" Grid.Column="1" Grid.Row="1" Grid.RowSpan="2" Width="286" Visibility="Collapsed"
+                    Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1,0,0,0">
+                <DockPanel Margin="13,12">
+                    <StackPanel DockPanel.Dock="Top">
+                        <DockPanel Margin="1,0,0,10">
+                            <Button DockPanel.Dock="Right" Style="{StaticResource ChromeButton}" Click="CloseChatRuns_Click"
+                                    AutomationProperties.Name="关闭运行记录" ToolTip="关闭运行记录">
+                                <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconClose}" Width="16" Height="16" />
+                            </Button>
+                            <TextBlock Text="运行记录" VerticalAlignment="Center" Style="{StaticResource SectionTitle}" />
+                        </DockPanel>
+                        <TextBlock Text="{Binding Automation.Notice}" Style="{StaticResource HideEmptyText}" TextWrapping="Wrap"
+                                   Foreground="{DynamicResource MutedBrush}" Margin="3,0,3,8" FontSize="12" />
+                        <Border x:Name="ChatRunPlan" Background="{DynamicResource TintedSurfaceBrush}"
+                                BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" CornerRadius="10" Padding="10" Margin="0,0,0,9">
+                            <StackPanel>
+                                <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                <TextBlock Text="{Binding NextLabel}" FontSize="12" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" Margin="0,4,0,4" />
+                                <WrapPanel>
+                                    <Button Content="立即运行" Style="{StaticResource PlainAction}" Click="RunChatPlan_Click"
+                                            IsEnabled="{Binding DataContext.IsIdle, RelativeSource={RelativeSource AncestorType=Window}}" />
+                                    <Button Click="ToggleChatPlan_Click">
+                                        <Button.Style>
+                                            <Style TargetType="Button" BasedOn="{StaticResource PlainAction}">
+                                                <Setter Property="Content" Value="启用计划" />
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Enabled}" Value="True">
+                                                        <Setter Property="Content" Value="暂停计划" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Button.Style>
+                                    </Button>
+                                </WrapPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                    <Grid>
+                        <TextBlock x:Name="ChatRunsEmpty" Text="计划还没有运行记录。" Foreground="{DynamicResource MutedBrush}" Margin="3,8,0,0" />
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <ItemsControl x:Name="ChatRunList">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate DataType="{x:Type local:ScheduledRun}">
+                                        <Border CornerRadius="10" Background="{DynamicResource FieldBrush}" Padding="9,8" Margin="0,0,2,8"
+                                                BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1">
+                                            <StackPanel>
+                                                <DockPanel>
+                                                    <TextBlock DockPanel.Dock="Right" Text="{Binding StatusLabel}" Margin="4,0,0,0" FontSize="11">
+                                                        <TextBlock.Style>
+                                                            <Style TargetType="TextBlock">
+                                                                <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding State}" Value="Complete">
+                                                                        <Setter Property="Foreground" Value="{DynamicResource SuccessBrush}" />
+                                                                    </DataTrigger>
+                                                                    <DataTrigger Binding="{Binding State}" Value="Failed">
+                                                                        <Setter Property="Foreground" Value="{DynamicResource ErrorBrush}" />
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </TextBlock.Style>
+                                                    </TextBlock>
+                                                    <TextBlock Text="{Binding JobName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                                </DockPanel>
+                                                <TextBlock Text="{Binding StartedLabel}" FontSize="11" Foreground="{DynamicResource MutedBrush}" Margin="0,4,0,0" />
+                                                <TextBlock Text="{Binding Notice}" Style="{StaticResource HideEmptyText}" FontSize="12" TextWrapping="Wrap"
+                                                           Foreground="{DynamicResource MutedBrush}" Margin="0,5,0,0" />
+                                                <Button Content="查看结果" Style="{StaticResource PlainAction}" Click="OpenChatRun_Click"
+                                                        Visibility="{Binding CanOpen, Converter={StaticResource VisibilityOf}}"
+                                                        HorizontalAlignment="Left" Margin="-6,3,0,0" />
+                                            </StackPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </Grid>
+                </DockPanel>
+            </Border>
+
             <Grid Grid.Row="2" Margin="32,4,32,14" MaxWidth="940"
                   Visibility="{Binding IsWorkbench, Converter={StaticResource VisibilityOf}}">
                 <StackPanel>
-                    <Border Background="White" BorderBrush="#E1D9ED" BorderThickness="1" CornerRadius="16" Padding="13,10">
-                        <Border.Effect><DropShadowEffect Color="#604880" ShadowDepth="2" BlurRadius="15" Opacity="0.08" /></Border.Effect>
+                    <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource FieldBorderBrush}" BorderThickness="1" CornerRadius="16" Padding="13,10">
+                        <Border.Effect><DropShadowEffect Color="{DynamicResource ShadowColor}" ShadowDepth="2" BlurRadius="15" Opacity="0.08" /></Border.Effect>
                         <StackPanel>
                             <DockPanel Margin="1,0,0,4" Visibility="{Binding IsTaskMode, Converter={StaticResource VisibilityOf}}">
                                 <Button DockPanel.Dock="Right" Style="{StaticResource PlainAction}" Content="填入示例"
                                         Click="Example_Click" IsEnabled="{Binding IsIdle}" ToolTip="添加一份示例文本资料" />
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconTasks}" Width="15" Height="15"
-                                                    Foreground="{StaticResource AccentBrush}" Margin="0,0,5,0" />
-                                    <TextBlock Text="{Binding TemplateName}" FontSize="12" Foreground="{StaticResource AccentBrush}" FontWeight="SemiBold" />
+                                                    Foreground="{DynamicResource AccentBrush}" Margin="0,0,5,0" />
+                                    <TextBlock Text="{Binding TemplateName}" FontSize="12" Foreground="{DynamicResource AccentBrush}" FontWeight="SemiBold" />
                                 </StackPanel>
                             </DockPanel>
                             <ItemsControl ItemsSource="{Binding Current.DraftAttachments}" ItemsPanel="{StaticResource WrapItems}" Margin="1,2,0,4"
                                           Visibility="{Binding HasAttachments, Converter={StaticResource VisibilityOf}}">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate DataType="{x:Type local:TextAttachment}">
-                                        <Border Background="#F1ECFA" CornerRadius="8" Padding="7,2,3,2" Margin="0,0,6,4">
+                                        <Border Background="{DynamicResource SecondarySurfaceBrush}" CornerRadius="8" Padding="7,2,3,2" Margin="0,0,6,4">
                                             <StackPanel Orientation="Horizontal">
                                                 <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconFile}" Width="14" Height="14"
-                                                                Foreground="{StaticResource AccentBrush}" Margin="0,0,5,0" />
+                                                                Foreground="{DynamicResource AccentBrush}" Margin="0,0,5,0" />
                                                 <TextBlock Text="{Binding Name}" VerticalAlignment="Center" MaxWidth="150" TextTrimming="CharacterEllipsis" FontSize="12" />
                                                 <Button Style="{StaticResource PlainAction}" Click="RemoveAttachment_Click" Padding="4,2" Margin="3,0,0,0"
                                                         IsEnabled="{Binding DataContext.IsIdle, RelativeSource={RelativeSource AncestorType=Window}}"
@@ -670,13 +893,43 @@
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
+                            <ItemsControl ItemsSource="{Binding Current.DraftImages}" ItemsPanel="{StaticResource WrapItems}" Margin="1,2,0,4"
+                                          Visibility="{Binding HasImages, Converter={StaticResource VisibilityOf}}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate DataType="{x:Type local:ImageAttachment}">
+                                        <Border Background="{DynamicResource SecondarySurfaceBrush}" BorderBrush="{DynamicResource AccentBorderBrush}" BorderThickness="1"
+                                                CornerRadius="9" Padding="4" Margin="0,0,6,3">
+                                            <Grid Width="88" Height="59">
+                                                <Image Source="{Binding Preview}" Stretch="Uniform" AutomationProperties.Name="{Binding Name}" />
+                                                <Button Style="{StaticResource PlainAction}" Click="RemoveScreenshot_Click"
+                                                        HorizontalAlignment="Right" VerticalAlignment="Top" Background="{DynamicResource SurfaceBrush}" Padding="5,4"
+                                                        IsEnabled="{Binding DataContext.IsIdle, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                        ToolTip="移除截图" AutomationProperties.Name="移除截图">
+                                                    <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconClose}" Width="12" Height="12" />
+                                                </Button>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
                             <Grid Margin="2,3,2,7">
                                 <TextBox x:Name="DraftBox" AutomationProperties.Name="消息或任务内容" Background="Transparent" BorderThickness="0"
-                                         FontSize="15" MinHeight="43" MaxHeight="116" Padding="0" Foreground="{StaticResource TextBrush}"
+                                         FontSize="15" MinHeight="43" MaxHeight="116" Padding="0" Foreground="{DynamicResource TextBrush}"
+                                         CaretBrush="{DynamicResource TextBrush}" SelectionBrush="{DynamicResource AccentFillBrush}"
                                          AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" MaxLength="16000"
                                          IsReadOnly="{Binding IsInputLocked}"
-                                         Text="{Binding Current.Draft, UpdateSourceTrigger=PropertyChanged}" PreviewKeyDown="Draft_PreviewKeyDown" />
-                                <TextBlock Text="{Binding Placeholder}" FontSize="15" Foreground="{StaticResource SubtleBrush}"
+                                         Text="{Binding Current.Draft, UpdateSourceTrigger=PropertyChanged}" PreviewKeyDown="Draft_PreviewKeyDown"
+                                         TextChanged="ComposerInput_Changed" SelectionChanged="ComposerInput_Changed"
+                                         GotKeyboardFocus="ComposerInput_Changed" LostKeyboardFocus="ComposerInput_Changed">
+                                    <TextBox.Template>
+                                        <ControlTemplate TargetType="TextBox">
+                                            <Border Background="{TemplateBinding Background}">
+                                                <ScrollViewer x:Name="PART_ContentHost" Padding="{TemplateBinding Padding}" />
+                                            </Border>
+                                        </ControlTemplate>
+                                    </TextBox.Template>
+                                </TextBox>
+                                <TextBlock Text="{Binding Placeholder}" FontSize="15" Foreground="{DynamicResource SubtleBrush}"
                                            IsHitTestVisible="False" Margin="1,1,0,0" TextWrapping="Wrap">
                                     <TextBlock.Style>
                                         <Style TargetType="TextBlock">
@@ -688,7 +941,7 @@
                                     </TextBlock.Style>
                                 </TextBlock>
                             </Grid>
-                            <DockPanel LastChildFill="False">
+                            <DockPanel>
                                 <Button DockPanel.Dock="Right" Style="{StaticResource AccentButton}" Click="Send_Click" IsEnabled="{Binding CanSend}"
                                         AutomationProperties.Name="{Binding SendLabel}" ToolTip="{Binding SendLabel}" Width="38" Height="36" Padding="0">
                                     <ContentControl Width="20" Height="20">
@@ -704,84 +957,86 @@
                                         </ContentControl.Style>
                                     </ContentControl>
                                 </Button>
-                                <Button x:Name="ModelPickerButton" DockPanel.Dock="Right" Style="{StaticResource ButtonBase}" Click="ModelPicker_Click"
-                                        AutomationProperties.Name="切换模型" ToolTip="{Binding Settings.ConnectionHint}"
-                                        Height="35" Margin="0,0,7,0" BorderBrush="#E8DFF1">
-                                    <StackPanel Orientation="Horizontal">
-                                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconModel}" Foreground="{StaticResource AccentBrush}"
-                                                        Width="15" Height="15" Margin="0,0,6,0" />
-                                        <TextBlock Text="{Binding Settings.Label}" FontSize="13" FontWeight="SemiBold" MaxWidth="145"
-                                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconDown}" Foreground="{StaticResource MutedBrush}"
-                                                        Width="13" Height="13" Margin="7,0,0,0" />
-                                    </StackPanel>
+                                <Button DockPanel.Dock="Left" Style="{StaticResource PlainAction}" Click="AddContext_Click" IsEnabled="{Binding IsIdle}"
+                                        AutomationProperties.Name="添加上下文" ToolTip="添加文件、引用资料或创建定时任务" Width="34" Height="34" Padding="0" Margin="0,0,3,0">
+                                    <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconAdd}" Width="19" Height="19" />
                                 </Button>
-                                <Button DockPanel.Dock="Left" Style="{StaticResource PlainAction}" Click="Attach_Click" IsEnabled="{Binding IsIdle}"
-                                        AutomationProperties.Name="添加文件" ToolTip="添加 TXT、Markdown 或 CSV 文件" Margin="0,0,9,0">
-                                    <StackPanel Orientation="Horizontal">
-                                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconAttach}" Width="15" Height="15" Margin="0,0,6,0" />
-                                        <TextBlock Text="添加文件" />
-                                    </StackPanel>
+                                <Button DockPanel.Dock="Left" Style="{StaticResource PlainAction}" Click="ScheduleFromComposer_Click"
+                                        IsEnabled="{Binding IsIdle}" AutomationProperties.Name="从对话创建定时任务" ToolTip="创建定时任务"
+                                        Width="34" Height="34" Padding="0">
+                                    <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconSchedule}" Width="17" Height="17" />
                                 </Button>
-                                <Button DockPanel.Dock="Left" Style="{StaticResource PlainAction}" Click="Library_Click" Margin="0,0,8,0"
-                                        AutomationProperties.Name="从资料库引用" ToolTip="从资料库引用文档">
-                                    <StackPanel Orientation="Horizontal">
-                                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconArchive}" Width="15" Height="15" Margin="0,0,6,0" />
-                                        <TextBlock Text="资料库" />
-                                    </StackPanel>
-                                </Button>
-                                <Border DockPanel.Dock="Left" Background="#F4F0F8" Padding="2" CornerRadius="10" VerticalAlignment="Center"
+                                <Border DockPanel.Dock="Left" Background="{DynamicResource SecondarySurfaceBrush}" Padding="2" CornerRadius="10" VerticalAlignment="Center" Margin="7,0,0,0"
                                         IsEnabled="{Binding IsIdle}">
                                     <StackPanel Orientation="Horizontal">
                                         <Button Style="{StaticResource ModeButton}" Tag="{Binding IsChatMode}" Content="对话"
                                                 AutomationProperties.Name="对话模式" Click="ChatMode_Click" />
-                                        <Button Style="{StaticResource ModeButton}" Tag="{Binding IsTaskMode}" Content="任务"
+                                        <Button Style="{StaticResource ModeButton}" Tag="{Binding IsTaskMode}" Content="生成文档"
                                                 AutomationProperties.Name="任务模式" Click="TaskMode_Click" />
                                     </StackPanel>
                                 </Border>
+                                <Button x:Name="ModelPickerButton" HorizontalAlignment="Right" Style="{StaticResource ButtonBase}" Click="ModelPicker_Click"
+                                        AutomationProperties.Name="切换模型" ToolTip="{Binding Settings.ConnectionHint}"
+                                        Height="35" Margin="0,0,7,0" BorderBrush="{DynamicResource FieldBorderBrush}">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconModel}" Foreground="{DynamicResource AccentBrush}"
+                                                        Width="15" Height="15" Margin="0,0,6,0" />
+                                        <TextBlock Grid.Column="1" Text="{Binding Settings.ChatLabel}" FontSize="13" FontWeight="SemiBold" MaxWidth="145"
+                                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                        <ContentControl Grid.Column="2" Style="{StaticResource Icon}" Content="{StaticResource IconDown}" Foreground="{DynamicResource MutedBrush}"
+                                                        Width="13" Height="13" Margin="7,0,0,0" />
+                                    </Grid>
+                                </Button>
                             </DockPanel>
                         </StackPanel>
                     </Border>
                     <TextBlock Style="{StaticResource HideEmptyText}" Text="{Binding Notice}" Margin="3,6,0,0" TextWrapping="Wrap"
-                               FontSize="12" Foreground="{StaticResource AccentBrush}" AutomationProperties.LiveSetting="Polite" />
-                    <TextBlock Text="Enter 发送   ·   Shift + Enter 换行" FontSize="11" Foreground="{StaticResource SubtleBrush}"
+                               FontSize="12" Foreground="{DynamicResource AccentBrush}" AutomationProperties.LiveSetting="Polite" />
+                    <TextBlock Text="Enter 发送   ·   Shift + Enter 换行   ·   Ctrl + V 粘贴截图" FontSize="11" Foreground="{DynamicResource SubtleBrush}"
                                HorizontalAlignment="Center" Margin="0,9,0,0" />
                 </StackPanel>
             </Grid>
         </Grid>
 
         <Popup x:Name="ModelPickerPopup" Grid.Column="1" PlacementTarget="{Binding ElementName=ModelPickerButton}"
-               Placement="Top" StaysOpen="False" AllowsTransparency="True" VerticalOffset="-5"
-               DataContext="{Binding DataContext, ElementName=ModelPickerButton}" PreviewKeyDown="Window_PreviewKeyDown">
-            <Border Width="265" Background="White" BorderBrush="#DCD1EF" BorderThickness="1" CornerRadius="12" Padding="8">
-                <StackPanel x:Name="ModelChoicesPanel" KeyboardNavigation.TabNavigation="Cycle">
-                    <TextBlock Text="当前会话的模型" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource MutedBrush}" Margin="8,6,0,5" />
-                    <ScrollViewer MaxHeight="245" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                        <ItemsControl ItemsSource="{Binding ModelChoices}">
-                            <ItemsControl.ItemTemplate>
-                                <DataTemplate DataType="{x:Type local:ModelSettings}">
-                                    <Button Style="{StaticResource NavigationButton}" Click="UseModel_Click" Height="48" Margin="0,1"
-                                            IsEnabled="{Binding IsAvailable}" ToolTip="{Binding ConnectionHint}">
-                                        <DockPanel>
-                                            <ContentControl DockPanel.Dock="Left" Style="{StaticResource Icon}" Content="{StaticResource IconModel}"
-                                                            Foreground="{StaticResource AccentBrush}" Width="17" Height="17" Margin="0,0,9,0" />
-                                            <StackPanel>
-                                                <TextBlock Text="{Binding Label}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                                                <TextBlock Text="{Binding ConnectionHint}" FontSize="11" TextTrimming="CharacterEllipsis" Margin="0,3,0,0" />
-                                            </StackPanel>
-                                        </DockPanel>
-                                    </Button>
-                                </DataTemplate>
-                            </ItemsControl.ItemTemplate>
-                        </ItemsControl>
-                    </ScrollViewer>
-                    <Border Background="{StaticResource DividerBrush}" Height="1" Margin="5,5,5,3" />
-                    <Button Style="{StaticResource NavigationButton}" Click="Settings_Click" Height="38" Foreground="{StaticResource AccentBrush}">
-                        <StackPanel Orientation="Horizontal">
-                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconSettings}" Width="16" Height="16" Margin="0,0,7,0" />
-                            <TextBlock Text="管理模型" />
-                        </StackPanel>
-                    </Button>
+               Placement="Top" StaysOpen="False" AllowsTransparency="True" VerticalOffset="-7">
+            <local:ModelPicker x:Name="ComposerModelPicker" />
+        </Popup>
+        <Popup x:Name="ComposerCommandPopup" Grid.Column="1" PlacementTarget="{Binding ElementName=DraftBox}" Placement="Top"
+               StaysOpen="True" AllowsTransparency="True" VerticalOffset="-8">
+            <Border Width="290" Padding="6" CornerRadius="12" Background="{DynamicResource SurfaceBrush}"
+                    BorderBrush="{DynamicResource FieldBorderBrush}" BorderThickness="1">
+                <StackPanel>
+                    <TextBlock x:Name="ComposerMenuTitle" FontSize="12" FontWeight="SemiBold"
+                               Foreground="{DynamicResource MutedBrush}" Margin="8,5,8,3" />
+                    <TextBlock x:Name="ComposerEmpty" Text="没有匹配的项目" Foreground="{DynamicResource MutedBrush}"
+                               Margin="8,5,8,6" Visibility="Collapsed" />
+                    <ListBox x:Name="ComposerChoices" AutomationProperties.Name="{Binding Text, ElementName=ComposerMenuTitle}" Focusable="False"
+                             MaxHeight="265" Background="Transparent" BorderThickness="0"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled" MouseLeftButtonUp="ComposerChoice_Click">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem" BasedOn="{StaticResource SelectableRow}">
+                                <Setter Property="Focusable" Value="False" />
+                                <Setter Property="Cursor" Value="Hand" />
+                                <Setter Property="Padding" Value="8,5" />
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <StackPanel>
+                                    <TextBlock Text="{Binding Label}" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}"
+                                               TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Text="{Binding Detail}" FontSize="11" Foreground="{DynamicResource MutedBrush}"
+                                               TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
                 </StackPanel>
             </Border>
         </Popup>

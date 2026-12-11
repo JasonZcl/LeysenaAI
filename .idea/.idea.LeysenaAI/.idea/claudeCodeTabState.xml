@@ -12,6 +12,7 @@
               <option name="cwd" value="E:\Jason\MyGit\LeysenaAI" />
               <option name="model" value="gpt-6.2-sol" />
               <option name="permissionMode" value="bypassPermissions" />
+              <option name="reasoningEffort" value="xhigh" />
               <option name="claudeSupplierId" value="4b4c17ce-f4a0-46de-be89-3f10b77a0a0e" />
               <option name="codexSupplierId" value="__codex_cli_login__" />
               <option name="ompApprovalMode" value="" />

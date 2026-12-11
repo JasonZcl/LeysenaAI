@@ -1,6 +1,3 @@
-using System.IO;
-using System.Text;
-
 namespace LeysenaAI;
 
 internal sealed record OfficeWorkflow(string Title, string FileName, string Prompt, string Format, string Example);
@@ -40,61 +37,5 @@ internal static class OfficeWorkflows
 
         var suggestedPrompt = Get(kind).Prompt;
         return !string.IsNullOrWhiteSpace(prompt) && !string.Equals(prompt.Trim(), suggestedPrompt, StringComparison.Ordinal);
-    }
-}
-
-internal static class TextAttachments
-{
-    public const int MaxCount = 4;
-    private const int MaxBytes = 96 * 1024;
-    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
-    private static readonly HashSet<string> Extensions = new(StringComparer.OrdinalIgnoreCase) { ".txt", ".md", ".csv" };
-
-    static TextAttachments() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-
-    public static async Task<TextAttachment> ReadAsync(string path)
-    {
-        var name = Path.GetFileName(path);
-        if (!Extensions.Contains(Path.GetExtension(name)))
-            throw new InvalidDataException($"{name} 的格式需要是 TXT、Markdown 或 CSV。");
-
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, useAsync: true);
-        if (stream.Length > MaxBytes)
-            throw new InvalidDataException($"{name} 超过了单个文件 96 KB 的限制。");
-
-        var buffer = new byte[MaxBytes + 1];
-        var length = await stream.ReadAtLeastAsync(buffer, buffer.Length, false);
-        if (length > MaxBytes)
-            throw new InvalidDataException($"{name} 超过了单个文件 96 KB 的限制。");
-
-        var text = Decode(buffer.AsSpan(0, length), name).Trim();
-        if (text.Length == 0 || text.Contains('\0'))
-            throw new InvalidDataException($"{name} 没有可用的文本内容。");
-
-        return new TextAttachment(name, text);
-    }
-
-    private static string Decode(ReadOnlySpan<byte> bytes, string name)
-    {
-        try
-        {
-            if (bytes.StartsWith(new byte[] { 0xff, 0xfe }))
-                return new UnicodeEncoding(false, true, true).GetString(bytes[2..]);
-            if (bytes.StartsWith(new byte[] { 0xfe, 0xff }))
-                return new UnicodeEncoding(true, true, true).GetString(bytes[2..]);
-            if (bytes.StartsWith(Encoding.UTF8.Preamble))
-                return StrictUtf8.GetString(bytes[3..]);
-
-            try { return StrictUtf8.GetString(bytes); }
-            catch (DecoderFallbackException)
-            {
-                return Encoding.GetEncoding("GB18030", EncoderFallback.ExceptionFallback,
-                    DecoderFallback.ExceptionFallback).GetString(bytes);
-            }
-        }
-        catch (DecoderFallbackException)
-        {
-            throw new InvalidDataException($"{name} 的编码无法读取，请尝试另存为 UTF-8 文本。");
-        }
     }
 }

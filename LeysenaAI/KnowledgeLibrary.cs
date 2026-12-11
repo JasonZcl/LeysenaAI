@@ -7,6 +7,10 @@ public sealed record LibraryDocument(Guid Id, string Name, string Text, DateTime
 {
     public string Format => Path.GetExtension(Name).ToUpperInvariant().TrimStart('.');
     public TextAttachment ToAttachment() => new(Name, Text);
+
+    internal bool Matches(string term) => term.Length == 0 ||
+        Name.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+        Text.Contains(term, StringComparison.OrdinalIgnoreCase);
 }
 
 internal sealed class KnowledgeLibrary : ObservableModel
@@ -41,9 +45,7 @@ internal sealed class KnowledgeLibrary : ObservableModel
         get
         {
             var term = Query.Trim();
-            return Documents.Where(document => term.Length == 0 ||
-                document.Name.Contains(term, StringComparison.OrdinalIgnoreCase) ||
-                document.Text.Contains(term, StringComparison.OrdinalIgnoreCase)).ToArray();
+            return Documents.Where(document => document.Matches(term)).ToArray();
         }
     }
     public string EmptyText => Documents.Count == 0 ? "导入第一份工作资料" : "没有找到匹配的资料";

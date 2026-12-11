@@ -1,0 +1,46 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <SolidColorBrush x:Key="CanvasBrush" Color="#151622" />
+    <SolidColorBrush x:Key="SurfaceBrush" Color="#202232" />
+    <SolidColorBrush x:Key="FieldBrush" Color="#1A1C2A" />
+    <SolidColorBrush x:Key="SidebarBrush" Color="#10121C" />
+    <SolidColorBrush x:Key="SidebarTextBrush" Color="#CBC6DF" />
+    <SolidColorBrush x:Key="SidebarMutedBrush" Color="#A49EBB" />
+    <SolidColorBrush x:Key="SidebarDividerBrush" Color="#2C2E43" />
+    <SolidColorBrush x:Key="SidebarFieldBrush" Color="#191B2B" />
+    <SolidColorBrush x:Key="SidebarFieldBorderBrush" Color="#34364E" />
+    <SolidColorBrush x:Key="SidebarHoverBrush" Color="#24283B" />
+    <SolidColorBrush x:Key="SidebarSelectedBrush" Color="#352C53" />
+    <SolidColorBrush x:Key="SidebarSelectedTextBrush" Color="#F1E9FF" />
+    <SolidColorBrush x:Key="TextBrush" Color="#F2EFFA" />
+    <SolidColorBrush x:Key="MutedBrush" Color="#C2BED2" />
+    <SolidColorBrush x:Key="SubtleBrush" Color="#A4A0B8" />
+    <SolidColorBrush x:Key="DividerBrush" Color="#34364A" />
+    <SolidColorBrush x:Key="FieldBorderBrush" Color="#404257" />
+    <SolidColorBrush x:Key="AccentBrush" Color="#BAADFF" />
+    <SolidColorBrush x:Key="AccentFillBrush" Color="#7054DC" />
+    <SolidColorBrush x:Key="AccentHoverBrush" Color="#6449C4" />
+    <SolidColorBrush x:Key="FocusBorderBrush" Color="#AC96FA" />
+    <SolidColorBrush x:Key="AccentLightBrush" Color="#33294E" />
+    <SolidColorBrush x:Key="AccentBorderBrush" Color="#4D406C" />
+    <SolidColorBrush x:Key="HoverBrush" Color="#2A2A42" />
+    <SolidColorBrush x:Key="SelectedBrush" Color="#373054" />
+    <SolidColorBrush x:Key="TintedSurfaceBrush" Color="#25263A" />
+    <SolidColorBrush x:Key="SecondarySurfaceBrush" Color="#292A3E" />
+    <SolidColorBrush x:Key="ScrollThumbBrush" Color="#4A4B64" />
+    <SolidColorBrush x:Key="ScrollThumbHoverBrush" Color="#696988" />
+    <SolidColorBrush x:Key="SuccessBrush" Color="#8CE0BB" />
+    <SolidColorBrush x:Key="SuccessSurfaceBrush" Color="#254138" />
+    <SolidColorBrush x:Key="ErrorBrush" Color="#FFA7B5" />
+    <SolidColorBrush x:Key="ErrorSurfaceBrush" Color="#492D3B" />
+    <SolidColorBrush x:Key="WarmBrush" Color="#F2BD86" />
+    <SolidColorBrush x:Key="WarmSurfaceBrush" Color="#423229" />
+    <Color x:Key="HeroGradientStart">#252039</Color>
+    <Color x:Key="HeroGradientMiddle">#2D2448</Color>
+    <Color x:Key="HeroGradientEnd">#3C2B5D</Color>
+    <Color x:Key="PanelGradientStart">#2D2441</Color>
+    <Color x:Key="PanelGradientEnd">#282C49</Color>
+    <Color x:Key="ArtworkGlow">#6044AD</Color>
+    <Color x:Key="ArtworkGlowTransparent">#006044AD</Color>
+    <Color x:Key="ShadowColor">#000000</Color>
+</ResourceDictionary>

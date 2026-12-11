@@ -52,6 +52,16 @@
         "net11.0-windows": {
           "framework": "net11.0-windows7.0",
           "targetAlias": "net11.0-windows",
+          "dependencies": {
+            "DocumentFormat.OpenXml": {
+              "target": "Package",
+              "version": "[3.5.1, )"
+            },
+            "PdfPig": {
+              "target": "Package",
+              "version": "[0.1.16, )"
+            }
+          },
           "imports": [
             "net461",
             "net462",

@@ -1,0 +1,160 @@
+<Window x:Class="LeysenaAI.LibraryReferenceWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="引用资料 · LeysenaAI" Icon="/LeysenaAI;component/Assets/LeysenaAI.ico"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" Width="820" Height="550" MinWidth="650" MinHeight="415"
+        FontFamily="{StaticResource UiFont}" Foreground="{DynamicResource TextBrush}"
+        Background="{DynamicResource CanvasBrush}" UseLayoutRounding="True">
+    <Window.Resources>
+        <Style x:Key="ReferenceCheckBox" TargetType="CheckBox">
+            <Setter Property="Width" Value="25" />
+            <Setter Property="Height" Value="32" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <Grid Background="Transparent">
+                            <Border x:Name="Box" Width="17" Height="17" CornerRadius="4" Background="{DynamicResource SurfaceBrush}"
+                                    BorderBrush="{DynamicResource FieldBorderBrush}" BorderThickness="1">
+                                <Path x:Name="Check" Data="{StaticResource IconTick}" Stretch="Uniform" Stroke="White" StrokeThickness="1.5"
+                                      Width="10" Height="9" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Visibility="Collapsed" />
+                            </Border>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Box" Property="Background" Value="{DynamicResource AccentFillBrush}" />
+                                <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                                <Setter TargetName="Check" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Box" Property="Opacity" Value="0.40" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+    <Grid Background="{DynamicResource CanvasBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <DockPanel Margin="22,20,22,0">
+            <Border DockPanel.Dock="Left" Width="46" Height="46" CornerRadius="12" Margin="0,0,11,0"
+                    Background="{DynamicResource AccentLightBrush}" VerticalAlignment="Center">
+                <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconArchive}" Width="23" Height="23"
+                                Foreground="{DynamicResource AccentBrush}" />
+            </Border>
+            <StackPanel VerticalAlignment="Center">
+                <TextBlock Text="从资料库引用" FontSize="22" FontWeight="Bold" />
+                <TextBlock Text="勾选要加入当前对话的资料。" Style="{StaticResource MutedText}" Margin="0,3,0,0" />
+            </StackPanel>
+        </DockPanel>
+
+        <Grid Grid.Row="1" Margin="22,16,22,14">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="278" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" CornerRadius="13" Padding="8">
+                <DockPanel>
+                    <Grid DockPanel.Dock="Top" Margin="1,1,1,7">
+                        <TextBox x:Name="SearchBox" Style="{StaticResource TextField}" MaxLength="120" Padding="32,8,9,8"
+                                 AutomationProperties.Name="搜索资料标题或正文" />
+                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconSearch}" Foreground="{DynamicResource SubtleBrush}"
+                                        Width="16" Height="16" HorizontalAlignment="Left" Margin="10,0,0,0" IsHitTestVisible="False" />
+                        <TextBlock Text="搜索标题或正文" Margin="33,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"
+                                   Foreground="{DynamicResource SubtleBrush}">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Text, ElementName=SearchBox}" Value="">
+                                            <Setter Property="Visibility" Value="Visible" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                    </Grid>
+                    <ListBox x:Name="DocumentsList" ItemContainerStyle="{StaticResource SelectableRow}" BorderThickness="0" Background="Transparent"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled" VirtualizingPanel.VirtualizationMode="Recycling"
+                             AutomationProperties.Name="可引用资料">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <DockPanel>
+                                    <CheckBox DockPanel.Dock="Left" Style="{StaticResource ReferenceCheckBox}"
+                                              IsChecked="{Binding IsPicked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                              IsEnabled="{Binding CanPick}" AutomationProperties.Name="{Binding Document.Name}"
+                                              VerticalAlignment="Center" Margin="-4,0,5,0" />
+                                    <StackPanel VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Document.Name}" ToolTip="{Binding Document.Name}"
+                                                   FontWeight="SemiBold" FontSize="13" TextTrimming="CharacterEllipsis" />
+                                        <StackPanel Orientation="Horizontal" Margin="0,3,0,0">
+                                            <TextBlock Style="{StaticResource MutedText}" FontSize="11">
+                                                <Run Text="{Binding Document.Format, Mode=OneWay}" /><Run Text="  ·  " />
+                                                <Run Text="{Binding Document.ImportedAt, Mode=OneWay, StringFormat={}{0:MM-dd HH:mm}}" />
+                                            </TextBlock>
+                                            <TextBlock Text="已引用" Margin="8,0,0,0" Foreground="{DynamicResource AccentBrush}" FontSize="11"
+                                                       Visibility="{Binding AlreadyAttached, Converter={StaticResource VisibilityOf}}" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </DockPanel>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </DockPanel>
+            </Border>
+
+            <Border Grid.Column="2" Background="{DynamicResource SurfaceBrush}" CornerRadius="13" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1">
+                <Grid>
+                    <TextBlock Text="没有匹配的资料" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{DynamicResource MutedBrush}">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding HasItems, ElementName=DocumentsList}" Value="False">
+                                        <Setter Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                    <DockPanel DataContext="{Binding SelectedItem.Document, ElementName=DocumentsList}">
+                        <DockPanel.Style>
+                            <Style TargetType="DockPanel">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding}" Value="{x:Null}"><Setter Property="Visibility" Value="Collapsed" /></DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </DockPanel.Style>
+                        <Border DockPanel.Dock="Top" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,0,0,1" Padding="17,11">
+                            <TextBlock Text="{Binding Name}" ToolTip="{Binding Name}" FontWeight="SemiBold" FontSize="14"
+                                       TextTrimming="CharacterEllipsis" />
+                        </Border>
+                        <ScrollViewer x:Name="PreviewScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                      AutomationProperties.Name="资料正文预览">
+                            <ContentPresenter Content="{Binding}" ContentTemplate="{StaticResource LibraryDocumentPreview}" Margin="17,12,16,16" />
+                        </ScrollViewer>
+                    </DockPanel>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <DockPanel Grid.Row="2" Margin="22,0,22,16">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="10,0,0,0">
+                <Button Style="{StaticResource ButtonBase}" Content="取消" IsCancel="True" Padding="15,8" Margin="0,0,6,0" />
+                <Button x:Name="AddButton" Style="{StaticResource AccentButton}" Content="加入对话" IsDefault="True" IsEnabled="False"
+                        Click="Add_Click" Padding="16,8" />
+            </StackPanel>
+            <TextBlock x:Name="SelectionStatus" Style="{StaticResource MutedText}" VerticalAlignment="Center"
+                       AutomationProperties.LiveSetting="Polite" />
+        </DockPanel>
+    </Grid>
+</Window>

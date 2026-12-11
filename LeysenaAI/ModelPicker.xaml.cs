@@ -1,0 +1,332 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
+
+namespace LeysenaAI;
+
+public partial class ModelPicker : UserControl
+{
+    private sealed record Connection(ModelSettings[] Profiles)
+    {
+        public ModelSettings Profile => Profiles[0];
+        public bool Contains(Guid id) => Profiles.Any(profile => profile.Id == id);
+    }
+
+    private sealed record Row(string Label, string Detail, Geometry Icon, bool IsCurrent, string? Value = null,
+        Guid ConnectionId = default)
+    {
+        public string Tooltip => Detail.Length > 0 ? $"{Label} · {Detail}" : Label;
+    }
+
+    private sealed record PerformanceOption(string Label, string? Value);
+
+    private static readonly PerformanceOption[] Speeds =
+        [new("网关默认", null), new("标准", "default"), new("快速", "priority")];
+    private static readonly PerformanceOption[] Efforts =
+        [new("模型默认", null), new("low", "low"), new("medium", "medium"), new("high", "high"),
+            new("xhigh", "xhigh"), new("max", "max")];
+
+    private readonly Dictionary<Guid, IReadOnlyList<string>> _catalogs = [];
+    private WorkspaceSession? _workspace;
+    private Connection[] _connections = [];
+    private Connection? _connection;
+    private CancellationTokenSource? _loading;
+    private string? _catalogError;
+    private Action<Row>? _acceptOption;
+
+    internal event Action? Dismiss;
+    internal event Action? Accepted;
+    internal event Action<bool>? ManageConnections;
+
+    public ModelPicker() => InitializeComponent();
+
+    internal void Open(WorkspaceSession workspace)
+    {
+        _workspace = workspace;
+        _connections = workspace.ConfiguredModels
+            .GroupBy(profile => (profile.Provider, profile.BaseUrl.TrimEnd('/'), Key: profile.ResolveKey()))
+            .Select(group => new Connection(group.ToArray())).ToArray();
+        var connection = _connections.FirstOrDefault(item => item.Contains(workspace.Settings.Id))
+            ?? _connections.FirstOrDefault(item => item.Profile.CanBrowseCatalog)
+            ?? _connections.FirstOrDefault();
+        ShowBrowser();
+        QueryBox.Clear();
+        SelectConnection(connection);
+    }
+
+    internal void ResetCatalog()
+    {
+        _catalogs.Clear();
+        _loading?.Cancel();
+        _loading = null;
+        _connection = null;
+    }
+
+    private void SelectConnection(Connection? connection)
+    {
+        if (_connection?.Profile.Id != connection?.Profile.Id)
+        {
+            _loading?.Cancel();
+            _loading = null;
+            _catalogError = null;
+        }
+        _connection = connection;
+        UpdateBrowser();
+        if (connection?.Profile.CanBrowseCatalog == true && !_catalogs.ContainsKey(connection.Profile.Id))
+            _ = LoadCatalogAsync(connection.Profile);
+    }
+
+    private async Task LoadCatalogAsync(ModelSettings profile)
+    {
+        if (_loading != null || !ModelSettings.TryGetAddress(profile.BaseUrl, out var address))
+            return;
+
+        using var cancellation = new CancellationTokenSource();
+        _loading = cancellation;
+        _catalogError = null;
+        UpdateBrowser();
+        try
+        {
+            var catalog = await ModelClient.ListGatewayModelsAsync(profile.Provider, address, profile.ResolveKey(), cancellation.Token);
+            if (ReferenceEquals(_loading, cancellation))
+                _catalogs[profile.Id] = catalog.Models;
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+        catch (AssistantException error)
+        {
+            if (ReferenceEquals(_loading, cancellation))
+                _catalogError = error.Message;
+        }
+        finally
+        {
+            if (ReferenceEquals(_loading, cancellation))
+            {
+                _loading = null;
+                UpdateBrowser();
+            }
+        }
+    }
+
+    private void UpdateBrowser()
+    {
+        if (_workspace == null)
+            return;
+
+        var current = _workspace.Settings;
+        var profile = _connection?.Profile;
+        var query = QueryBox.Text.Trim();
+        var hasConnection = profile != null;
+        ConnectionBar.Visibility = Visible(hasConnection);
+        ConnectionText.Text = hasConnection ? ConnectionDescription(profile!) : "";
+        ConnectionButton.IsEnabled = _connections.Length > 1;
+        ConnectionArrow.Visibility = Visible(ConnectionButton.IsEnabled);
+        RefreshButton.IsEnabled = profile?.CanBrowseCatalog == true && _loading == null;
+        QueryBox.IsEnabled = hasConnection;
+        ManageText.Text = hasConnection ? "管理连接" : "添加连接";
+        ManageIcon.Content = Icon(hasConnection ? "IconSettings" : "IconAdd");
+        PerformancePanel.Visibility = Visible(current.CanTunePerformance);
+        SpeedValue.Text = PerformanceLabel(Speeds, current.ServiceTier);
+        EffortValue.Text = PerformanceLabel(Efforts, current.ReasoningEffort);
+
+        var rows = new List<Row>();
+        IReadOnlyList<string> discovered = [];
+        if (_connection != null && profile!.CanBrowseCatalog)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            if (_connection.Contains(current.Id) && current.IsAvailable)
+                AddModel(current.Model, current.Label, current.Id);
+            foreach (var saved in _connection.Profiles.Where(item => item.IsAvailable))
+                AddModel(saved.Model, saved.Label, saved.Id);
+
+            if (_catalogs.TryGetValue(profile.Id, out var models))
+            {
+                discovered = models;
+                var connectionId = _connection.Contains(current.Id) ? current.Id : profile.Id;
+                foreach (var model in discovered)
+                    AddModel(model, model, connectionId);
+            }
+
+            void AddModel(string model, string label, Guid id)
+            {
+                if (!seen.Add(model) || (!model.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                    !label.Contains(query, StringComparison.OrdinalIgnoreCase)))
+                    return;
+
+                var active = current.Id == id && current.Model == model;
+                rows.Add(new Row(label, model == label ? profile.ConnectionLabel : model,
+                    Icon("IconModel"), active, model, id));
+            }
+        }
+
+        ModelsList.ItemsSource = rows;
+        ModelsList.Visibility = Visible(rows.Count > 0);
+        var canEnterModel = profile?.CanBrowseCatalog == true && rows.Count == 0 && ModelSettings.IsModelName(query);
+        ManualButton.Visibility = Visible(canEnterModel);
+        ManualText.Text = $"使用模型 ID  {query}";
+        SetCatalogStatus(profile, discovered.Count, rows.Count);
+    }
+
+    private void SetCatalogStatus(ModelSettings? profile, int discovered, int matches)
+    {
+        CatalogStatus.Text = profile == null ? "保存 API 连接后，可在这里搜索和选择模型。"
+            : !profile.CanBrowseCatalog ? "请到「管理连接」补充 API 密钥。"
+            : _loading != null ? "正在读取模型列表…"
+            : _catalogError != null ? (matches > 0 ? "暂时无法刷新模型列表。" : "无法读取模型列表，可直接输入模型 ID。")
+            : discovered == 0 ? "此连接未返回模型列表，可直接输入模型 ID。"
+            : matches == 0 ? "没有匹配的模型。"
+            : "";
+        CatalogStatus.Visibility = Visible(CatalogStatus.Text.Length > 0);
+        CatalogStatus.ToolTip = _catalogError;
+    }
+
+    private static string PerformanceLabel(PerformanceOption[] options, string? value) =>
+        options.FirstOrDefault(option => option.Value == value)?.Label ?? value ?? options[0].Label;
+
+    private static string ConnectionDescription(ModelSettings profile) =>
+        $"{profile.ConnectionLabel} · {ModelPresets.ProtocolName(profile.Provider)}";
+
+    private static Visibility Visible(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
+    private Geometry Icon(string key) => (Geometry)FindResource(key);
+
+    private void Query_Changed(object sender, TextChangedEventArgs e) => UpdateBrowser();
+    private void Refresh_Click(object sender, RoutedEventArgs e)
+    {
+        if (_connection?.Profile is { CanBrowseCatalog: true } profile)
+            _ = LoadCatalogAsync(profile);
+    }
+
+    private void Manage_Click(object sender, RoutedEventArgs e) => ManageConnections?.Invoke(_connections.Length == 0);
+
+    private void UseModel(Guid connectionId, string model)
+    {
+        if (_workspace?.SelectModel(connectionId, model) == true)
+            Accepted?.Invoke();
+    }
+
+    private void Manual_Click(object sender, RoutedEventArgs e)
+    {
+        if (_connection != null)
+            UseModel(_connection.Profile.Id, QueryBox.Text.Trim());
+    }
+
+    private void Models_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (RowUnderPointer(ModelsList, e) is { Value: { } model } row)
+            UseModel(row.ConnectionId, model);
+    }
+
+    private void Options_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (RowUnderPointer(OptionsList, e) is { } row)
+            _acceptOption?.Invoke(row);
+    }
+
+    private static Row? RowUnderPointer(ListBox list, MouseButtonEventArgs e) =>
+        (ItemsControl.ContainerFromElement(list, (DependencyObject)e.OriginalSource) as ListBoxItem)?.DataContext as Row;
+
+    private void Connections_Click(object sender, RoutedEventArgs e) =>
+        ShowOptions("选择连接", _connections.Select(item => new Row(ConnectionDescription(item.Profile),
+            item.Profile.Name.Length > 0 ? item.Profile.Name : item.Profile.BaseUrl, Icon("IconModel"),
+            item == _connection, ConnectionId: item.Profile.Id)), row =>
+        {
+            SelectConnection(_connections.First(item => item.Profile.Id == row.ConnectionId));
+            ShowBrowser();
+        }, showPerformanceHint: false);
+
+    private void Speed_Click(object sender, RoutedEventArgs e) => ShowPerformanceOptions(adjustSpeed: true);
+    private void Effort_Click(object sender, RoutedEventArgs e) => ShowPerformanceOptions(adjustSpeed: false);
+
+    private void ShowPerformanceOptions(bool adjustSpeed)
+    {
+        if (_workspace == null)
+            return;
+        var current = _workspace.Settings;
+        var value = adjustSpeed ? current.ServiceTier : current.ReasoningEffort;
+        var options = adjustSpeed ? Speeds : Efforts;
+        ShowOptions(adjustSpeed ? "速度" : "思考强度", options.Select(option =>
+            new Row(option.Label, "", Icon(adjustSpeed ? "IconClock" : "IconSettings"), option.Value == value, option.Value)),
+            row =>
+            {
+                _workspace.SetModelPerformance(adjustSpeed ? row.Value : current.ServiceTier,
+                    adjustSpeed ? current.ReasoningEffort : row.Value);
+                UpdateBrowser();
+                ShowBrowser();
+            }, showPerformanceHint: true);
+    }
+
+    private void ShowOptions(string title, IEnumerable<Row> rows, Action<Row> accept, bool showPerformanceHint)
+    {
+        _acceptOption = accept;
+        OptionsTitle.Text = title;
+        OptionsList.ItemsSource = rows.ToArray();
+        OptionsHint.Visibility = Visible(showPerformanceHint);
+        BrowserPanel.Visibility = Visibility.Collapsed;
+        OptionsPanel.Visibility = Visibility.Visible;
+        Dispatcher.BeginInvoke(() => FocusList(OptionsList), DispatcherPriority.Input);
+    }
+
+    private void ShowBrowser()
+    {
+        _acceptOption = null;
+        OptionsPanel.Visibility = Visibility.Collapsed;
+        BrowserPanel.Visibility = Visibility.Visible;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (BrowserPanel.IsVisible)
+            {
+                if (QueryBox.IsEnabled)
+                    QueryBox.Focus();
+                else
+                    ManageButton.Focus();
+            }
+        }, DispatcherPriority.Input);
+    }
+
+    private void Back_Click(object sender, RoutedEventArgs e) => ShowBrowser();
+
+    private static void FocusList(ListBox list)
+    {
+        if (list.Items.Count == 0)
+            return;
+        var first = list.Items.OfType<Row>().FirstOrDefault(row => row.IsCurrent) ?? list.Items[0];
+        list.SelectedItem = first;
+        list.ScrollIntoView(first);
+        list.UpdateLayout();
+        (list.ItemContainerGenerator.ContainerFromItem(first) as ListBoxItem)?.Focus();
+    }
+
+    private void Picker_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            if (OptionsPanel.IsVisible)
+                ShowBrowser();
+            else
+                Dismiss?.Invoke();
+        }
+        else if (e.Key == Key.Down && QueryBox.IsKeyboardFocused && ModelsList.Items.Count > 0)
+        {
+            e.Handled = true;
+            FocusList(ModelsList);
+        }
+        else if (e.Key == Key.Enter && OptionsList.IsKeyboardFocusWithin && OptionsList.SelectedItem is Row option)
+        {
+            e.Handled = true;
+            _acceptOption?.Invoke(option);
+        }
+        else if (e.Key == Key.Enter && (QueryBox.IsKeyboardFocused || ModelsList.IsKeyboardFocusWithin) &&
+            (ModelsList.SelectedItem as Row ?? ModelsList.Items.OfType<Row>().FirstOrDefault()) is { Value: { } model } row)
+        {
+            e.Handled = true;
+            UseModel(row.ConnectionId, model);
+        }
+        else if (e.Key == Key.Enter && QueryBox.IsKeyboardFocused && ManualButton.IsVisible)
+        {
+            e.Handled = true;
+            Manual_Click(sender, e);
+        }
+    }
+}
