@@ -2,6 +2,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace LeysenaAI;
 
@@ -25,6 +26,22 @@ internal sealed class WorkspaceStore : IDisposable
             FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
     }
 
+    public Appearance LoadAppearance()
+    {
+        var path = Path.Combine(_root, "appearance.json");
+        try
+        {
+            return File.Exists(path) && ReadJson<string>(path) == "dark" ? Appearance.Dark : Appearance.Standard;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return Appearance.Standard;
+        }
+    }
+
+    public void SaveAppearance(Appearance appearance) => WriteText(Path.Combine(_root, "appearance.json"),
+        JsonSerializer.Serialize(appearance == Appearance.Dark ? "dark" : "standard", JsonOptions));
+
     public IReadOnlyList<Conversation> LoadHistory(List<string> unreadableFiles)
     {
         var conversations = new List<Conversation>();
@@ -36,7 +53,9 @@ internal sealed class WorkspaceStore : IDisposable
                 if (conversation.Id.ToString("N") != Path.GetFileNameWithoutExtension(path) ||
                     conversation.Messages is not { Count: > 0 } ||
                     conversation.Messages.Any(message => message == null || message.Text == null ||
-                        message.Steps == null || message.Attachments == null))
+                        message.Steps == null || message.Attachments == null || message.Images == null ||
+                        message.Images.Count > ImageAttachment.MaxPerTurn ||
+                        message.Images.Any(image => image is not { IsValid: true })))
                     throw new InvalidDataException();
 
                 conversations.Add(conversation);
@@ -71,7 +90,8 @@ internal sealed class WorkspaceStore : IDisposable
         var ids = new HashSet<Guid>();
         foreach (var item in saved.Items)
         {
-            if (item?.Profile is not { IsValid: true } profile || !ids.Add(profile.Id))
+            if (item?.Profile is not { IsConnectionValid: true } profile ||
+                (profile.Model != "" && !ModelSettings.IsModelName(profile.Model)) || !ids.Add(profile.Id))
                 throw new InvalidDataException();
 
             if (item.ProtectedKey is { Length: > 0 } encrypted)
@@ -91,13 +111,13 @@ internal sealed class WorkspaceStore : IDisposable
             profiles.Add(profile);
         }
 
-        return new ModelProfiles(saved.DefaultId, profiles);
+        return new ModelProfiles(saved.DefaultId, profiles, saved.DefaultSelection);
     }
 
     public void SaveModelProfiles(ModelProfiles profiles)
     {
         var saved = new StoredProfiles(profiles.DefaultId,
-            profiles.Items.Select(profile => new StoredModel(profile, ProtectKey(profile))).ToArray());
+            profiles.Items.Select(profile => new StoredModel(profile, ProtectKey(profile))).ToArray(), profiles.DefaultSelection);
         WriteText(Path.Combine(_root, "models.json"), JsonSerializer.Serialize(saved, JsonOptions));
     }
 
@@ -141,7 +161,8 @@ internal sealed class WorkspaceStore : IDisposable
         Encoding.UTF8.GetBytes($"{profile.Id:N}\n{profile.Provider}\n{profile.BaseUrl}");
 
     private sealed record StoredModel(ModelSettings Profile, byte[]? ProtectedKey);
-    private sealed record StoredProfiles(Guid DefaultId, IReadOnlyList<StoredModel> Items);
+    private sealed record StoredProfiles(Guid DefaultId, IReadOnlyList<StoredModel> Items,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ModelSelection? DefaultSelection = null);
 
     public IReadOnlyList<LibraryDocument> LoadLibrary(List<string> unreadableFiles)
     {
@@ -188,6 +209,29 @@ internal sealed class WorkspaceStore : IDisposable
     public void SaveAutomation(AutomationData data) =>
         WriteText(Path.Combine(_root, "schedules.json"), JsonSerializer.Serialize(data, JsonOptions));
 
+    public bool? GetTradingDay(DateOnly date)
+    {
+        var path = Path.Combine(_root, "work", "stock-monitor", "trading-day-cache.json");
+        try
+        {
+            if (File.Exists(path) && ReadJson<TradingDayCache>(path) is { IsTradingDay: not null } cache && cache.Date == date)
+                return cache.IsTradingDay;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
+
+        var open = StockBriefing.ScheduledTradingDay(date);
+        if (open.HasValue)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                WriteText(path, JsonSerializer.Serialize(new TradingDayCache(date, open.Value), JsonOptions));
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+        return open;
+    }
+
     public async Task<WorkArtifact> SaveArtifactAsync(string fileName, string content, CancellationToken cancellationToken)
     {
         var artifact = new WorkArtifact(Guid.NewGuid(), fileName);
@@ -198,7 +242,10 @@ internal sealed class WorkspaceStore : IDisposable
         return artifact;
     }
 
-    public static Task ExportAsync(string path, string content) => WriteTextAsync(path, content, CancellationToken.None);
+    public static Task ExportAsync(string path, string content) =>
+        Path.GetExtension(path).Equals(".docx", StringComparison.OrdinalIgnoreCase)
+            ? WriteFileAsync(path, temporaryPath => Task.Run(() => WordExport.Write(temporaryPath, content)), CancellationToken.None)
+            : WriteTextAsync(path, content, CancellationToken.None);
 
     private static T ReadJson<T>(string path) =>
         JsonSerializer.Deserialize<T>(File.ReadAllText(path), JsonOptions) ?? throw new InvalidDataException();
@@ -217,12 +264,16 @@ internal sealed class WorkspaceStore : IDisposable
         }
     }
 
-    private static async Task WriteTextAsync(string path, string content, CancellationToken cancellationToken)
+    private static Task WriteTextAsync(string path, string content, CancellationToken cancellationToken) =>
+        WriteFileAsync(path, temporaryPath => File.WriteAllTextAsync(temporaryPath, content, new UTF8Encoding(false), cancellationToken),
+            cancellationToken);
+
+    private static async Task WriteFileAsync(string path, Func<string, Task> write, CancellationToken cancellationToken)
     {
         var temporaryPath = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
-            await File.WriteAllTextAsync(temporaryPath, content, new UTF8Encoding(false), cancellationToken);
+            await write(temporaryPath);
             cancellationToken.ThrowIfCancellationRequested();
             File.Move(temporaryPath, path, overwrite: true);
         }

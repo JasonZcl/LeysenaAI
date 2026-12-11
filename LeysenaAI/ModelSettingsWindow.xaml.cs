@@ -5,12 +5,12 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media;
 
 namespace LeysenaAI;
 
 public partial class ModelSettingsWindow : Window
 {
+    private const string ManualModelHint = "可从网关控制台复制模型 ID，再点「测试连接」。";
     private sealed record CatalogRequest(CancellationTokenSource Cancellation, bool UsesAccountKey);
 
     private readonly WorkspaceSession _workspace;
@@ -26,8 +26,8 @@ public partial class ModelSettingsWindow : Window
         _workspace = workspace;
         InitializeComponent();
         PresetBox.ItemsSource = ModelPresets.All;
-        var settings = workspace.Settings;
-        RefreshProfiles(settings.Id != Guid.Empty ? settings : workspace.ConfiguredModels.FirstOrDefault());
+        RefreshProfiles(workspace.ConfiguredModels.FirstOrDefault(profile => profile.Id == workspace.Settings.Id)
+            ?? workspace.ConfiguredModels.FirstOrDefault());
     }
 
     private ModelPreset Preset => (ModelPreset)PresetBox.SelectedItem;
@@ -52,7 +52,7 @@ public partial class ModelSettingsWindow : Window
         CancelCatalogLoad();
         _refreshing = true;
         _editing = profile;
-        EditorTitle.Text = profile == null ? "添加模型" : "编辑模型";
+        EditorTitle.Text = profile == null ? "添加连接" : "编辑连接";
         RemoveButton.Visibility = profile == null ? Visibility.Collapsed : Visibility.Visible;
         PresetBox.SelectedItem = profile?.Preset ?? (profile == null ? ModelPresets.OpenAi : ModelPresets.Find("custom"));
         SelectProtocol(profile?.Provider ?? Preset.Provider);
@@ -61,6 +61,8 @@ public partial class ModelSettingsWindow : Window
         NameBox.Text = profile?.Name ?? "";
         KeyBox.Clear();
         RememberKeyBox.IsChecked = profile?.RememberKey ?? false;
+        SelectPerformanceOption(SpeedBox, profile?.ServiceTier);
+        SelectPerformanceOption(EffortBox, profile?.ReasoningEffort);
         _refreshing = false;
         RefreshHints();
         RefreshCatalogHint();
@@ -70,7 +72,12 @@ public partial class ModelSettingsWindow : Window
     private void SelectProtocol(ModelProvider provider) =>
         ProtocolBox.SelectedItem = ProtocolBox.Items.OfType<ComboBoxItem>().FirstOrDefault(item => Equals(item.Tag, provider));
 
-    private void Add_Click(object sender, RoutedEventArgs e)
+    private static void SelectPerformanceOption(ComboBox box, string? value) =>
+        box.SelectedItem = box.Items.OfType<ComboBoxItem>().FirstOrDefault(item => Equals(item.Tag, value)) ?? box.Items[0];
+
+    private void Add_Click(object sender, RoutedEventArgs e) => AddConnection();
+
+    internal void AddConnection()
     {
         if (_connectionTest != null)
             return;
@@ -100,6 +107,8 @@ public partial class ModelSettingsWindow : Window
         ResetModelOptions(preset.SuggestedModel);
         KeyBox.Clear();
         RememberKeyBox.IsChecked = _editing?.RememberKey == true && CanReuseKey(preset.BaseUrl);
+        SpeedBox.SelectedIndex = 0;
+        EffortBox.SelectedIndex = 0;
         _refreshing = false;
         RefreshHints();
         RefreshCatalogHint();
@@ -116,6 +125,7 @@ public partial class ModelSettingsWindow : Window
             CancelCatalogLoad();
             ResetModelOptions(ModelBox.Text);
             RefreshCatalogHint();
+            ClearStatus();
         }
 
         RefreshHints();
@@ -154,6 +164,7 @@ public partial class ModelSettingsWindow : Window
     private void RefreshHints()
     {
         CustomProtocol.Visibility = Preset.Id == "custom" ? Visibility.Visible : Visibility.Collapsed;
+        PerformanceOptions.Visibility = ModelSettings.SupportsPerformanceOptions(Provider) ? Visibility.Visible : Visibility.Collapsed;
         ProtocolHint.Text = Preset.Id == "custom" ? "可配置自建网关或本机模型服务器。" : Preset.Protocol;
         var address = NormalizeAddress(AddressBox.Text, Provider);
         if (CanReuseKey(address))
@@ -174,8 +185,9 @@ public partial class ModelSettingsWindow : Window
     {
         var hasOfficialCatalog = OfficialModelCatalog.Find(Preset.Id) != null;
         CatalogActionButton.Content = hasOfficialCatalog ? "打开官网目录" : "查账号模型";
-        CatalogActionButton.ToolTip = hasOfficialCatalog ? "在浏览器中查看服务商官网目录" : "使用当前密钥查询此网关允许调用的模型";
-        ShowCatalogStatus(hasOfficialCatalog ? "从服务商官网获取公开型号，无需填写密钥。" : "可拉取公开型号，或查询账号模型。");
+        CatalogActionButton.ToolTip = hasOfficialCatalog ? "在浏览器中查看服务商官网目录" : "使用当前密钥查询网关的账号模型列表";
+        ShowCatalogStatus(hasOfficialCatalog ? "从服务商官网获取公开型号，无需填写密钥。" :
+            "按所选协议查询网关目录。需要授权时，可点「查账号模型」。");
     }
 
     private bool CanReuseKey(string address) => _editing is { ApiKey.Length: > 0 } previous &&
@@ -184,6 +196,23 @@ public partial class ModelSettingsWindow : Window
     private static string NormalizeAddress(string address, ModelProvider provider)
     {
         address = address.Trim().TrimEnd('/');
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var endpoint) ||
+            endpoint.UserInfo.Length > 0 || endpoint.Fragment.Length > 0 ||
+            !ModelSettings.TryGetAddress(endpoint.GetLeftPart(UriPartial.Path), out _))
+            return address;
+
+        var path = endpoint.AbsolutePath.TrimEnd('/');
+        var origin = endpoint.GetLeftPart(UriPartial.Authority);
+        if (path.EndsWith("/models", StringComparison.Ordinal))
+            return origin + path[..^"/models".Length];
+        if (provider == ModelProvider.Gemini)
+        {
+            var modelsSegment = path.LastIndexOf("/models/", StringComparison.Ordinal);
+            if (modelsSegment >= 0 && (path.EndsWith(":generateContent", StringComparison.Ordinal) ||
+                path.EndsWith(":streamGenerateContent", StringComparison.Ordinal)))
+                return origin + path[..modelsSegment];
+        }
+
         var suffix = provider switch
         {
             ModelProvider.Compatible => "/chat/completions",
@@ -191,10 +220,11 @@ public partial class ModelSettingsWindow : Window
             ModelProvider.Claude => "/messages",
             _ => ""
         };
-        return suffix.Length > 0 && address.EndsWith(suffix, StringComparison.Ordinal) ? address[..^suffix.Length] : address;
+        return suffix.Length > 0 && endpoint.Query.Length == 0 && path.EndsWith(suffix, StringComparison.Ordinal)
+            ? origin + path[..^suffix.Length] : address;
     }
 
-    private ModelSettings? ReadEditor(bool needKey)
+    private ModelSettings? ReadEditor(bool needKey, bool needModel = true)
     {
         var address = NormalizeAddress(AddressBox.Text, Provider);
         if (!ModelSettings.TryGetAddress(address, out var endpoint))
@@ -202,13 +232,14 @@ public partial class ModelSettingsWindow : Window
 
         address = endpoint.AbsoluteUri.TrimEnd('/');
         var name = ModelBox.Text.Trim();
-        if (!ModelSettings.IsModelName(name))
+        if ((needModel || name.Length > 0) && !ModelSettings.IsModelName(name))
             return Invalid("请填写或选择一个有效的模型 ID。", ModelBox);
 
         var key = ReadKeyFor(address);
         if (key.Any(char.IsWhiteSpace))
             return Invalid("API 密钥应当为一行连续字符。", KeyBox);
 
+        var supportsPerformanceOptions = ModelSettings.SupportsPerformanceOptions(Provider);
         var settings = new ModelSettings
         {
             Id = _editing?.Id ?? Guid.NewGuid(),
@@ -218,7 +249,9 @@ public partial class ModelSettingsWindow : Window
             Model = name,
             Name = NameBox.Text.Trim(),
             ApiKey = key,
-            RememberKey = key.Length > 0 && RememberKeyBox.IsChecked == true
+            RememberKey = key.Length > 0 && RememberKeyBox.IsChecked == true,
+            ServiceTier = supportsPerformanceOptions ? (SpeedBox.SelectedItem as ComboBoxItem)?.Tag as string : null,
+            ReasoningEffort = supportsPerformanceOptions ? (EffortBox.SelectedItem as ComboBoxItem)?.Tag as string : null
         };
         return needKey && settings.RequiresKey && settings.ResolveKey().Length == 0
             ? Invalid("请填写该服务商的 API 密钥。", KeyBox)
@@ -276,25 +309,22 @@ public partial class ModelSettingsWindow : Window
         var load = new CatalogRequest(cancellation, useAccountKey);
         _catalogLoad = load;
         SetCatalogLoading(true);
-        ShowCatalogStatus(useAccountKey ? "正在查询账号可用的模型…" :
-            source == null ? "正在读取公开模型列表…" : "正在读取服务商官网…");
+        ShowCatalogStatus(useAccountKey ? "正在按所选协议查询账号模型…" :
+            source == null ? "正在按所选协议查询网关的公开模型…" : "正在读取服务商官网…");
         try
         {
-            IReadOnlyList<string> models;
-            if (source != null)
-                models = await OfficialModelCatalog.FetchAsync(source, cancellation.Token);
-            else if (useAccountKey)
-                models = await ModelClient.ListAccountModelsAsync(provider, address!, key, cancellation.Token);
-            else
-                models = await ModelClient.ListPublicModelsAsync(provider, address!, cancellation.Token);
+            var gateway = source == null
+                ? await ModelClient.ListGatewayModelsAsync(provider, address!, key, cancellation.Token)
+                : null;
+            var models = gateway?.Models ?? await OfficialModelCatalog.FetchAsync(source!, cancellation.Token);
 
             if (_catalogLoad != load)
                 return;
 
             if (models.Count == 0)
             {
-                ShowCatalogStatus(useAccountKey ? "网关没有为此账号返回模型，请检查账号权限。" :
-                    source == null ? "服务未返回公开型号，可手动填写模型 ID。" :
+                ShowCatalogStatus(useAccountKey ? "网关没有为此账号返回模型。" + ManualModelHint :
+                    source == null ? "网关未返回公开型号。可点「查账号模型」，或手动填写模型 ID。" :
                     "官网未返回可读取的型号，可以打开官网目录查看。");
                 return;
             }
@@ -303,8 +333,9 @@ public partial class ModelSettingsWindow : Window
             var entered = ModelBox.Text;
             SetModelOptions(models, entered.Length == 0 ? models[0] : entered);
             _hasAccountModelOptions = useAccountKey;
-            ShowCatalogStatus(useAccountKey ? $"已查到 {models.Count} 个账号模型，可从列表选择完整 ID。" :
-                source == null ? $"已获取 {models.Count} 个公开型号。" : $"已从官网获取 {models.Count} 个公开型号。");
+            var kind = useAccountKey ? "账号模型" : "公开模型";
+            ShowCatalogStatus(gateway == null ? $"已从官网获取 {models.Count} 个公开型号。" :
+                $"已从 {gateway.Address.AbsolutePath} 获取 {models.Count} 个{kind}。");
             if (openOptions)
                 ModelBox.IsDropDownOpen = true;
         }
@@ -314,8 +345,9 @@ public partial class ModelSettingsWindow : Window
             if (_catalogLoad == load)
             {
                 var hint = source != null ? " 可打开官网目录查看型号。" :
-                    !useAccountKey && error.StatusCode is (HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                        ? " 可点击「查账号模型」。" : "";
+                    error.StatusCode is (HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                        ? useAccountKey ? " 请检查密钥和模型查询权限。" : " 可点击「查账号模型」。"
+                        : " " + ManualModelHint;
                 ShowCatalogStatus(error.Message + hint, error: true);
             }
         }
@@ -351,7 +383,7 @@ public partial class ModelSettingsWindow : Window
     private void ShowCatalogStatus(string message, bool error = false)
     {
         CatalogHint.Text = message;
-        CatalogHint.Foreground = error ? Brushes.DarkRed : (Brush)FindResource("MutedBrush");
+        CatalogHint.SetResourceReference(TextBlock.ForegroundProperty, error ? "ErrorBrush" : "MutedBrush");
     }
 
     private async void CatalogAction_Click(object sender, RoutedEventArgs e)
@@ -406,7 +438,6 @@ public partial class ModelSettingsWindow : Window
         Editor.IsEnabled = enabled;
         ProfilesBox.IsEnabled = enabled;
         SaveButton.IsEnabled = enabled;
-        SaveAndUseButton.IsEnabled = enabled;
         TestButton.IsEnabled = enabled;
         RemoveButton.IsEnabled = enabled;
     }
@@ -416,7 +447,7 @@ public partial class ModelSettingsWindow : Window
 
     private void SaveProfile(bool use)
     {
-        if (ReadEditor(needKey: use) is not { } settings)
+        if (ReadEditor(needKey: use, needModel: use) is not { } settings)
             return;
 
         if (!WriteProfiles(() => _workspace.SaveModel(settings, use)))
@@ -427,14 +458,14 @@ public partial class ModelSettingsWindow : Window
         else
         {
             RefreshProfiles(settings);
-            ShowStatus("配置已保存。");
+            ShowStatus("连接已保存，可在聊天输入框中选择模型。");
         }
     }
 
     private void Remove_Click(object sender, RoutedEventArgs e)
     {
         if (_editing is not { } profile ||
-            MessageBox.Show(this, $"移除「{profile.Label}」的模型配置？", "移除配置",
+            MessageBox.Show(this, $"移除「{profile.Label}」的连接？", "移除连接",
                 MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
             return;
 
@@ -457,7 +488,7 @@ public partial class ModelSettingsWindow : Window
     private void ShowStatus(string text, bool error = false)
     {
         StatusLine.Text = text;
-        StatusLine.Foreground = error ? Brushes.DarkRed : (Brush)FindResource("AccentBrush");
+        StatusLine.SetResourceReference(TextBlock.ForegroundProperty, error ? "ErrorBrush" : "AccentBrush");
         StatusLine.Visibility = Visibility.Visible;
     }
 

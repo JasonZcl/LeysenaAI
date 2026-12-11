@@ -18,7 +18,7 @@ public partial class LibraryPage : System.Windows.Controls.UserControl
         var picker = new OpenFileDialog
         {
             Title = "导入到资料库",
-            Filter = "文本资料 (*.txt;*.md;*.csv)|*.txt;*.md;*.csv",
+            Filter = TextAttachments.FileFilter,
             Multiselect = true,
             CheckFileExists = true
         };
@@ -29,7 +29,7 @@ public partial class LibraryPage : System.Windows.Controls.UserControl
     private void Reference_Click(object sender, RoutedEventArgs e)
     {
         if (DataContext is WorkspaceSession workspace && workspace.Library.Selected is { } document)
-            workspace.ReferenceLibraryDocument(document);
+            workspace.ReferenceLibraryDocuments([document]);
     }
 
     private void Remove_Click(object sender, RoutedEventArgs e)

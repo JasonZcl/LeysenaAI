@@ -43,13 +43,8 @@ public partial class SchedulePage : UserControl
 
     private void OpenRun_Click(object sender, RoutedEventArgs e)
     {
-        if (DataContext is not WorkspaceSession workspace || sender is not Button { DataContext: ScheduledRun { ConversationId: { } id } })
-            return;
-
-        var conversation = workspace.History.FirstOrDefault(item => item.Id == id);
-        if (conversation != null)
-            workspace.OpenConversation(conversation);
-        else
-            workspace.Automation.Notice = "未找到这次运行的会话。";
+        if (sender is Button { DataContext: ScheduledRun { CanOpen: true } run } &&
+            Window.GetWindow(this) is MainWindow window)
+            window.OpenScheduledRun(run);
     }
 }

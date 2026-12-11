@@ -6,8 +6,8 @@
                 <Ellipse Canvas.Left="50" Canvas.Top="-12" Width="256" Height="252">
                     <Ellipse.Fill>
                         <RadialGradientBrush>
-                            <GradientStop Color="#A792F7" Offset="0" />
-                            <GradientStop Color="#00A792F7" Offset="1" />
+                            <GradientStop Color="{DynamicResource ArtworkGlow}" Offset="0" />
+                            <GradientStop Color="{DynamicResource ArtworkGlowTransparent}" Offset="1" />
                         </RadialGradientBrush>
                     </Ellipse.Fill>
                 </Ellipse>

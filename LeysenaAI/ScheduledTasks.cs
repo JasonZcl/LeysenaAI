@@ -4,7 +4,7 @@ using System.Text.Json.Serialization;
 
 namespace LeysenaAI;
 
-public enum ScheduleFrequency { Once, Daily, Weekdays, Weekly }
+public enum ScheduleFrequency { Once, Daily, Weekdays, Weekly, Interval }
 
 public sealed record ScheduledJob
 {
@@ -12,8 +12,11 @@ public sealed record ScheduledJob
     public string Name { get; init; } = "";
     public string Prompt { get; init; } = "";
     public Guid ModelId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ModelSelection? ModelSelection { get; init; }
     public WorkflowKind Workflow { get; init; }
     public ScheduleFrequency Frequency { get; init; }
+    public int IntervalMinutes { get; init; } = 5;
     public DateOnly FirstDate { get; init; } = DateOnly.FromDateTime(DateTime.Today);
     public TimeOnly Time { get; init; } = new(9, 0);
     public IReadOnlyList<Guid> DocumentIds { get; init; } = [];
@@ -23,6 +26,7 @@ public sealed record ScheduledJob
     [JsonIgnore]
     public string RepeatLabel => Frequency switch
     {
+        ScheduleFrequency.Interval => $"每 {IntervalMinutes} 分钟",
         ScheduleFrequency.Daily => $"每天 {Time:HH:mm}",
         ScheduleFrequency.Weekdays => $"工作日 {Time:HH:mm}",
         ScheduleFrequency.Weekly => $"每周{Weekday(FirstDate.DayOfWeek)} {Time:HH:mm}",
@@ -58,6 +62,8 @@ public sealed record ScheduledRun(Guid Id, Guid JobId, string JobName, DateTimeO
         ReplyState.Complete => "已完成",
         ReplyState.Failed => "失败",
         ReplyState.Canceled => "已停止",
+        ReplyState.Skipped => "已跳过",
+        ReplyState.Partial => "部分完成",
         _ => "进行中"
     };
 
@@ -79,6 +85,19 @@ internal static class ScheduleTime
     {
         var zone = TimeZoneInfo.Local;
         var first = job.FirstDate;
+        if (job.Frequency == ScheduleFrequency.Interval)
+        {
+            if (job.IntervalMinutes <= 0)
+                return null;
+            var start = AtLocalTime(first, job.Time, zone);
+            if (start > after)
+                return start;
+
+            var step = TimeSpan.FromMinutes(job.IntervalMinutes).Ticks;
+            var next = start.UtcTicks + ((after.UtcTicks - start.UtcTicks) / step + 1) * step;
+            return next <= DateTimeOffset.MaxValue.UtcTicks ? new DateTimeOffset(next, TimeSpan.Zero) : null;
+        }
+
         if (job.Frequency == ScheduleFrequency.Once)
         {
             var occurrence = AtLocalTime(first, job.Time, zone);
@@ -137,6 +156,7 @@ internal sealed class ScheduledTasks : ObservableModel
             if (loaded.Jobs == null || loaded.Runs == null ||
                 loaded.Jobs.Any(job => job == null || job.Id == Guid.Empty || string.IsNullOrWhiteSpace(job.Name) ||
                     string.IsNullOrWhiteSpace(job.Prompt) || !Enum.IsDefined(job.Frequency) || !Enum.IsDefined(job.Workflow) ||
+                    (job.Frequency == ScheduleFrequency.Interval && job.IntervalMinutes <= 0) ||
                     job.DocumentIds == null || job.DocumentIds.Count > TextAttachments.MaxCount) ||
                 loaded.Runs.Any(run => run == null || run.Id == Guid.Empty))
                 throw new InvalidDataException();
@@ -155,6 +175,20 @@ internal sealed class ScheduledTasks : ObservableModel
 
     public IReadOnlyList<ScheduledJob> Jobs => _data.Jobs;
     public IEnumerable<ScheduledRun> RecentRuns => _data.Runs.Take(60);
+
+    public HashSet<Guid> JobIdsFor(Conversation conversation)
+    {
+        var ids = conversation.Messages.Where(message => message.ScheduledJobId.HasValue)
+            .Select(message => message.ScheduledJobId!.Value).ToHashSet();
+        var runIds = conversation.Messages.Where(message => message.ScheduledRunId.HasValue)
+            .Select(message => message.ScheduledRunId!.Value).ToHashSet();
+        foreach (var run in _data.Runs.Where(run => run.ConversationId == conversation.Id || runIds.Contains(run.Id)))
+            ids.Add(run.JobId);
+        return ids;
+    }
+
+    public IReadOnlyList<ScheduledRun> RunsFor(HashSet<Guid> jobs) =>
+        _data.Runs.Where(run => jobs.Contains(run.JobId)).Take(60).ToArray();
     public bool HasJobs => Jobs.Count > 0;
     public bool HasRuns => _data.Runs.Count > 0;
     public ScheduledJob? SelectedJob

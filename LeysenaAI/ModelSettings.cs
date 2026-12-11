@@ -19,6 +19,18 @@ public sealed record ModelSettings
     public string BaseUrl { get; init; } = OpenAiBase;
     public string Model { get; init; } = DefaultModel;
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ServiceTier { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ReasoningEffort { get; init; }
+
+    [JsonIgnore]
+    public bool CanTunePerformance => IsValid && SupportsPerformanceOptions(Provider);
+
+    internal static bool SupportsPerformanceOptions(ModelProvider provider) =>
+        provider is ModelProvider.OpenAI or ModelProvider.Compatible;
+
     [JsonIgnore]
     public string ApiKey { get; init; } = "";
 
@@ -26,7 +38,16 @@ public sealed record ModelSettings
     public bool RememberKey { get; init; }
 
     [JsonIgnore]
-    public string Label => Id == Guid.Empty ? "选择模型" : string.IsNullOrWhiteSpace(Name) ? Model : Name;
+    public string Label => Id == Guid.Empty ? "选择模型" : string.IsNullOrWhiteSpace(Name)
+        ? (Model.Length == 0 ? ConnectionLabel : Model) : Name;
+
+    [JsonIgnore]
+    public string ChatLabel => !IsValid ? "选择模型" :
+        ReasoningEffort is { Length: > 0 } effort ? $"{Label} · {effort}" : Label;
+
+    [JsonIgnore]
+    public string ConnectionLabel => Preset is { Id: not "custom" } preset ? preset.Name
+        : TryGetAddress(BaseUrl, out var address) ? address.Authority : "自定义 API";
 
     [JsonIgnore]
     public string Detail => Id == Guid.Empty ? "在模型中心添加连接" : $"{Preset?.Name ?? ModelPresets.ProtocolName(Provider)} · {Model}";
@@ -36,7 +57,10 @@ public sealed record ModelSettings
         !address.IsLoopback && (Provider != ModelProvider.Compatible || Preset?.EnvironmentKey != null);
 
     [JsonIgnore]
-    public bool IsAvailable => IsValid && (!RequiresKey || ResolveKey().Length > 0);
+    public bool CanBrowseCatalog => IsConnectionValid && (!RequiresKey || ResolveKey().Length > 0);
+
+    [JsonIgnore]
+    public bool IsAvailable => IsValid && CanBrowseCatalog;
 
     [JsonIgnore]
     public string ConnectionHint => Id != Guid.Empty && !IsAvailable ? $"{Detail} · 待配置密钥" : Detail;
@@ -63,11 +87,27 @@ public sealed record ModelSettings
             endpoint.UserInfo.Length == 0 && endpoint.Query.Length == 0 && endpoint.Fragment.Length == 0;
     }
 
-    internal bool IsValid => Enum.IsDefined(Provider) &&
-        Id != Guid.Empty && TryGetAddress(BaseUrl, out _) && IsModelName(Model);
+    internal bool IsConnectionValid => Enum.IsDefined(Provider) &&
+        Id != Guid.Empty && TryGetAddress(BaseUrl, out _);
+
+    internal bool IsValid => IsConnectionValid && IsModelName(Model);
 
     internal static bool IsModelName(string? name) =>
         !string.IsNullOrWhiteSpace(name) && name.Length <= 200 && !name.Any(char.IsWhiteSpace);
+}
+
+public sealed record ModelSelection(string Model, string? ServiceTier, string? ReasoningEffort)
+{
+    internal ModelSettings ApplyTo(ModelSettings connection) =>
+        connection.Id != Guid.Empty && ModelSettings.IsModelName(Model)
+            ? connection with
+            {
+                Model = Model,
+                Name = Model == connection.Model ? connection.Name : "",
+                ServiceTier = ServiceTier,
+                ReasoningEffort = ReasoningEffort
+            }
+            : connection;
 }
 
 public sealed record ModelPreset(string Id, string Name, ModelProvider Provider, string BaseUrl,
@@ -116,7 +156,7 @@ internal static class ModelPresets
     };
 }
 
-internal sealed record ModelProfiles(Guid DefaultId, IReadOnlyList<ModelSettings> Items)
+internal sealed record ModelProfiles(Guid DefaultId, IReadOnlyList<ModelSettings> Items, ModelSelection? DefaultSelection = null)
 {
     public static ModelProfiles Empty { get; } = new(Guid.Empty, []);
 
