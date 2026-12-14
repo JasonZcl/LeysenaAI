@@ -85,10 +85,10 @@ internal sealed class KnowledgeLibrary : ObservableModel
 
     public LibraryDocument? Find(Guid id) => Documents.FirstOrDefault(document => document.Id == id);
 
-    public async Task ImportAsync(IEnumerable<string> paths)
+    public async Task<IReadOnlyList<LibraryDocument>> ImportAsync(IEnumerable<string> paths)
     {
         if (IsImporting)
-            return;
+            return [];
 
         IsImporting = true;
         Notice = "正在导入资料…";
@@ -96,6 +96,7 @@ internal sealed class KnowledgeLibrary : ObservableModel
         var added = 0;
         var duplicates = 0;
         LibraryDocument? last = null;
+        var imported = new List<LibraryDocument>();
         try
         {
             foreach (var path in paths)
@@ -104,6 +105,7 @@ internal sealed class KnowledgeLibrary : ObservableModel
                 {
                     var attachment = await TextAttachments.ReadAsync(path);
                     last = StoreDocument(attachment.Name, attachment.Text, out var created);
+                    imported.Add(last);
                     if (created)
                         added++;
                     else
@@ -132,14 +134,15 @@ internal sealed class KnowledgeLibrary : ObservableModel
         {
             IsImporting = false;
         }
+        return imported.DistinctBy(document => document.Id).ToArray();
     }
 
-    public bool SaveArtifact(ChatMessage reply, out string message)
+    public LibraryDocument? SaveArtifact(ChatMessage reply, out string message)
     {
         if (reply.Artifact is not { } artifact || string.IsNullOrWhiteSpace(reply.Text))
         {
             message = "此文档还未生成完成。";
-            return false;
+            return null;
         }
 
         try
@@ -148,12 +151,12 @@ internal sealed class KnowledgeLibrary : ObservableModel
             Query = "";
             RefreshResults(document);
             message = created ? "已存入资料库。" : "资料库已收录这份文档。";
-            return true;
+            return document;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             message = "无法保存到资料库，请检查工作区权限。";
-            return false;
+            return null;
         }
     }
 

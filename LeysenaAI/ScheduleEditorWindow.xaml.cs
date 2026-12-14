@@ -105,12 +105,14 @@ public partial class ScheduleEditorWindow : Window
             return;
         }
         var workflow = WorkflowBox.SelectedItem is ComboBoxItem { Tag: WorkflowKind kind } ? kind : WorkflowKind.Document;
+        var existing = _workspace.Automation.Jobs.FirstOrDefault(item => item.Id == _jobId);
         var job = new ScheduledJob
         {
             Id = _jobId,
             Name = NameBox.Text.Trim(),
             Prompt = prompt,
             ModelId = model?.Id ?? Guid.Empty,
+            ProjectId = existing?.ProjectId,
             ModelSelection = model != null && ReferenceEquals(model, _selectedVariant) ? _selection : null,
             Workflow = workflow,
             Frequency = frequency,
@@ -121,7 +123,6 @@ public partial class ScheduleEditorWindow : Window
             Enabled = EnabledBox.IsChecked == true
         };
 
-        var existing = _workspace.Automation.Jobs.FirstOrDefault(item => item.Id == _jobId);
         var sameTime = existing != null && existing.FirstDate == job.FirstDate && existing.Time == time &&
             existing.Frequency == frequency && existing.IntervalMinutes == minutes;
         var next = sameTime && existing!.NextRunAt is { } oldRun ? oldRun : ScheduleTime.NextAfter(job, DateTimeOffset.UtcNow);

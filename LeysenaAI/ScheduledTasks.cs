@@ -14,6 +14,8 @@ public sealed record ScheduledJob
     public string Prompt { get; init; } = "";
     public Guid ModelId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? ProjectId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ModelSelection? ModelSelection { get; init; }
     public WorkflowKind Workflow { get; init; }
     public ScheduleFrequency Frequency { get; init; }

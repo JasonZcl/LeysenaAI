@@ -39,6 +39,9 @@
                     </Style>
                 </MenuItem.Style>
             </MenuItem>
+            <MenuItem Header="移动到项目" SubmenuOpened="ProjectMoveMenu_Opened">
+                <MenuItem Header="暂无其他项目" IsEnabled="False" />
+            </MenuItem>
         </ContextMenu>
         <Style x:Key="PlainAction" TargetType="Button" BasedOn="{StaticResource ButtonBase}">
             <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
@@ -262,6 +265,9 @@
                     </Border>
                     <StackPanel Orientation="Horizontal" Margin="-7,5,0,0">
                         <Button Style="{StaticResource MessageCopyAction}" Click="Copy_Click" />
+                        <Button Style="{StaticResource PlainAction}" Content="查看改动" Click="ChatCodeReview_Click"
+                                Visibility="{Binding HasCodeChanges, Converter={StaticResource VisibilityOf}}"
+                                IsEnabled="{Binding DataContext.IsIdle, RelativeSource={RelativeSource AncestorType=Window}}" />
                         <Button Style="{StaticResource PlainAction}" Content="重试" Click="Retry_Click"
                                 Visibility="{Binding CanRetry, Converter={StaticResource VisibilityOf}}"
                                 IsEnabled="{Binding DataContext.IsIdle, RelativeSource={RelativeSource AncestorType=Window}}" />
@@ -299,7 +305,7 @@
                         Click="New_Click" Height="39" Margin="0,2,0,12" ToolTip="新建对话 · Ctrl+N">
                     <StackPanel Orientation="Horizontal">
                         <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconAdd}" Width="17" Height="17" Margin="0,0,7,0" />
-                        <TextBlock Text="新建对话" />
+                        <TextBlock Text="{Binding NewChatLabel}" />
                     </StackPanel>
                 </Button>
 
@@ -375,7 +381,31 @@
                                 </Grid>
                             </DockPanel>
                         </Border>
-                        <TextBlock Text="会话" Margin="9,0,0,7" FontSize="12"
+                        <DockPanel Margin="0,-7,0,3">
+                            <Button DockPanel.Dock="Right" Style="{StaticResource ChromeButton}" Width="25" Height="23" Click="NewProject_Click"
+                                    ToolTip="新建项目" AutomationProperties.Name="侧栏新建项目">
+                                <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconAdd}" Width="15" Height="15" />
+                            </Button>
+                            <Button Style="{StaticResource SidebarButton}" Content="项目" Click="Projects_Click" Height="24"
+                                    Padding="9,2" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource SidebarMutedBrush}" />
+                        </DockPanel>
+                        <ScrollViewer MaxHeight="88" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="0,0,0,6">
+                            <ItemsControl ItemsSource="{Binding Projects}" AutomationProperties.Name="侧栏项目">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Button Style="{StaticResource SidebarButton}" Click="OpenProject_Click" Height="29"
+                                                Padding="9,4" ToolTip="{Binding Name}">
+                                            <DockPanel>
+                                                <ContentControl DockPanel.Dock="Left" Style="{StaticResource Icon}" Content="{StaticResource IconArchive}"
+                                                                Width="14" Height="14" Margin="0,0,6,0" />
+                                                <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                            </DockPanel>
+                                        </Button>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                        <TextBlock Text="{Binding HistoryHeading}" Margin="9,0,0,7" FontSize="12"
                                    Foreground="{DynamicResource SidebarMutedBrush}" FontWeight="SemiBold" />
                     </StackPanel>
                     <Grid>
@@ -533,6 +563,20 @@
                         <StackPanel Orientation="Horizontal">
                             <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconFile}" Width="15" Height="15" Margin="0,0,5,0" />
                             <TextBlock Text="本会话成果" />
+                        </StackPanel>
+                    </Button>
+                    <Button DockPanel.Dock="Right" Style="{StaticResource ButtonBase}" Click="CodeWorkspace_Click"
+                            Visibility="{Binding IsWorkbench, Converter={StaticResource VisibilityOf}}" VerticalAlignment="Center"
+                            AutomationProperties.Name="代码工作区" ToolTip="打开本地项目并在聊天中修改代码" Margin="0,0,4,0">
+                        <TextBlock Text="代码工作区" />
+                    </Button>
+                    <Button DockPanel.Dock="Left" Style="{StaticResource ButtonBase}" Click="ActiveProject_Click"
+                            Visibility="{Binding ShowProjectLink, Converter={StaticResource VisibilityOf}}"
+                            AutomationProperties.Name="返回当前项目" ToolTip="{Binding ActiveProject.Name}" Margin="0,0,7,0"
+                            VerticalAlignment="Center" BorderBrush="{DynamicResource DividerBrush}" Foreground="{DynamicResource AccentBrush}">
+                        <StackPanel Orientation="Horizontal">
+                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconArchive}" Width="14" Height="14" Margin="0,0,5,0" />
+                            <TextBlock Text="{Binding ActiveProject.Name}" MaxWidth="110" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
                     <TextBlock Text="{Binding PageTitle}" VerticalAlignment="Center" FontSize="14" FontWeight="SemiBold"
@@ -775,6 +819,8 @@
 
             <local:LibraryPage Grid.Row="1" Grid.RowSpan="2" Visibility="{Binding ShowLibrary, Converter={StaticResource VisibilityOf}}" />
             <local:SchedulePage x:Name="SchedulesPage" Grid.Row="1" Grid.RowSpan="2" Visibility="{Binding ShowSchedules, Converter={StaticResource VisibilityOf}}" />
+            <local:ProjectsPage x:Name="ProjectOverview" Grid.Row="1" Grid.RowSpan="2" Visibility="{Binding ShowProjects, Converter={StaticResource VisibilityOf}}" />
+            <local:CodeWorkspacePanel x:Name="CodePanel" Grid.Column="1" Grid.Row="1" Grid.RowSpan="2" Width="322" Visibility="Collapsed" />
 
             <Border x:Name="ChatAssetsPanel" Grid.Column="1" Grid.Row="1" Grid.RowSpan="2" Width="286" Visibility="Collapsed"
                     Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1,0,0,0">
@@ -803,6 +849,8 @@
                                                 <Button Style="{StaticResource PlainAction}" Click="ChatAssetJump_Click" Content="定位消息" />
                                                 <Button Style="{StaticResource PlainAction}" Click="Export_Click" Content="导出" />
                                                 <Button Style="{StaticResource PlainAction}" Click="SaveArtifactToLibrary_Click" Content="存入资料库" />
+                                                <Button Style="{StaticResource PlainAction}" Click="SaveArtifactToProject_Click" Content="加入项目资料"
+                                                        Visibility="{Binding DataContext.HasActiveProject, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource VisibilityOf}}" />
                                             </WrapPanel>
                                         </StackPanel>
                                     </Border>
@@ -984,13 +1032,24 @@
                                         </ControlTemplate>
                                     </TextBox.Template>
                                 </TextBox>
-                                <TextBlock Text="{Binding Placeholder}" FontSize="15" Foreground="{DynamicResource SubtleBrush}"
+                                <TextBlock FontSize="15" Foreground="{DynamicResource SubtleBrush}"
                                            IsHitTestVisible="False" Margin="1,1,0,0" TextWrapping="Wrap">
                                     <TextBlock.Style>
                                         <Style TargetType="TextBlock">
                                             <Setter Property="Visibility" Value="Collapsed" />
+                                            <Setter Property="Text" Value="{Binding Placeholder}" />
                                             <Style.Triggers>
                                                 <DataTrigger Binding="{Binding Current.Draft}" Value=""><Setter Property="Visibility" Value="Visible" /></DataTrigger>
+                                                <MultiDataTrigger>
+                                                    <MultiDataTrigger.Conditions>
+                                                        <Condition Binding="{Binding ActiveProject.HasCodeFolder}" Value="True" />
+                                                        <Condition Binding="{Binding IsTaskMode}" Value="False" />
+                                                    </MultiDataTrigger.Conditions>
+                                                    <Setter Property="Text" Value="输入消息，或描述要修改的项目代码…" />
+                                                </MultiDataTrigger>
+                                                <DataTrigger Binding="{Binding Visibility, ElementName=CodePanel}" Value="Visible">
+                                                    <Setter Property="Text" Value="描述要修改的代码…" />
+                                                </DataTrigger>
                                             </Style.Triggers>
                                         </Style>
                                     </TextBlock.Style>
@@ -1023,6 +1082,15 @@
                                 </Button>
                                 <Border DockPanel.Dock="Left" Background="{DynamicResource SecondarySurfaceBrush}" Padding="2" CornerRadius="10" VerticalAlignment="Center" Margin="7,0,0,0"
                                         IsEnabled="{Binding IsIdle}">
+                                    <Border.Style>
+                                        <Style TargetType="Border">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding Visibility, ElementName=CodePanel}" Value="Visible">
+                                                    <Setter Property="Visibility" Value="Collapsed" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Border.Style>
                                     <StackPanel Orientation="Horizontal">
                                         <Button Style="{StaticResource ModeButton}" Tag="{Binding IsChatMode}" Content="对话"
                                                 AutomationProperties.Name="对话模式" Click="ChatMode_Click" />
@@ -1030,6 +1098,19 @@
                                                 AutomationProperties.Name="任务模式" Click="TaskMode_Click" />
                                     </StackPanel>
                                 </Border>
+                                <TextBlock DockPanel.Dock="Left" Text="修改代码" VerticalAlignment="Center" Margin="8,0,4,0" FontSize="13"
+                                           Foreground="{DynamicResource AccentBrush}" FontWeight="SemiBold">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Visibility" Value="Collapsed" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding Visibility, ElementName=CodePanel}" Value="Visible">
+                                                    <Setter Property="Visibility" Value="Visible" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
                                 <Button x:Name="ModelPickerButton" HorizontalAlignment="Right" Style="{StaticResource ButtonBase}" Click="ModelPicker_Click"
                                         AutomationProperties.Name="切换模型" ToolTip="{Binding Settings.ConnectionHint}"
                                         Height="35" Margin="0,0,7,0" BorderBrush="{DynamicResource FieldBorderBrush}">

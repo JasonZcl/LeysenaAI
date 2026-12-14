@@ -32,6 +32,8 @@ public partial class MainWindow : Window
         ComposerModelPicker.Dismiss += DismissComposerModel;
         ComposerModelPicker.ManageConnections += OpenModelSettings;
         DataContext = _workspace;
+        CodePanel.Dismiss += () => SetCodePanelVisibility(false);
+        CodePanel.ShowConversation(_workspace.Current.Id);
         RefreshChatRuns();
         RefreshChatAssets();
         RefreshChatFollowUps();
@@ -77,7 +79,13 @@ public partial class MainWindow : Window
         else if (e.PropertyName is nameof(WorkspaceSession.IsWorkbench) or nameof(WorkspaceSession.Current))
         {
             if (e.PropertyName == nameof(WorkspaceSession.Current))
+            {
                 ChatAssetsPanel.Visibility = Visibility.Collapsed;
+                SetCodePanelVisibility(false);
+                CodePanel.ShowConversation(_workspace.Current.Id);
+            }
+            else if (!_workspace.IsWorkbench)
+                SetCodePanelVisibility(false);
             CloseComposerMenu();
             _dismissedToken = null;
             RefreshChatRuns();
@@ -206,10 +214,7 @@ public partial class MainWindow : Window
     private void Conversation_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button { DataContext: Conversation conversation })
-        {
-            _workspace.OpenConversation(conversation);
-            ShowLastMessage();
-        }
+            OpenProjectConversation(conversation);
     }
 
     private void Task_Click(object sender, RoutedEventArgs e)
@@ -432,6 +437,11 @@ public partial class MainWindow : Window
         {
             ShowLastMessage();
             FocusDraft(atEnd: true);
+            return;
+        }
+        if (_workspace.IsIdle && GetCodeMode(current, out var folder) is { } codeMode && codeMode != CodeRequestMode.Chat)
+        {
+            await SendCodeFromComposerAsync(current, folder, codeMode);
             return;
         }
 

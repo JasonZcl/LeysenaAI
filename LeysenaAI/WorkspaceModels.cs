@@ -66,6 +66,7 @@ public sealed class ChatMessage : ObservableModel
     private string _notice = "";
     private ReplyState _state;
     private WorkArtifact? _artifact;
+    private CodeRunResult? _codeResult;
 
     public bool IsUser { get; init; }
     public string ModelLabel { get; init; } = "";
@@ -74,6 +75,12 @@ public sealed class ChatMessage : ObservableModel
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool IsScheduleNote { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsCodeSuggestion { get; init; }
+
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    internal CodeRequestMode CodeMode { get; init; }
 
     [JsonIgnore]
     public bool CanCreateSchedule => IsUser && !IsScheduleNote && ScheduledJobId == null &&
@@ -91,6 +98,19 @@ public sealed class ChatMessage : ObservableModel
     public string Notice { get => _notice; set => Set(ref _notice, value); }
     public WorkArtifact? Artifact { get => _artifact; set => Set(ref _artifact, value); }
 
+    [JsonIgnore]
+    public bool HasCodeChanges => _codeResult?.Proposal.Changes.Count > 0;
+
+    internal CodeRunResult? CodeResult
+    {
+        get => _codeResult;
+        set
+        {
+            if (Set(ref _codeResult, value))
+                Notify(nameof(HasCodeChanges));
+        }
+    }
+
     public ReplyState State
     {
         get => _state;
@@ -105,7 +125,7 @@ public sealed class ChatMessage : ObservableModel
     }
 
     [JsonIgnore]
-    public bool CanRetry => !IsScheduleNote && State is (ReplyState.Failed or ReplyState.Canceled);
+    public bool CanRetry => !IsScheduleNote && !IsCodeSuggestion && State is (ReplyState.Failed or ReplyState.Canceled);
 
     [JsonIgnore]
     public string DisplayModel => ModelLabel == "本地演示" ? "历史结果" : ModelLabel;
@@ -135,6 +155,8 @@ public sealed class Conversation : ObservableModel
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool IsPinned { get => _isPinned; set => Set(ref _isPinned, value); }
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.Now;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? ProjectId { get; set; }
     public Guid? ModelId { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ModelSelection? ModelSelection { get; set; }

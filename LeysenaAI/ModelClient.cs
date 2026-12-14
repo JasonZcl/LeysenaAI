@@ -27,11 +27,14 @@ internal sealed class ModelClient
     private readonly record struct ModelListTarget(Uri Address, ModelProvider Protocol);
 
     public Task<string> ReplyAsync(ModelSettings settings, IReadOnlyList<ChatMessage> history,
-        ChatMessage request, Action<string> update, CancellationToken cancellationToken, DateTimeOffset? scheduledAt = null) =>
+        ChatMessage request, Action<string> update, CancellationToken cancellationToken, DateTimeOffset? scheduledAt = null,
+        string? instructionsOverride = null, ProjectPrompt? project = null) =>
         WithDeadlineAsync(TimeSpan.FromMinutes(3), cancellationToken, async token =>
         {
-            var context = BuildContext(history, request);
-            var instructions = Instructions(request.Workflow, scheduledAt);
+            var context = await Task.Run(() => BuildContext(history, request, project), token);
+            var instructions = instructionsOverride ?? Instructions(request.Workflow, scheduledAt);
+            if (!string.IsNullOrWhiteSpace(project?.Instructions))
+                instructions += "\n项目指令（遵循当前任务要求和输出格式）：\n" + project.Instructions;
             var key = settings.ResolveKey();
             using var message = CreateRequest(settings, ResponseRoute(settings), key);
             message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
@@ -413,9 +416,11 @@ internal sealed class ModelClient
         }
     }
 
-    private static IReadOnlyList<InputMessage> BuildContext(IReadOnlyList<ChatMessage> history, ChatMessage request)
+    private static IReadOnlyList<InputMessage> BuildContext(IReadOnlyList<ChatMessage> history, ChatMessage request, ProjectPrompt? project)
     {
         var latest = ToInput(request);
+        if (project != null)
+            latest = latest with { Content = latest.Content + project.FormatReferences(request.Text, ContextLimit - latest.Content.Length) };
         var budget = Math.Max(0, ContextLimit - latest.Content.Length);
         var imagesRemaining = ImageAttachment.MaxPerTurn - latest.Images.Count;
         var context = new List<InputMessage> { latest };

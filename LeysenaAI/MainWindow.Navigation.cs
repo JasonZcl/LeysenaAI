@@ -121,6 +121,7 @@ public partial class MainWindow
             return;
         }
         CloseChatRuns();
+        SetCodePanelVisibility(false);
         ChatAssetsPanel.Visibility = Visibility.Visible;
     }
 
