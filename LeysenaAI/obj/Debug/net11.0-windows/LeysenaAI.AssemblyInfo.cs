@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("LeysenaAI")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+bdd03dcfeb065b7e22bdf506fd43237974e5bd5e")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+aef0fcb2448688552a714e8f583a2febd0ec9f60")]
 [assembly: System.Reflection.AssemblyProductAttribute("LeysenaAI")]
 [assembly: System.Reflection.AssemblyTitleAttribute("LeysenaAI")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]
