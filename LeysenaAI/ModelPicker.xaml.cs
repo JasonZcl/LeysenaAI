@@ -150,8 +150,8 @@ public partial class ModelPicker : UserControl
 
             void AddModel(string model, string label, Guid id)
             {
-                if (!seen.Add(model) || (!model.Contains(query, StringComparison.OrdinalIgnoreCase) &&
-                    !label.Contains(query, StringComparison.OrdinalIgnoreCase)))
+                if ((!model.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                    !label.Contains(query, StringComparison.OrdinalIgnoreCase)) || !seen.Add(model))
                     return;
 
                 var active = current.Id == id && current.Model == model;
@@ -160,9 +160,11 @@ public partial class ModelPicker : UserControl
             }
         }
 
-        ModelsList.ItemsSource = rows;
+        ModelsList.ItemsSource = query.Length == 0 ? rows : rows.OrderBy(row =>
+            !string.Equals(row.Value, query, StringComparison.Ordinal)).ToArray();
         ModelsList.Visibility = Visible(rows.Count > 0);
-        var canEnterModel = profile?.CanBrowseCatalog == true && rows.Count == 0 && ModelSettings.IsModelName(query);
+        var canEnterModel = profile?.CanBrowseCatalog == true && ModelSettings.IsModelName(query) &&
+            rows.All(row => !string.Equals(row.Value, query, StringComparison.Ordinal));
         ManualButton.Visibility = Visible(canEnterModel);
         ManualText.Text = $"使用模型 ID  {query}";
         SetCatalogStatus(profile, discovered.Count, rows.Count);

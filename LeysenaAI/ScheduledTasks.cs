@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -56,11 +57,20 @@ public sealed record ScheduledJob
 public sealed record ScheduledRun(Guid Id, Guid JobId, string JobName, DateTimeOffset StartedAt, bool Manual,
     ReplyState State, string Notice, Guid? ConversationId)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? ScheduledFor { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? FinishedAt { get; init; }
+
+    [JsonIgnore]
+    public bool IsCatchUp => !Manual && ScheduledFor is { } expected && StartedAt - expected >= TimeSpan.FromMinutes(1);
+
     [JsonIgnore]
     public string StatusLabel => State switch
     {
-        ReplyState.Complete => "已完成",
-        ReplyState.Failed => "失败",
+        ReplyState.Complete => IsCatchUp ? "补跑成功" : "已完成",
+        ReplyState.Failed => IsCatchUp ? "补跑失败" : "失败",
         ReplyState.Canceled => "已停止",
         ReplyState.Skipped => "已跳过",
         ReplyState.Partial => "部分完成",
@@ -71,7 +81,32 @@ public sealed record ScheduledRun(Guid Id, Guid JobId, string JobName, DateTimeO
     public string StartedLabel => $"{StartedAt.ToLocalTime():MM-dd HH:mm:ss} · {(Manual ? "手动运行" : "计划运行")}";
 
     [JsonIgnore]
+    public string RunTimeLabel => StartedAt.ToLocalTime().ToString("MM-dd HH:mm:ss");
+
+    [JsonIgnore]
+    public string TriggerLabel => Manual ? "手动" : IsCatchUp ? "补跑" : "定时";
+
+    [JsonIgnore]
+    public string DurationLabel
+    {
+        get
+        {
+            if (FinishedAt is not { } end || end < StartedAt)
+                return "—";
+            var duration = end - StartedAt;
+            if (duration < TimeSpan.FromSeconds(1))
+                return "< 1 秒";
+            if (duration.TotalHours >= 1)
+                return $"{(int)duration.TotalHours} 小时 {duration.Minutes} 分";
+            return duration.TotalMinutes >= 1 ? $"{duration.Minutes} 分 {duration.Seconds} 秒" : $"{duration.Seconds} 秒";
+        }
+    }
+
+    [JsonIgnore]
     public bool CanOpen => ConversationId.HasValue;
+
+    [JsonIgnore]
+    public bool CanRemove => State != ReplyState.Running;
 }
 
 internal sealed record AutomationData(IReadOnlyList<ScheduledJob> Jobs, IReadOnlyList<ScheduledRun> Runs)
@@ -141,7 +176,6 @@ internal sealed class ScheduledTasks : ObservableModel
     private readonly WorkspaceStore _store;
     private readonly Func<ScheduledJob, ScheduledRun, Task<ScheduledRun>> _execute;
     private AutomationData _data = AutomationData.Empty;
-    private ScheduledJob? _selectedJob;
     private bool _isExecuting;
     private string _notice = "";
 
@@ -165,7 +199,6 @@ internal sealed class ScheduledTasks : ObservableModel
             if (loaded.Runs.Any(run => run.State == ReplyState.Running))
                 Commit(loaded with { Runs = loaded.Runs.Select(run => run.State == ReplyState.Running ? recover(run) : run).ToArray() },
                     preserveInMemory: true);
-            SelectedJob = Jobs.FirstOrDefault();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -174,6 +207,7 @@ internal sealed class ScheduledTasks : ObservableModel
     }
 
     public IReadOnlyList<ScheduledJob> Jobs => _data.Jobs;
+    public IReadOnlyList<ScheduledRun> Runs => _data.Runs;
     public IEnumerable<ScheduledRun> RecentRuns => _data.Runs.Take(60);
 
     public HashSet<Guid> JobIdsFor(Conversation conversation)
@@ -189,18 +223,6 @@ internal sealed class ScheduledTasks : ObservableModel
 
     public IReadOnlyList<ScheduledRun> RunsFor(HashSet<Guid> jobs) =>
         _data.Runs.Where(run => jobs.Contains(run.JobId)).Take(60).ToArray();
-    public bool HasJobs => Jobs.Count > 0;
-    public bool HasRuns => _data.Runs.Count > 0;
-    public ScheduledJob? SelectedJob
-    {
-        get => _selectedJob;
-        set
-        {
-            if (Set(ref _selectedJob, value))
-                Notify(nameof(HasSelection));
-        }
-    }
-    public bool HasSelection => SelectedJob != null;
     public string Notice { get => _notice; set => Set(ref _notice, value); }
     public bool IsExecuting { get => _isExecuting; private set => Set(ref _isExecuting, value); }
 
@@ -210,28 +232,49 @@ internal sealed class ScheduledTasks : ObservableModel
         if (!Commit(_data with { Jobs = others.Prepend(job).ToArray() }))
             return false;
 
-        SelectedJob = job;
         Notice = "定时任务已保存。";
         return true;
     }
 
     public void Toggle(ScheduledJob job)
     {
-        if (!job.Enabled && job.NextRunAt == null)
-        {
-            Notice = "请先编辑单次任务的执行时间。";
-            return;
-        }
-
-        var edited = job with { Enabled = !job.Enabled };
-        if (Commit(_data with { Jobs = ReplaceJob(edited) }))
-            Notice = edited.Enabled ? "已启用定时任务。" : "已暂停后续运行。";
+        var current = Jobs.FirstOrDefault(item => item.Id == job.Id);
+        if (current != null)
+            SetEnabled(new HashSet<Guid> { current.Id }, !current.Enabled);
     }
 
-    public void Remove(ScheduledJob job)
+    public bool SetEnabled(IReadOnlySet<Guid> ids, bool enabled)
     {
-        if (Commit(_data with { Jobs = _data.Jobs.Where(existing => existing.Id != job.Id).ToArray() }))
-            Notice = "已移除计划，运行记录仍可查看。";
+        var selected = Jobs.Where(job => ids.Contains(job.Id)).ToArray();
+        var needsTime = enabled && selected.Any(job => job.NextRunAt == null);
+        var targets = selected.Where(job => job.Enabled != enabled && (!enabled || job.NextRunAt != null))
+            .Select(job => job.Id).ToHashSet();
+        if (targets.Count > 0 && !Commit(_data with
+            { Jobs = Jobs.Select(job => targets.Contains(job.Id) ? job with { Enabled = enabled } : job).ToArray() }))
+            return false;
+
+        var result = targets.Count == 0 ? "" : $"已{(enabled ? "启用" : "暂停")} {targets.Count} 项任务。";
+        Notice = needsTime ? result + "请先为已结束的任务设置下次运行时间。" : result;
+        return targets.Count > 0;
+    }
+
+    public bool RemoveJobs(IReadOnlySet<Guid> ids)
+    {
+        var remaining = Jobs.Where(job => !ids.Contains(job.Id)).ToArray();
+        var count = Jobs.Count - remaining.Length;
+        if (count == 0 || !Commit(_data with { Jobs = remaining }))
+            return false;
+        Notice = $"已移除 {count} 项任务。运行记录仍可查看。";
+        return true;
+    }
+
+    public bool RemoveRun(Guid id)
+    {
+        if (_data.Runs.FirstOrDefault(run => run.Id == id) is not { CanRemove: true } ||
+            !Commit(_data with { Runs = _data.Runs.Where(run => run.Id != id).ToArray() }))
+            return false;
+        Notice = "已删除运行记录。";
+        return true;
     }
 
     public async Task TickAsync(DateTimeOffset now)
@@ -249,7 +292,10 @@ internal sealed class ScheduledTasks : ObservableModel
 
     private async Task RunAsync(ScheduledJob job, DateTimeOffset now, bool manual)
     {
-        var run = new ScheduledRun(Guid.NewGuid(), job.Id, job.Name, now, manual, ReplyState.Running, "", null);
+        var run = new ScheduledRun(Guid.NewGuid(), job.Id, job.Name, now, manual, ReplyState.Running, "", null)
+        {
+            ScheduledFor = manual ? null : job.NextRunAt
+        };
         var claim = _data with { Runs = _data.Runs.Prepend(run).ToArray() };
         if (!manual)
         {
@@ -265,7 +311,17 @@ internal sealed class ScheduledTasks : ObservableModel
         Notice = "";
         try
         {
-            var completed = await _execute(job, run);
+            var watch = Stopwatch.StartNew();
+            ScheduledRun result;
+            try
+            {
+                result = await _execute(job, run);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                result = run with { State = ReplyState.Failed, Notice = "执行时无法读取数据或写入工作区，请检查连接或目录权限。" };
+            }
+            var completed = result with { FinishedAt = run.StartedAt + watch.Elapsed };
             Commit(_data with { Runs = _data.Runs.Select(item => item.Id == run.Id ? completed : item).ToArray() },
                 preserveInMemory: true);
         }
@@ -287,13 +343,15 @@ internal sealed class ScheduledTasks : ObservableModel
             saved = false;
         }
 
-        var selectedId = SelectedJob?.Id;
+        var previous = _data;
         _data = data;
-        Notify(nameof(Jobs));
-        Notify(nameof(RecentRuns));
-        Notify(nameof(HasJobs));
-        Notify(nameof(HasRuns));
-        SelectedJob = Jobs.FirstOrDefault(job => job.Id == selectedId) ?? Jobs.FirstOrDefault();
+        if (!ReferenceEquals(previous.Jobs, data.Jobs))
+            Notify(nameof(Jobs));
+        if (!ReferenceEquals(previous.Runs, data.Runs))
+        {
+            Notify(nameof(Runs));
+            Notify(nameof(RecentRuns));
+        }
         return saved;
     }
 }

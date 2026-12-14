@@ -75,15 +75,16 @@ public partial class ScheduleEditorWindow : Window
             ShowError("请填写执行日期和时间，例如 09:30。", TimeBox);
             return;
         }
-        if (ModelBox.SelectedItem is not ModelSettings model)
-        {
-            ShowError("请选择执行模型。可在模型中心添加连接。", ModelBox);
-            return;
-        }
         var prompt = PromptBox.Text.Trim();
         if (prompt.Length == 0)
         {
             ShowError("请说明到点后要生成的文档。", PromptBox);
+            return;
+        }
+        var model = ModelBox.SelectedItem as ModelSettings;
+        if (model == null && !StockBriefing.Matches(prompt))
+        {
+            ShowError("请选择执行模型。可在模型中心添加连接。", ModelBox);
             return;
         }
         var references = DocumentsBox.SelectedItems.OfType<LibraryDocument>().ToArray();
@@ -109,8 +110,8 @@ public partial class ScheduleEditorWindow : Window
             Id = _jobId,
             Name = NameBox.Text.Trim(),
             Prompt = prompt,
-            ModelId = model.Id,
-            ModelSelection = ReferenceEquals(model, _selectedVariant) ? _selection : null,
+            ModelId = model?.Id ?? Guid.Empty,
+            ModelSelection = model != null && ReferenceEquals(model, _selectedVariant) ? _selection : null,
             Workflow = workflow,
             Frequency = frequency,
             IntervalMinutes = minutes,

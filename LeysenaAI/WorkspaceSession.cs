@@ -135,9 +135,54 @@ internal sealed class WorkspaceSession : ObservableModel, IDisposable
             Notify(nameof(HasVisibleHistory));
         }
     }
-    public IEnumerable<Conversation> VisibleHistory => History.Where(item => item.Title.Contains(HistoryQuery.Trim(), StringComparison.OrdinalIgnoreCase));
+    public IEnumerable<Conversation> VisibleHistory
+    {
+        get
+        {
+            var query = HistoryQuery.Trim();
+            var filtered = query.Length == 0 ? History : History.Where(item =>
+                item.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                item.Messages.Any(message => message.Text.Contains(query, StringComparison.OrdinalIgnoreCase)));
+            return filtered.OrderByDescending(item => item.IsPinned);
+        }
+    }
     public bool HasVisibleHistory => VisibleHistory.Any();
     public string HistoryEmptyText => HasHistory ? "没有匹配的会话" : "还没有会话记录";
+
+    public bool RenameConversation(Conversation conversation, string title)
+    {
+        title = title.Trim();
+        if (!History.Contains(conversation) || title.Length is 0 or > 100 || title.Any(char.IsControl))
+            return false;
+        if (title == conversation.Title)
+            return true;
+
+        var original = conversation.Title;
+        conversation.Title = title;
+        if (!Save(conversation))
+        {
+            conversation.Title = original;
+            return false;
+        }
+        Notify(nameof(PageTitle));
+        if (!string.IsNullOrWhiteSpace(HistoryQuery))
+        {
+            Notify(nameof(VisibleHistory));
+            Notify(nameof(HasVisibleHistory));
+        }
+        return true;
+    }
+
+    public void ToggleConversationPin(Conversation conversation)
+    {
+        if (!History.Contains(conversation))
+            return;
+
+        conversation.IsPinned = !conversation.IsPinned;
+        if (!Save(conversation))
+            conversation.IsPinned = !conversation.IsPinned;
+        Notify(nameof(VisibleHistory));
+    }
 
     public ReplyState? TaskFilter
     {
@@ -255,7 +300,7 @@ internal sealed class WorkspaceSession : ObservableModel, IDisposable
         }
 
         var model = Settings.IsValid ? Settings : ConfiguredModels.FirstOrDefault(item => item.IsAvailable);
-        if (model is not { IsAvailable: true })
+        if (model is not { IsAvailable: true } && !StockBriefing.Matches(pending.Prompt))
         {
             Notice = "请先在模型中心配置执行模型，再发送这条定时指令。";
             return true;
@@ -263,8 +308,8 @@ internal sealed class WorkspaceSession : ObservableModel, IDisposable
 
         var job = draft! with
         {
-            ModelId = model.Id,
-            ModelSelection = Settings.Id == model.Id ? CurrentModelSelection : null,
+            ModelId = model?.Id ?? Guid.Empty,
+            ModelSelection = model is { } selected && Settings.Id == selected.Id ? CurrentModelSelection : null,
             Workflow = pending.Workflow,
             DocumentIds = pending.DocumentIds,
             NextRunAt = next
@@ -282,7 +327,7 @@ internal sealed class WorkspaceSession : ObservableModel, IDisposable
         {
             ScheduledJobId = job.Id,
             Text = $"已保存定时任务「{job.Name}」。\n{job.RepeatLabel} · 首次运行 {next.Value.ToLocalTime():yyyy-MM-dd HH:mm}"
-        }, job.Name, model.Id, job.ModelSelection);
+        }, job.Name, model?.Id, job.ModelSelection);
         return true;
     }
 
@@ -584,7 +629,7 @@ internal sealed class WorkspaceSession : ObservableModel, IDisposable
         };
         var settings = Settings;
         if (ValidateRequest(request, settings))
-            await RunAsync(conversation, request, settings);
+            await RunAsync(conversation, request, settings, historyEnd: index - 1);
     }
 
     public void Stop()
@@ -680,7 +725,8 @@ internal sealed class WorkspaceSession : ObservableModel, IDisposable
             : run with { State = reply.State, Notice = reply.Notice, ConversationId = conversation!.Id };
     }
 
-    private async Task<ChatMessage> RunAsync(Conversation conversation, ChatMessage request, ModelSettings settings, ScheduledRun? schedule = null)
+    private async Task<ChatMessage> RunAsync(Conversation conversation, ChatMessage request, ModelSettings settings,
+        ScheduledRun? schedule = null, int? historyEnd = null)
     {
         using var cancellation = new CancellationTokenSource();
         _runningConversation = conversation;
@@ -688,7 +734,8 @@ internal sealed class WorkspaceSession : ObservableModel, IDisposable
         if (ReferenceEquals(conversation, Current) && !HasSelectedConnection)
             conversation.ModelSelection = CurrentModelSelection;
         conversation.ModelId = settings.Id;
-        var history = conversation.Messages.Where(message => !message.IsScheduleNote && message.ScheduledJobId == null).ToArray();
+        var history = conversation.Messages.Take(historyEnd ?? conversation.Messages.Count)
+            .Where(message => !message.IsScheduleNote && message.ScheduledJobId == null).ToArray();
         var workflow = request.Workflow is { } kind ? OfficeWorkflows.Get(kind) : null;
         var reply = new ChatMessage
         {
@@ -773,6 +820,11 @@ internal sealed class WorkspaceSession : ObservableModel, IDisposable
             _runningConversation = null;
             _runCancellation = null;
             Save(conversation);
+            if (!string.IsNullOrWhiteSpace(HistoryQuery))
+            {
+                Notify(nameof(VisibleHistory));
+                Notify(nameof(HasVisibleHistory));
+            }
             RefreshBusy();
         }
 
@@ -858,17 +910,19 @@ internal sealed class WorkspaceSession : ObservableModel, IDisposable
             SelectedArtifact = Artifacts.FirstOrDefault();
     }
 
-    private void Save(Conversation conversation)
+    private bool Save(Conversation conversation)
     {
         try
         {
             _store.Save(conversation);
             _unsaved.Remove(conversation);
+            return true;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             _unsaved.Add(conversation);
             Notice = "会话暂时只保存在此窗口中，请检查磁盘空间和工作区权限。";
+            return false;
         }
     }
 

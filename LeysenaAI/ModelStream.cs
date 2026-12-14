@@ -12,6 +12,34 @@ internal static class ModelStream
 
     private readonly record struct Chunk(string? Text = null, bool Complete = false, bool Refusal = false);
 
+    public static async Task<string> ReadJsonAsync(Stream stream, ModelProvider provider, bool artifact,
+        Action<string> update, CancellationToken cancellationToken, string key)
+    {
+        using var buffer = new MemoryStream();
+        var bytes = new byte[8192];
+        while (await stream.ReadAsync(bytes, cancellationToken) is var count && count > 0)
+        {
+            if (buffer.Length + count > EventLimit)
+                throw new AssistantException("模型返回的数据超过可读取的大小。");
+            buffer.Write(bytes, 0, count);
+        }
+        using var json = JsonDocument.Parse(buffer.GetBuffer().AsMemory(0, (int)buffer.Length));
+        var root = json.RootElement;
+        RequireResult(root, key);
+        var chunk = provider switch
+        {
+            ModelProvider.OpenAI => ReadResponseDocument(root),
+            ModelProvider.Claude => ReadClaudeDocument(root),
+            ModelProvider.Gemini => ReadGemini(root),
+            _ => ReadCompletions(root, field: "message")
+        };
+        if (chunk.Refusal && artifact)
+            throw new AssistantException("模型没有生成可保存的任务文档。");
+        var text = ReplyText(chunk.Text);
+        update(text);
+        return text;
+    }
+
     public static async Task<string> ReadAsync(Stream stream, ModelProvider provider, bool artifact,
         Action<string> update, CancellationToken cancellationToken, string key)
     {
@@ -28,11 +56,7 @@ internal static class ModelStream
 
             using var json = JsonDocument.Parse(data);
             var root = json.RootElement;
-            if (root.ValueKind != JsonValueKind.Object)
-                throw new JsonException();
-            if (Property(root, "error").ValueKind is JsonValueKind.Object or JsonValueKind.String || Text(root, "type") == "error")
-                throw new AssistantException(ModelClient.ServiceErrorDetails(root, key) ??
-                    "模型服务报告请求失败，请检查模型配置或稍后重试。");
+            RequireResult(root, key);
 
             var chunk = provider switch
             {
@@ -62,8 +86,54 @@ internal static class ModelStream
         if (refusal && artifact)
             throw new AssistantException("模型没有生成可保存的任务文档。");
 
-        var text = result.ToString().Trim();
+        return ReplyText(result.ToString());
+    }
+
+    private static void RequireResult(JsonElement root, string key)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+            throw new JsonException();
+        if (Property(root, "error").ValueKind is JsonValueKind.Object or JsonValueKind.String || Text(root, "type") == "error")
+            throw new AssistantException(ModelClient.ServiceErrorDetails(root, key) ??
+                "模型服务报告请求失败，请检查模型配置或稍后重试。");
+    }
+
+    private static string ReplyText(string? value)
+    {
+        var text = value?.Trim() ?? "";
+        if (text.Length > ReplyLimit)
+            throw new AssistantException("回复超过工作台可显示的长度，请缩小任务范围。");
         return text.Length > 0 ? text : throw new AssistantException("模型返回了空回复，请检查模型是否支持文本生成。");
+    }
+
+    private static Chunk ReadResponseDocument(JsonElement root)
+    {
+        var status = Text(root, "status");
+        if (status == "incomplete")
+            throw LengthLimit();
+        if (status is not (null or "completed"))
+            throw NoText();
+        var parts = Items(root, "output").Where(item => Text(item, "type") == "message")
+            .SelectMany(item => Items(item, "content")).ToArray();
+        var refusal = parts.Any(item => Text(item, "type") == "refusal");
+        var text = string.Concat(parts.Select(item => Text(item, "type") switch
+        {
+            "output_text" => Text(item, "text"),
+            "refusal" => Text(item, "refusal"),
+            _ => null
+        }));
+        return new Chunk(text.Length > 0 ? text : Text(root, "output_text"), Refusal: refusal);
+    }
+
+    private static Chunk ReadClaudeDocument(JsonElement root)
+    {
+        var reason = Text(root, "stop_reason");
+        if (reason is "max_tokens" or "model_context_window_exceeded")
+            throw LengthLimit();
+        if (reason is "tool_use" or "pause_turn")
+            throw NoText();
+        return new Chunk(string.Concat(Items(root, "content").Where(item => Text(item, "type") == "text")
+            .Select(item => Text(item, "text"))), Refusal: reason == "refusal");
     }
 
     private static Chunk ReadResponses(JsonElement root) => Text(root, "type") switch
@@ -76,10 +146,10 @@ internal static class ModelStream
         _ => default
     };
 
-    private static Chunk ReadCompletions(JsonElement root)
+    private static Chunk ReadCompletions(JsonElement root, string field = "delta")
     {
         var choice = FirstItem(root, "choices");
-        var delta = Property(choice, "delta");
+        var delta = Property(choice, field);
         var stop = Text(choice, "finish_reason");
         if (stop == "length")
             throw LengthLimit();
@@ -160,6 +230,8 @@ internal static class ModelStream
                     yield return packet;
             }
         }
+        if (data.Length > 0 && data.ToString().Trim() is { Length: > 0 } finalPacket)
+            yield return finalPacket;
     }
 
     private static AssistantException LengthLimit() => new("回复达到模型的长度限制，请缩短输入或重试。");
@@ -170,6 +242,9 @@ internal static class ModelStream
         var value = Property(element, key);
         return value.ValueKind == JsonValueKind.Array && value.GetArrayLength() > 0 ? value[0] : default;
     }
+
+    private static IEnumerable<JsonElement> Items(JsonElement element, string key) =>
+        Property(element, key) is { ValueKind: JsonValueKind.Array } value ? value.EnumerateArray() : [];
 
     internal static JsonElement Property(JsonElement element, string key) =>
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(key, out var value) ? value : default;

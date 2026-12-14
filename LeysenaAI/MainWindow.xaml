@@ -12,6 +12,34 @@
     </WindowChrome.WindowChrome>
 
     <Window.Resources>
+        <Geometry x:Key="IconSidebar">M4,5 L20,5 20,19 4,19 Z M10,5 L10,19</Geometry>
+        <Geometry x:Key="IconConversationMore">M5,12 L6,12 M11.5,12 L12.5,12 M18,12 L19,12</Geometry>
+        <Geometry x:Key="IconPin">M9,4 L16,4 15,9 L18,13 6,13 9,9 Z M12,13 L12,20</Geometry>
+        <Style x:Key="WorkspaceNavigation" TargetType="Button" BasedOn="{StaticResource SidebarButton}">
+            <Setter Property="Height" Value="36" />
+        </Style>
+        <Style x:Key="WelcomeAction" TargetType="Button" BasedOn="{StaticResource ButtonBase}">
+            <Setter Property="BorderBrush" Value="{DynamicResource DividerBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+            <Setter Property="Padding" Value="11,7" />
+            <Setter Property="Margin" Value="4,0,4,6" />
+        </Style>
+        <ContextMenu x:Key="ConversationActions" x:Shared="False"
+                     DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
+            <MenuItem Header="重命名会话" Click="RenameConversation_Click" />
+            <MenuItem Click="PinConversation_Click">
+                <MenuItem.Style>
+                    <Style TargetType="MenuItem">
+                        <Setter Property="Header" Value="置顶会话" />
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsPinned}" Value="True">
+                                <Setter Property="Header" Value="取消置顶" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </MenuItem.Style>
+            </MenuItem>
+        </ContextMenu>
         <Style x:Key="PlainAction" TargetType="Button" BasedOn="{StaticResource ButtonBase}">
             <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
             <Setter Property="Padding" Value="7,4" />
@@ -125,7 +153,7 @@
         </DataTemplate>
 
         <DataTemplate x:Key="UserMessage" DataType="{x:Type local:ChatMessage}">
-            <Border Background="{DynamicResource AccentLightBrush}" CornerRadius="15,15,4,15" Padding="17,13"
+            <Border Background="{DynamicResource ChatBubbleBrush}" CornerRadius="16" Padding="16,11"
                     HorizontalAlignment="Right" MaxWidth="660" Margin="76,0,0,18">
                 <StackPanel>
                     <ItemsControl ItemsSource="{Binding Attachments}" ItemsPanel="{StaticResource WrapItems}"
@@ -173,7 +201,7 @@
             </Border>
         </DataTemplate>
         <DataTemplate x:Key="AssistantMessage" DataType="{x:Type local:ChatMessage}">
-            <Grid Margin="0,0,0,28">
+            <Grid Margin="0,0,0,27">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="44" />
                     <ColumnDefinition Width="*" />
@@ -245,14 +273,14 @@
 
     <Grid Background="{DynamicResource CanvasBrush}">
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="228" />
+            <ColumnDefinition x:Name="SidebarColumn" Width="228" />
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
-        <Border Background="{DynamicResource SidebarBrush}" BorderBrush="{DynamicResource SidebarDividerBrush}" BorderThickness="0,0,1,0">
-            <Grid Margin="16,0">
+        <Border x:Name="SidebarPanel" Background="{DynamicResource SidebarBrush}" BorderBrush="{DynamicResource SidebarDividerBrush}" BorderThickness="0,0,1,0">
+            <Grid Margin="13,0">
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="76" />
+                    <RowDefinition Height="64" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
@@ -261,16 +289,14 @@
 
                 <Grid Background="Transparent" MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="5,0">
-                        <Image Source="/LeysenaAI;component/Assets/LeysenaAI.png" Width="42" Height="42" />
-                        <StackPanel Margin="11,0,0,0" VerticalAlignment="Center">
-                            <TextBlock Text="LeysenaAI" FontSize="21" FontWeight="Bold" Foreground="{DynamicResource TextBrush}" />
-                            <TextBlock Text="智能办公工作台" FontSize="11" Foreground="{DynamicResource SidebarMutedBrush}" Margin="0,3,0,0" />
-                        </StackPanel>
+                        <Image Source="/LeysenaAI;component/Assets/LeysenaAI.png" Width="32" Height="32" />
+                        <TextBlock Text="LeysenaAI" Margin="9,0,0,0" VerticalAlignment="Center" FontSize="19"
+                                   FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" />
                     </StackPanel>
                 </Grid>
 
                 <Button Grid.Row="1" Style="{StaticResource AccentButton}" AutomationProperties.Name="新建对话"
-                        Click="New_Click" Height="44" Margin="0,4,0,15" ToolTip="新建对话 · Ctrl+N">
+                        Click="New_Click" Height="39" Margin="0,2,0,12" ToolTip="新建对话 · Ctrl+N">
                     <StackPanel Orientation="Horizontal">
                         <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconAdd}" Width="17" Height="17" Margin="0,0,7,0" />
                         <TextBlock Text="新建对话" />
@@ -278,34 +304,34 @@
                 </Button>
 
                 <StackPanel Grid.Row="2">
-                    <Button Style="{StaticResource SidebarButton}" Click="Home_Click" Tag="{Binding ShowWelcome}" AutomationProperties.Name="工作台">
+                    <Button Style="{StaticResource WorkspaceNavigation}" Click="Home_Click" Tag="{Binding ShowWelcome}" AutomationProperties.Name="工作台">
                         <StackPanel Orientation="Horizontal">
                             <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconHome}" Margin="0,0,10,0" />
                             <TextBlock Text="工作台" VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
-                    <Button Style="{StaticResource SidebarButton}" Click="Tasks_Click" Tag="{Binding ShowTasks}"
+                    <Button Style="{StaticResource WorkspaceNavigation}" Click="Tasks_Click" Tag="{Binding ShowTasks}"
                             AutomationProperties.Name="任务记录" Margin="0,3,0,0">
                         <StackPanel Orientation="Horizontal">
                             <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconTasks}" Margin="0,0,10,0" />
                             <TextBlock Text="任务记录" VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
-                    <Button Style="{StaticResource SidebarButton}" Click="Artifacts_Click" Tag="{Binding ShowArtifacts}"
+                    <Button Style="{StaticResource WorkspaceNavigation}" Click="Artifacts_Click" Tag="{Binding ShowArtifacts}"
                             AutomationProperties.Name="成果库" Margin="0,3,0,0">
                         <StackPanel Orientation="Horizontal">
                             <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconLibrary}" Margin="0,0,10,0" />
                             <TextBlock Text="成果库" VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
-                    <Button Style="{StaticResource SidebarButton}" Click="Library_Click" Tag="{Binding ShowLibrary}"
+                    <Button Style="{StaticResource WorkspaceNavigation}" Click="Library_Click" Tag="{Binding ShowLibrary}"
                             AutomationProperties.Name="资料库" Margin="0,3,0,0">
                         <StackPanel Orientation="Horizontal">
                             <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconArchive}" Margin="0,0,10,0" />
                             <TextBlock Text="资料库" VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
-                    <Button Style="{StaticResource SidebarButton}" Click="Schedules_Click" Tag="{Binding ShowSchedules}"
+                    <Button Style="{StaticResource WorkspaceNavigation}" Click="Schedules_Click" Tag="{Binding ShowSchedules}"
                             AutomationProperties.Name="定时任务" Margin="0,3,0,0">
                         <StackPanel Orientation="Horizontal">
                             <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconSchedule}" Margin="0,0,10,0" />
@@ -314,7 +340,7 @@
                     </Button>
                 </StackPanel>
 
-                <DockPanel Grid.Row="3" Margin="0,24,0,12">
+                <DockPanel Grid.Row="3" Margin="0,17,0,10">
                     <StackPanel DockPanel.Dock="Top">
                         <Border Background="{DynamicResource SidebarFieldBrush}" BorderThickness="1" CornerRadius="9" Padding="8,4" Margin="0,0,0,16">
                             <Border.Style>
@@ -333,7 +359,7 @@
                                 <Grid Height="25">
                                     <TextBox x:Name="HistorySearchBox" Style="{StaticResource InlineSearchField}"
                                              Text="{Binding HistoryQuery, UpdateSourceTrigger=PropertyChanged}" MaxLength="100"
-                                             AutomationProperties.Name="搜索会话" ToolTip="搜索会话 · Ctrl+F" VerticalContentAlignment="Center"
+                                             AutomationProperties.Name="搜索会话" ToolTip="搜索会话标题或消息 · Ctrl+F" VerticalContentAlignment="Center"
                                              Foreground="{DynamicResource SidebarTextBrush}" />
                                     <TextBlock Text="搜索会话" Foreground="{DynamicResource SidebarMutedBrush}" FontSize="12"
                                                IsHitTestVisible="False" VerticalAlignment="Center">
@@ -349,7 +375,7 @@
                                 </Grid>
                             </DockPanel>
                         </Border>
-                        <TextBlock Text="最近会话" Margin="9,0,0,7" FontSize="12"
+                        <TextBlock Text="会话" Margin="9,0,0,7" FontSize="12"
                                    Foreground="{DynamicResource SidebarMutedBrush}" FontWeight="SemiBold" />
                     </StackPanel>
                     <Grid>
@@ -366,14 +392,34 @@
                             <ItemsControl ItemsSource="{Binding VisibleHistory}">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate DataType="{x:Type local:Conversation}">
-                                        <Button Style="{StaticResource SidebarButton}" Click="Conversation_Click" Tag="{Binding IsSelected}"
-                                                Height="34" Margin="0,1" ToolTip="{Binding Title}">
-                                            <DockPanel>
-                                                <ContentControl DockPanel.Dock="Left" Style="{StaticResource Icon}" Content="{StaticResource IconChat}"
-                                                                Width="15" Height="15" Margin="0,0,8,0" />
-                                                <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                            </DockPanel>
-                                        </Button>
+                                        <Grid Margin="0,1">
+                                            <Button Style="{StaticResource SidebarButton}" Click="Conversation_Click" Tag="{Binding IsSelected}"
+                                                    Height="33" Padding="9,5,32,5" ToolTip="{Binding Title}">
+                                                <DockPanel>
+                                                    <ContentControl DockPanel.Dock="Left" Style="{StaticResource Icon}" Content="{StaticResource IconPin}"
+                                                                    Width="14" Height="14" Margin="0,0,5,0" Foreground="{DynamicResource AccentBrush}"
+                                                                    Visibility="{Binding IsPinned, Converter={StaticResource VisibilityOf}}" />
+                                                    <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                </DockPanel>
+                                            </Button>
+                                            <Button Click="ConversationMenu_Click" ContextMenu="{StaticResource ConversationActions}"
+                                                    AutomationProperties.Name="会话操作" ToolTip="会话操作"
+                                                    Width="27" Height="27" Padding="0" HorizontalAlignment="Right" Margin="0,0,3,0">
+                                                <Button.Style>
+                                                    <Style TargetType="Button" BasedOn="{StaticResource ButtonBase}">
+                                                        <Setter Property="Opacity" Value="0" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsSelected}" Value="True"><Setter Property="Opacity" Value="1" /></DataTrigger>
+                                                            <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=Grid}}" Value="True">
+                                                                <Setter Property="Opacity" Value="1" />
+                                                            </DataTrigger>
+                                                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter Property="Opacity" Value="1" /></Trigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Button.Style>
+                                                <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconConversationMore}" Width="15" Height="15" />
+                                            </Button>
+                                        </Grid>
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
@@ -413,6 +459,15 @@
         </Border>
 
         <Grid Grid.Column="1">
+            <Grid.Style>
+                <Style TargetType="Grid">
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding IsWorkbench}" Value="True">
+                            <Setter Property="Background" Value="{DynamicResource ChatCanvasBrush}" />
+                        </DataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </Grid.Style>
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
@@ -425,7 +480,15 @@
 
             <Border Grid.ColumnSpan="2" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,0,0,1"
                     Background="{DynamicResource FieldBrush}" MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
-                <DockPanel Margin="24,0,10,0" LastChildFill="True">
+                <DockPanel Margin="12,0,10,0" LastChildFill="True">
+                    <Button x:Name="SidebarToggle" DockPanel.Dock="Left" Style="{StaticResource ChromeButton}" Click="Sidebar_Click"
+                            AutomationProperties.Name="切换侧栏" ToolTip="收起侧栏 · Ctrl+B" Margin="0,0,7,0">
+                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconSidebar}" Width="18" Height="18" />
+                    </Button>
+                    <Button x:Name="CompactNewChat" DockPanel.Dock="Left" Style="{StaticResource ChromeButton}" Click="New_Click" Visibility="Collapsed"
+                            AutomationProperties.Name="在折叠侧栏时新建对话" ToolTip="新建对话 · Ctrl+N" Margin="0,0,5,0">
+                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconAdd}" Width="17" Height="17" />
+                    </Button>
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                         <Button Style="{StaticResource ChromeButton}" Click="Minimize_Click" ToolTip="最小化" AutomationProperties.Name="最小化">
                             <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconMinimize}" Width="17" Height="17" />
@@ -465,97 +528,22 @@
                             <TextBlock Text="运行记录" />
                         </StackPanel>
                     </Button>
+                    <Button x:Name="ChatAssetsButton" DockPanel.Dock="Right" Style="{StaticResource ButtonBase}" Click="ChatAssets_Click"
+                            Visibility="Collapsed" ToolTip="查看当前会话生成的文档" VerticalAlignment="Center" Margin="0,0,4,0">
+                        <StackPanel Orientation="Horizontal">
+                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconFile}" Width="15" Height="15" Margin="0,0,5,0" />
+                            <TextBlock Text="本会话成果" />
+                        </StackPanel>
+                    </Button>
                     <TextBlock Text="{Binding PageTitle}" VerticalAlignment="Center" FontSize="14" FontWeight="SemiBold"
                                TextTrimming="CharacterEllipsis" Margin="0,0,10,0" />
                 </DockPanel>
             </Border>
 
-            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
-                          Visibility="{Binding ShowWelcome, Converter={StaticResource VisibilityOf}}">
-                <Grid Margin="32,18,32,18">
-                    <StackPanel MaxWidth="940" VerticalAlignment="Center">
-                        <Border Height="224" CornerRadius="20" BorderBrush="{DynamicResource AccentBorderBrush}" BorderThickness="1">
-                            <Border.Background>
-                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.9">
-                                    <GradientStop Color="{DynamicResource HeroGradientStart}" Offset="0" />
-                                    <GradientStop Color="{DynamicResource HeroGradientMiddle}" Offset="0.45" />
-                                    <GradientStop Color="{DynamicResource HeroGradientEnd}" Offset="1" />
-                                </LinearGradientBrush>
-                            </Border.Background>
-                            <Grid ClipToBounds="True">
-                                <ContentControl Template="{StaticResource WelcomeArtwork}" Width="318" Height="215"
-                                                HorizontalAlignment="Right" Margin="0,0,11,0" IsHitTestVisible="False" />
-                                <StackPanel Margin="35,0,0,0" VerticalAlignment="Center" HorizontalAlignment="Left">
-                                    <Image Source="/LeysenaAI;component/Assets/LeysenaAI.png" Width="36" Height="36" HorizontalAlignment="Left" Margin="0,0,0,10" />
-                                    <TextBlock Text="今天想完成什么？" Style="{StaticResource HeroTitle}" />
-                                    <TextBlock Text="选择模型，开始对话或整理手头的资料。" Foreground="{DynamicResource MutedBrush}"
-                                               FontSize="15" TextWrapping="Wrap" Margin="2,9,0,0" />
-                                    <Button Style="{StaticResource AccentButton}" Content="选择模型" Click="ModelPicker_Click" HorizontalAlignment="Left"
-                                            Margin="2,13,0,0" Visibility="{Binding NeedsModel, Converter={StaticResource VisibilityOf}}" />
-                                </StackPanel>
-                            </Grid>
-                        </Border>
-
-                        <TextBlock Text="常用任务" Style="{StaticResource SectionTitle}" Margin="1,25,0,12" />
-                        <Grid IsEnabled="{Binding IsIdle}">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="12" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="12" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <Button Style="{StaticResource CardButton}" Tag="{x:Static local:WorkflowKind.Meeting}" Click="Workflow_Click"
-                                    AutomationProperties.Name="整理会议纪要">
-                                <StackPanel>
-                                    <DockPanel>
-                                        <Border DockPanel.Dock="Left" Background="{DynamicResource AccentLightBrush}" Width="37" Height="37" CornerRadius="10">
-                                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconNotes}" Foreground="{DynamicResource AccentBrush}" />
-                                        </Border>
-                                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconUpRight}" Width="15" Height="15"
-                                                        Foreground="{DynamicResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Top" />
-                                    </DockPanel>
-                                    <TextBlock Text="整理会议纪要" FontSize="15" FontWeight="SemiBold" Margin="0,12,0,4" />
-                                    <TextBlock Text="从笔记提取决定和行动项" Style="{StaticResource MutedText}" FontSize="12" />
-                                </StackPanel>
-                            </Button>
-                            <Button Grid.Column="2" Style="{StaticResource CardButton}" Tag="{x:Static local:WorkflowKind.Summary}" Click="Workflow_Click"
-                                    AutomationProperties.Name="提炼资料摘要">
-                                <StackPanel>
-                                    <DockPanel>
-                                        <Border DockPanel.Dock="Left" Background="{DynamicResource SuccessSurfaceBrush}" Width="37" Height="37" CornerRadius="10">
-                                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconSummary}" Foreground="{DynamicResource SuccessBrush}" />
-                                        </Border>
-                                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconUpRight}" Width="15" Height="15"
-                                                        Foreground="{DynamicResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Top" />
-                                    </DockPanel>
-                                    <TextBlock Text="提炼资料摘要" FontSize="15" FontWeight="SemiBold" Margin="0,12,0,4" />
-                                    <TextBlock Text="将选中的资料整理成要点" Style="{StaticResource MutedText}" FontSize="12" />
-                                </StackPanel>
-                            </Button>
-                            <Button Grid.Column="4" Style="{StaticResource CardButton}" Tag="{x:Static local:WorkflowKind.Weekly}" Click="Workflow_Click"
-                                    AutomationProperties.Name="起草工作周报">
-                                <StackPanel>
-                                    <DockPanel>
-                                        <Border DockPanel.Dock="Left" Background="{DynamicResource WarmSurfaceBrush}" Width="37" Height="37" CornerRadius="10">
-                                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconWeekly}" Foreground="{DynamicResource WarmBrush}" />
-                                        </Border>
-                                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconUpRight}" Width="15" Height="15"
-                                                        Foreground="{DynamicResource SubtleBrush}" HorizontalAlignment="Right" VerticalAlignment="Top" />
-                                    </DockPanel>
-                                    <TextBlock Text="起草工作周报" FontSize="15" FontWeight="SemiBold" Margin="0,12,0,4" />
-                                    <TextBlock Text="按进展、风险和计划整理记录" Style="{StaticResource MutedText}" FontSize="12" />
-                                </StackPanel>
-                            </Button>
-                        </Grid>
-                    </StackPanel>
-                </Grid>
-            </ScrollViewer>
-
             <ScrollViewer x:Name="ConversationScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                           ScrollChanged="Conversation_ScrollChanged" Visibility="{Binding ShowConversation, Converter={StaticResource VisibilityOf}}">
-                <StackPanel MaxWidth="1004">
-                <ItemsControl x:Name="MessageList" ItemsSource="{Binding Current.Messages}" MaxWidth="940" Margin="32,25,32,5">
+                <StackPanel MaxWidth="828">
+                <ItemsControl x:Name="MessageList" ItemsSource="{Binding Current.Messages}" Margin="24,24,24,5">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate DataType="{x:Type local:ChatMessage}">
                             <ContentControl Content="{Binding}">
@@ -576,7 +564,7 @@
                         </DataTemplate>
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
-                    <ItemsControl x:Name="ChatFollowUps" ItemsPanel="{StaticResource WrapItems}" Visibility="Collapsed" Margin="76,0,26,19">
+                    <ItemsControl x:Name="ChatFollowUps" ItemsPanel="{StaticResource WrapItems}" Visibility="Collapsed" Margin="68,0,24,20">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
                                 <Button Style="{StaticResource ButtonBase}" Click="FollowUp_Click" Background="{DynamicResource SurfaceBrush}"
@@ -593,6 +581,15 @@
                     </ItemsControl>
                 </StackPanel>
             </ScrollViewer>
+            <Button x:Name="JumpToLatest" Grid.Row="1" Style="{StaticResource ButtonBase}" Click="JumpToLatest_Click" Visibility="Collapsed"
+                    VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="0,0,0,8" Panel.ZIndex="1"
+                    Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource FieldBorderBrush}"
+                    AutomationProperties.Name="回到最新消息" ToolTip="回到最新消息">
+                <StackPanel Orientation="Horizontal">
+                    <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconDown}" Width="14" Height="14" Margin="0,0,5,0" />
+                    <TextBlock Text="回到最新" />
+                </StackPanel>
+            </Button>
 
             <ScrollViewer Grid.Row="1" Grid.RowSpan="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                           Visibility="{Binding ShowTasks, Converter={StaticResource VisibilityOf}}">
@@ -777,7 +774,44 @@
             </Grid>
 
             <local:LibraryPage Grid.Row="1" Grid.RowSpan="2" Visibility="{Binding ShowLibrary, Converter={StaticResource VisibilityOf}}" />
-            <local:SchedulePage Grid.Row="1" Grid.RowSpan="2" Visibility="{Binding ShowSchedules, Converter={StaticResource VisibilityOf}}" />
+            <local:SchedulePage x:Name="SchedulesPage" Grid.Row="1" Grid.RowSpan="2" Visibility="{Binding ShowSchedules, Converter={StaticResource VisibilityOf}}" />
+
+            <Border x:Name="ChatAssetsPanel" Grid.Column="1" Grid.Row="1" Grid.RowSpan="2" Width="286" Visibility="Collapsed"
+                    Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1,0,0,0">
+                <DockPanel Margin="13,12">
+                    <DockPanel DockPanel.Dock="Top" Margin="1,0,0,10">
+                        <Button DockPanel.Dock="Right" Style="{StaticResource ChromeButton}" Click="CloseChatAssets_Click"
+                                AutomationProperties.Name="关闭本会话成果" ToolTip="关闭本会话成果">
+                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconClose}" Width="16" Height="16" />
+                        </Button>
+                        <TextBlock Text="本会话成果" VerticalAlignment="Center" Style="{StaticResource SectionTitle}" />
+                    </DockPanel>
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <ItemsControl x:Name="ChatAssetsList" AutomationProperties.Name="本会话成果">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate DataType="{x:Type local:ChatMessage}">
+                                    <Border CornerRadius="10" Background="{DynamicResource FieldBrush}" Padding="10" Margin="0,0,2,8"
+                                            BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1">
+                                        <StackPanel>
+                                            <DockPanel>
+                                                <ContentControl DockPanel.Dock="Left" Style="{StaticResource Icon}" Content="{StaticResource IconFile}"
+                                                                Width="16" Height="16" Margin="0,0,7,0" Foreground="{DynamicResource AccentBrush}" />
+                                                <TextBlock Text="{Binding Artifact.FileName}" ToolTip="{Binding Artifact.FileName}"
+                                                           FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                            </DockPanel>
+                                            <WrapPanel Margin="-6,5,0,0">
+                                                <Button Style="{StaticResource PlainAction}" Click="ChatAssetJump_Click" Content="定位消息" />
+                                                <Button Style="{StaticResource PlainAction}" Click="Export_Click" Content="导出" />
+                                                <Button Style="{StaticResource PlainAction}" Click="SaveArtifactToLibrary_Click" Content="存入资料库" />
+                                            </WrapPanel>
+                                        </StackPanel>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </ScrollViewer>
+                </DockPanel>
+            </Border>
 
             <Border x:Name="ChatRunsPanel" Grid.Column="1" Grid.Row="1" Grid.RowSpan="2" Width="286" Visibility="Collapsed"
                     Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1,0,0,0">
@@ -859,9 +893,30 @@
                 </DockPanel>
             </Border>
 
-            <Grid Grid.Row="2" Margin="32,4,32,14" MaxWidth="940"
-                  Visibility="{Binding IsWorkbench, Converter={StaticResource VisibilityOf}}">
+            <Grid x:Name="ComposerPanel" MaxWidth="780">
+                <Grid.Style>
+                    <Style TargetType="Grid">
+                        <Setter Property="Grid.Row" Value="2" />
+                        <Setter Property="Visibility" Value="Collapsed" />
+                        <Setter Property="Margin" Value="24,1,24,14" />
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsWorkbench}" Value="True">
+                                <Setter Property="Visibility" Value="Visible" />
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding ShowWelcome}" Value="True">
+                                <Setter Property="Grid.Row" Value="1" />
+                                <Setter Property="VerticalAlignment" Value="Center" />
+                                <Setter Property="Margin" Value="24,0,24,52" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Grid.Style>
                 <StackPanel>
+                    <StackPanel Visibility="{Binding ShowWelcome, Converter={StaticResource VisibilityOf}}" Margin="0,0,0,24">
+                        <Image Source="/LeysenaAI;component/Assets/LeysenaAI.png" Width="42" Height="42" Margin="0,0,0,15"
+                               HorizontalAlignment="Center" />
+                        <TextBlock Text="今天想完成什么？" FontSize="32" FontWeight="SemiBold" TextAlignment="Center" TextWrapping="Wrap" />
+                    </StackPanel>
                     <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource FieldBorderBrush}" BorderThickness="1" CornerRadius="16" Padding="13,10">
                         <Border.Effect><DropShadowEffect Color="{DynamicResource ShadowColor}" ShadowDepth="2" BlurRadius="15" Opacity="0.08" /></Border.Effect>
                         <StackPanel>
@@ -997,12 +1052,54 @@
                     </Border>
                     <TextBlock Style="{StaticResource HideEmptyText}" Text="{Binding Notice}" Margin="3,6,0,0" TextWrapping="Wrap"
                                FontSize="12" Foreground="{DynamicResource AccentBrush}" AutomationProperties.LiveSetting="Polite" />
-                    <TextBlock Text="Enter 发送   ·   Shift + Enter 换行   ·   Ctrl + V 粘贴截图" FontSize="11" Foreground="{DynamicResource SubtleBrush}"
-                               HorizontalAlignment="Center" Margin="0,9,0,0" />
+                    <WrapPanel x:Name="WelcomeActions" HorizontalAlignment="Center" Margin="0,15,0,0"
+                               Visibility="{Binding ShowWelcome, Converter={StaticResource VisibilityOf}}" IsEnabled="{Binding IsIdle}">
+                        <Button Style="{StaticResource WelcomeAction}" Tag="{x:Static local:WorkflowKind.Meeting}" Click="Workflow_Click"
+                                AutomationProperties.Name="整理会议纪要" ToolTip="从笔记中提取决定和行动项">
+                            <StackPanel Orientation="Horizontal">
+                                <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconNotes}" Width="15" Height="15" Margin="0,0,6,0"
+                                                Foreground="{DynamicResource AccentBrush}" />
+                                <TextBlock Text="整理纪要" />
+                            </StackPanel>
+                        </Button>
+                        <Button Style="{StaticResource WelcomeAction}" Tag="{x:Static local:WorkflowKind.Summary}" Click="Workflow_Click"
+                                AutomationProperties.Name="提炼资料摘要" ToolTip="整理资料的重点和待确认问题">
+                            <StackPanel Orientation="Horizontal">
+                                <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconSummary}" Width="15" Height="15" Margin="0,0,6,0"
+                                                Foreground="{DynamicResource SuccessBrush}" />
+                                <TextBlock Text="提炼摘要" />
+                            </StackPanel>
+                        </Button>
+                        <Button Style="{StaticResource WelcomeAction}" Tag="{x:Static local:WorkflowKind.Weekly}" Click="Workflow_Click"
+                                AutomationProperties.Name="起草工作周报" ToolTip="按进展、风险和计划整理记录">
+                            <StackPanel Orientation="Horizontal">
+                                <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconWeekly}" Width="15" Height="15" Margin="0,0,6,0"
+                                                Foreground="{DynamicResource WarmBrush}" />
+                                <TextBlock Text="起草周报" />
+                            </StackPanel>
+                        </Button>
+                    </WrapPanel>
                 </StackPanel>
             </Grid>
         </Grid>
 
+        <Popup x:Name="RenameConversationPopup" Placement="Bottom" StaysOpen="False" AllowsTransparency="True" VerticalOffset="3"
+               Closed="RenameConversationPopup_Closed">
+            <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource FieldBorderBrush}"
+                    BorderThickness="1" CornerRadius="10" Padding="9" Width="263">
+                <StackPanel>
+                    <TextBlock Text="重命名会话" FontWeight="SemiBold" Margin="1,1,0,5" />
+                    <TextBox x:Name="ConversationNameBox" Style="{StaticResource TextField}" MinHeight="34" MaxLength="100"
+                             AutomationProperties.Name="会话新名称" PreviewKeyDown="ConversationName_PreviewKeyDown" />
+                    <TextBlock x:Name="ConversationNameError" Style="{StaticResource HideEmptyText}" TextWrapping="Wrap" Margin="1,5,0,0"
+                               Foreground="{DynamicResource ErrorBrush}" AutomationProperties.LiveSetting="Polite" />
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,6,0,0">
+                        <Button Style="{StaticResource PlainAction}" Content="取消" Click="CancelConversationRename_Click" Margin="0,0,4,0" />
+                        <Button Style="{StaticResource AccentButton}" Content="保存" Click="SaveConversationRename_Click" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+        </Popup>
         <Popup x:Name="ModelPickerPopup" Grid.Column="1" PlacementTarget="{Binding ElementName=ModelPickerButton}"
                Placement="Top" StaysOpen="False" AllowsTransparency="True" VerticalOffset="-7">
             <local:ModelPicker x:Name="ComposerModelPicker" />

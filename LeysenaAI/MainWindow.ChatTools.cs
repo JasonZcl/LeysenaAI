@@ -279,6 +279,7 @@ public partial class MainWindow
         }
 
         ChatRunsPanel.Visibility = Visibility.Visible;
+        ChatAssetsPanel.Visibility = Visibility.Collapsed;
         RefreshChatRuns();
     }
 

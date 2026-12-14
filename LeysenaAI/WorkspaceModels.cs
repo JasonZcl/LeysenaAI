@@ -128,9 +128,12 @@ public sealed class Conversation : ObservableModel
     private string _draft = "";
     private WorkflowKind? _draftWorkflow;
     private bool _isSelected;
+    private bool _isPinned;
 
     public Guid Id { get; init; } = Guid.NewGuid();
     public string Title { get => _title; set => Set(ref _title, value); }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsPinned { get => _isPinned; set => Set(ref _isPinned, value); }
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.Now;
     public Guid? ModelId { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

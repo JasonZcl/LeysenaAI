@@ -157,6 +157,40 @@ internal sealed class KnowledgeLibrary : ObservableModel
         }
     }
 
+    public bool Rename(LibraryDocument document, string title)
+    {
+        var index = Documents.IndexOf(document);
+        if (index < 0)
+            return false;
+        title = title.Trim();
+        if (title.Length == 0 || title.Length > 120 || title.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            title.EndsWith('.'))
+        {
+            Notice = "请输入 1 至 120 个字符的资料名称，结尾请勿使用句点。";
+            return false;
+        }
+
+        var name = title + Path.GetExtension(document.Name);
+        if (name == document.Name)
+            return true;
+        try
+        {
+            var renamed = document with { Name = name };
+            _store.SaveLibraryDocument(renamed);
+            Documents[index] = renamed;
+            if (!renamed.Matches(Query.Trim()))
+                Query = "";
+            RefreshResults(renamed);
+            Notice = "资料名称已更新。";
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Notice = "无法保存资料名称，请检查工作区权限。";
+            return false;
+        }
+    }
+
     public void Remove(LibraryDocument document)
     {
         try
