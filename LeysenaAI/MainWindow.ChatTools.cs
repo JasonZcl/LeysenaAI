@@ -7,7 +7,7 @@ namespace LeysenaAI;
 
 public partial class MainWindow
 {
-    private enum ComposerAction { File, Library, Document, Workflow, Conversation, Schedule }
+    private enum ComposerAction { File, Library, Document, Workflow, Conversation, Schedule, Code }
 
     private sealed record ComposerChoice(string Label, string Detail, ComposerAction Action,
         WorkflowKind? Workflow = null, LibraryDocument? Document = null);
@@ -24,6 +24,7 @@ public partial class MainWindow
     private static readonly ComposerChoice[] CommandChoices =
     [
         new("对话", "向当前模型发送消息", ComposerAction.Conversation),
+        new("代码工作区", "打开本地项目，使用对话修改代码", ComposerAction.Code),
         new("生成文档", "生成可保存和导出的办公文档", ComposerAction.Workflow, WorkflowKind.Document),
         new("整理会议纪要", "提取决定、行动项和待确认事项", ComposerAction.Workflow, WorkflowKind.Meeting),
         new("提炼资料摘要", "整理要点、风险和待确认的问题", ComposerAction.Workflow, WorkflowKind.Summary),
@@ -88,7 +89,7 @@ public partial class MainWindow
 
         _composerToken = token;
         IEnumerable<ComposerChoice> choices = token.Command ? CommandChoices :
-            ContextChoices.Take(2).Concat(_workspace.Library.Documents
+            ContextChoices.Take(2).Concat(_workspace.ProjectSources.Concat(_workspace.Library.Documents).DistinctBy(document => document.Id)
                 .Select(document => new ComposerChoice(document.Name, "资料库", ComposerAction.Document, Document: document)));
         var matches = choices.Where(choice => choice.Label.Contains(token.Query, StringComparison.OrdinalIgnoreCase) ||
             choice.Action != ComposerAction.Document && choice.Detail.Contains(token.Query, StringComparison.OrdinalIgnoreCase))
@@ -199,13 +200,17 @@ public partial class MainWindow
             case ComposerAction.Schedule:
                 CreateScheduleFromDraft();
                 break;
+            case ComposerAction.Code:
+                SetCodePanelVisibility(true);
+                break;
         }
     }
 
     private void RefreshChatFollowUps()
     {
         var reply = _workspace.Current.Messages.LastOrDefault();
-        if (!_workspace.IsIdle || reply is not { IsUser: false, IsScheduleNote: false, IsScheduleConfirmation: false, State: ReplyState.Complete } ||
+        if (!_workspace.IsIdle || reply is not { IsUser: false, IsScheduleNote: false, IsScheduleConfirmation: false,
+                IsCodeSuggestion: false, State: ReplyState.Complete } ||
             string.IsNullOrWhiteSpace(reply.Text))
         {
             ChatFollowUps.ItemsSource = null;
@@ -280,6 +285,7 @@ public partial class MainWindow
 
         ChatRunsPanel.Visibility = Visibility.Visible;
         ChatAssetsPanel.Visibility = Visibility.Collapsed;
+        SetCodePanelVisibility(false);
         RefreshChatRuns();
     }
 

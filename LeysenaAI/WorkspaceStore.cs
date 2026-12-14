@@ -42,6 +42,24 @@ internal sealed class WorkspaceStore : IDisposable
     public void SaveAppearance(Appearance appearance) => WriteText(Path.Combine(_root, "appearance.json"),
         JsonSerializer.Serialize(appearance == Appearance.Dark ? "dark" : "standard", JsonOptions));
 
+    public IReadOnlyList<WorkspaceProject> LoadProjects()
+    {
+        var path = Path.Combine(_root, "projects.json");
+        if (!File.Exists(path))
+            return [];
+
+        var projects = ReadJson<WorkspaceProject[]>(path);
+        var ids = new HashSet<Guid>();
+        if (projects.Any(project => project == null || project.Id == Guid.Empty || !ids.Add(project.Id) ||
+            string.IsNullOrWhiteSpace(project.Name) || project.Instructions == null ||
+            project.CodeFolder == null || project.SourceIds == null))
+            throw new InvalidDataException("项目配置无效。");
+        return projects;
+    }
+
+    public void SaveProjects(IReadOnlyList<WorkspaceProject> projects) =>
+        WriteText(Path.Combine(_root, "projects.json"), JsonSerializer.Serialize(projects, JsonOptions));
+
     public IReadOnlyList<Conversation> LoadHistory(List<string> unreadableFiles)
     {
         var conversations = new List<Conversation>();
