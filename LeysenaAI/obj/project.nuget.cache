@@ -1,12 +1,14 @@
 {
   "version": 2,
-  "dgSpecHash": "hAqh0alUV+s=",
+  "dgSpecHash": "qnrBnxEGbjI=",
   "success": true,
-  "projectFilePath": "E:\\Jason\\MyGit\\LeysenaAI\\LeysenaAI\\LeysenaAI.csproj",
+  "projectFilePath": "/Volumes/Jason/Me/Git/LeysenaAI/LeysenaAI/LeysenaAI.csproj",
   "expectedPackageFiles": [
-    "C:\\Users\\adm\\.nuget\\packages\\documentformat.openxml\\3.5.1\\documentformat.openxml.3.5.1.nupkg.sha512",
-    "C:\\Users\\adm\\.nuget\\packages\\documentformat.openxml.framework\\3.5.1\\documentformat.openxml.framework.3.5.1.nupkg.sha512",
-    "C:\\Users\\adm\\.nuget\\packages\\pdfpig\\0.1.16\\pdfpig.0.1.16.nupkg.sha512"
+    "/Users/zhaoconglin/.nuget/packages/documentformat.openxml/3.5.1/documentformat.openxml.3.5.1.nupkg.sha512",
+    "/Users/zhaoconglin/.nuget/packages/documentformat.openxml.framework/3.5.1/documentformat.openxml.framework.3.5.1.nupkg.sha512",
+    "/Users/zhaoconglin/.nuget/packages/pdfpig/0.1.16/pdfpig.0.1.16.nupkg.sha512",
+    "/Users/zhaoconglin/.nuget/packages/system.io.packaging/10.0.2/system.io.packaging.10.0.2.nupkg.sha512",
+    "/Users/zhaoconglin/.nuget/packages/microsoft.windowsdesktop.app.ref/11.0.0/microsoft.windowsdesktop.app.ref.11.0.0.nupkg.sha512"
   ],
   "logs": []
 }

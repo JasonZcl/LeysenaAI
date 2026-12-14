@@ -2,7 +2,7 @@
 
 LeysenaAI 是一个用 C# 和 WPF 构建的 Windows 桌面办公助手。工作台支持多模型切换、流式多轮对话、资料库和定时任务。
 
-## 运行
+## 在 Windows 上运行
 
 在 Windows 上安装 .NET 11 SDK，从项目根目录运行。
 
@@ -13,6 +13,22 @@ dotnet run --project .\LeysenaAI\LeysenaAI.csproj
 也可以在 Rider 或 Visual Studio 中打开 `LeysenaAI.slnx`，启动 `LeysenaAI` 项目。
 
 退出已运行的 LeysenaAI 后，在项目根目录运行 `.\Publish-LeysenaAI.ps1`。每次发布都会更新 `%LOCALAPPDATA%\LeysenaAI-builds\appearance\LeysenaAI.exe`。
+
+## 在 macOS 上构建
+
+在 macOS 上安装 .NET 11 SDK，从项目根目录编译 Windows 版。
+
+```sh
+dotnet build LeysenaAI.slnx
+```
+
+如需生成可复制到 x64 Windows 的发布目录，请运行以下命令。
+
+```sh
+dotnet publish LeysenaAI/LeysenaAI.csproj -c Release -r win-x64 --self-contained false
+```
+
+将 `LeysenaAI/bin/Release/net11.0-windows/win-x64/publish/` 整个目录复制到装有 .NET 11 桌面运行时的 Windows 电脑，再启动 `LeysenaAI.exe`。如果目标是 ARM64 版 Windows，请将命令中的 `win-x64` 换成 `win-arm64`。WPF 桌面界面需要在 Windows 上运行。
 
 ## 体验第一项任务
 
