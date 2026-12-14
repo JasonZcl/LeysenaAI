@@ -93,11 +93,23 @@
                         <Border DockPanel.Dock="Top" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,0,0,1" Padding="13,9">
                             <DockPanel>
                                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                    <Button Style="{StaticResource ButtonBase}" Click="Rename_Click" Content="重命名" Margin="0,0,4,0" />
                                     <Button Style="{StaticResource ButtonBase}" Click="Remove_Click" Content="移除" Foreground="{DynamicResource ErrorBrush}" Margin="0,0,4,0" />
                                     <Button Style="{StaticResource AccentButton}" Click="Reference_Click" Content="引用到对话" />
                                 </StackPanel>
                                 <TextBlock Text="{Binding Library.Selected.Name}" FontWeight="SemiBold" FontSize="14" VerticalAlignment="Center"
                                            TextTrimming="CharacterEllipsis" Margin="0,0,8,0" />
+                            </DockPanel>
+                        </Border>
+                        <Border x:Name="RenamePanel" DockPanel.Dock="Top" Visibility="Collapsed" Padding="13,7"
+                                Background="{DynamicResource TintedSurfaceBrush}">
+                            <DockPanel>
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="7,0,0,0">
+                                    <Button Style="{StaticResource ButtonBase}" Click="CancelRename_Click" Content="取消" />
+                                    <Button Style="{StaticResource AccentButton}" Click="SaveName_Click" Content="保存名称" />
+                                </StackPanel>
+                                <TextBox x:Name="RenameBox" Style="{StaticResource TextField}" MaxLength="120"
+                                         AutomationProperties.Name="资料名称（不含扩展名）" PreviewKeyDown="RenameBox_PreviewKeyDown" />
                             </DockPanel>
                         </Border>
                         <ScrollViewer x:Name="PreviewScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">

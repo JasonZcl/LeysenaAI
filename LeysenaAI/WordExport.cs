@@ -23,20 +23,17 @@ internal static class WordExport
                 code = !code;
                 continue;
             }
-            if (!code && index + 2 < lines.Length && MarkdownText.ReadTableCells(line) is { Length: > 1 } headers &&
-                MarkdownText.IsTableSeparator(MarkdownText.ReadTableCells(lines[index + 1]), headers.Length) &&
-                MarkdownText.ReadTableCells(lines[index + 2])?.Length == headers.Length)
+            if (!code && MarkdownText.ReadTable(lines, index) is { } content)
             {
                 var table = new Table(new TableProperties(new TableBorders(
                     new TopBorder { Val = BorderValues.Single }, new LeftBorder { Val = BorderValues.Single },
                     new BottomBorder { Val = BorderValues.Single }, new RightBorder { Val = BorderValues.Single },
                     new InsideHorizontalBorder { Val = BorderValues.Single }, new InsideVerticalBorder { Val = BorderValues.Single })),
-                    new TableGrid(Enumerable.Range(0, headers.Length).Select(_ => new GridColumn())));
-                table.Append(CreateRow(headers, header: true));
-                for (index += 2; index < lines.Length && MarkdownText.ReadTableCells(lines[index]) is { } cells &&
-                    cells.Length == headers.Length; index++)
-                    table.Append(CreateRow(cells, header: false));
-                index--;
+                    new TableGrid(content.Headers.Select(_ => new GridColumn())));
+                table.Append(CreateRow(part, content.Headers, header: true));
+                foreach (var row in content.Rows)
+                    table.Append(CreateRow(part, row, header: false));
+                index = content.End - 1;
                 body.Append(table);
                 continue;
             }
@@ -45,39 +42,57 @@ internal static class WordExport
             if (heading is { Success: true })
             {
                 var level = heading.Groups[1].Length;
-                var paragraph = new Paragraph(new ParagraphProperties(new KeepNext(), new OutlineLevel { Val = level - 1 }));
-                paragraph.Append(new Run(new RunProperties(new Bold(),
-                    new FontSize { Val = level == 1 ? "36" : "28" }), new Text(heading.Groups[2].Value)));
+                var paragraph = CreateParagraph(part, heading.Groups[2].Value, bold: true, size: level == 1 ? "36" : "28");
+                paragraph.ParagraphProperties = new ParagraphProperties(new KeepNext(), new OutlineLevel { Val = level - 1 });
                 body.Append(paragraph);
                 continue;
             }
 
             if (!code && trimmed.StartsWithAnyBullet())
                 line = "• " + trimmed[2..];
-            body.Append(CreateParagraph(line, code: code));
+            body.Append(CreateParagraph(part, line, code: code));
         }
         part.Document.Save();
     }
 
-    private static TableRow CreateRow(string[] cells, bool header)
+    private static TableRow CreateRow(MainDocumentPart part, string[] cells, bool header)
     {
         var row = new TableRow();
         if (header)
             row.Append(new TableRowProperties(new TableHeader()));
         foreach (var value in cells)
-            row.Append(new TableCell(CreateParagraph(value, bold: header)));
+            row.Append(new TableCell(CreateParagraph(part, value, bold: header)));
         return row;
     }
 
-    private static Paragraph CreateParagraph(string text, bool bold = false, bool code = false)
+    private static Paragraph CreateParagraph(MainDocumentPart document, string text, bool bold = false, bool code = false,
+        string? size = null)
     {
-        var run = new Run();
-        if (bold)
-            run.RunProperties = new RunProperties(new Bold());
-        else if (code)
-            run.RunProperties = new RunProperties(new RunFonts { Ascii = "Consolas", HighAnsi = "Consolas" });
-        run.Append(new Text(text) { Space = SpaceProcessingModeValues.Preserve });
-        return new Paragraph(run);
+        var paragraph = new Paragraph();
+        var parts = code ? [new MarkdownText.Part(text, Code: true)] : MarkdownText.ReadParts(text);
+        foreach (var item in parts)
+        {
+            var properties = new RunProperties();
+            if (item.Code)
+                properties.Append(new RunFonts { Ascii = "Consolas", HighAnsi = "Consolas" });
+            if (bold || item.Bold)
+                properties.Append(new Bold());
+            if (item.Link != null)
+                properties.Append(new Color { Val = "185ABD" });
+            if (size != null)
+                properties.Append(new FontSize { Val = size });
+            if (item.Link != null)
+                properties.Append(new Underline { Val = UnderlineValues.Single });
+            var run = new Run(properties, new Text(item.Text) { Space = SpaceProcessingModeValues.Preserve });
+            if (item.Link is { } address)
+            {
+                var relationship = document.AddHyperlinkRelationship(address, isExternal: true);
+                paragraph.Append(new Hyperlink(run) { Id = relationship.Id });
+            }
+            else
+                paragraph.Append(run);
+        }
+        return paragraph;
     }
 
     private static bool StartsWithAnyBullet(this string text) =>

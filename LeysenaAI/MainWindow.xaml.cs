@@ -33,6 +33,7 @@ public partial class MainWindow : Window
         ComposerModelPicker.ManageConnections += OpenModelSettings;
         DataContext = _workspace;
         RefreshChatRuns();
+        RefreshChatAssets();
         RefreshChatFollowUps();
         CommandManager.AddPreviewCanExecuteHandler(DraftBox, Draft_PreviewCanExecute);
         CommandManager.AddPreviewExecutedHandler(DraftBox, Draft_PreviewExecuted);
@@ -75,11 +76,17 @@ public partial class MainWindow : Window
             ComposerModelPicker.ResetCatalog();
         else if (e.PropertyName is nameof(WorkspaceSession.IsWorkbench) or nameof(WorkspaceSession.Current))
         {
+            if (e.PropertyName == nameof(WorkspaceSession.Current))
+                ChatAssetsPanel.Visibility = Visibility.Collapsed;
             CloseComposerMenu();
             _dismissedToken = null;
             RefreshChatRuns();
+            RefreshChatAssets();
             RefreshChatFollowUps();
+            UpdateLatestButton();
         }
+        else if (e.PropertyName == nameof(WorkspaceSession.Artifacts))
+            RefreshChatAssets();
         if (e.PropertyName == nameof(WorkspaceSession.IsIdle))
         {
             if (!_workspace.IsIdle)
@@ -117,7 +124,7 @@ public partial class MainWindow : Window
     {
         if (e.PropertyName is nameof(ScheduledTasks.IsExecuting) or nameof(KnowledgeLibrary.IsImporting))
             CloseWhenIdle();
-        if (sender == _workspace.Automation && e.PropertyName == nameof(ScheduledTasks.RecentRuns))
+        if (sender == _workspace.Automation && e.PropertyName is nameof(ScheduledTasks.Jobs) or nameof(ScheduledTasks.Runs))
             RefreshChatRuns();
     }
 
@@ -382,7 +389,17 @@ public partial class MainWindow : Window
         if (ModelPickerPopup.IsOpen && ComposerModelPicker.IsKeyboardFocusWithin)
             return;
 
-        if (e.Key == Key.N && Keyboard.Modifiers == ModifierKeys.Control)
+        if (e.Key == Key.B && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            e.Handled = true;
+            SetSidebarCollapsed(SidebarPanel.IsVisible);
+        }
+        else if (e.Key == Key.K && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            e.Handled = true;
+            FocusConversationSearch();
+        }
+        else if (e.Key == Key.N && Keyboard.Modifiers == ModifierKeys.Control)
         {
             e.Handled = true;
             New_Click(sender, e);
@@ -390,8 +407,10 @@ public partial class MainWindow : Window
         else if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control)
         {
             e.Handled = true;
-            HistorySearchBox.Focus();
-            HistorySearchBox.SelectAll();
+            if (_workspace.ShowSchedules)
+                SchedulesPage.FocusSearch();
+            else
+                FocusConversationSearch();
         }
         else if (e.Key == Key.Escape && ModelPickerPopup.IsOpen)
         {
@@ -544,9 +563,23 @@ public partial class MainWindow : Window
 
     private void Conversation_ScrollChanged(object sender, ScrollChangedEventArgs e)
     {
-        var distanceFromPreviousBottom = e.ExtentHeight - e.ExtentHeightChange - e.ViewportHeight - e.VerticalOffset;
+        if (!ReferenceEquals(e.OriginalSource, ConversationScroll))
+            return;
+        var previousExtent = e.ExtentHeight - e.ExtentHeightChange;
+        var previousViewport = e.ViewportHeight - e.ViewportHeightChange;
+        var previousOffset = e.VerticalOffset - e.VerticalChange;
+        var distanceFromPreviousBottom = previousExtent - previousViewport - previousOffset;
         if (e.ExtentHeightChange > 0 && _workspace.IsRunningHere && distanceFromPreviousBottom < 60)
             ConversationScroll.ScrollToEnd();
+        UpdateLatestButton();
+    }
+
+    private void UpdateLatestButton()
+    {
+        if (JumpToLatest != null)
+            JumpToLatest.Visibility = _workspace.ShowConversation &&
+                ConversationScroll.ScrollableHeight - ConversationScroll.VerticalOffset > 120
+                ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void ShowLastMessage() => Dispatcher.BeginInvoke(ConversationScroll.ScrollToEnd, DispatcherPriority.Loaded);

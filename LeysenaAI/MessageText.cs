@@ -22,7 +22,8 @@ public sealed class MessageText : RichTextBox
 
     public MessageText()
     {
-        Document = new FlowDocument(_paragraph) { PagePadding = new Thickness(0) };
+        Document = new FlowDocument(_paragraph) { PagePadding = new Thickness(0), LineHeight = 24 };
+        IsDocumentEnabled = true;
         SelectionChanged += (_, _) =>
         {
             if (_formatPending && Selection.IsEmpty)
@@ -62,75 +63,80 @@ public sealed class MessageText : RichTextBox
             _streamingRun = new Run(text);
             _paragraph.Inlines.Add(_streamingRun);
         }
+        else if (FormatMarkdown)
+            RenderMarkdown(text);
         else
-        {
-            if (!FormatMarkdown || !TryRenderTable(text))
-                MarkdownText.RenderInlines(_paragraph.Inlines, text, !FormatMarkdown, FontSize, FontWeight);
-        }
+            MarkdownText.RenderInlines(_paragraph.Inlines, text, true, FontSize, FontWeight);
     }
 
-    private bool TryRenderTable(string text)
+    private void RenderMarkdown(string text)
     {
         var lines = text.ReplaceLineEndings("\n").Split('\n');
+        var start = 0;
+        var paragraph = _paragraph;
         var inCode = false;
-        for (var index = 0; index < lines.Length - 2; index++)
+        for (var index = 0; index < lines.Length; index++)
         {
             if (lines[index].TrimStart().StartsWith("```", StringComparison.Ordinal))
                 inCode = !inCode;
-            if (inCode || MarkdownText.ReadTableCells(lines[index]) is not { Length: > 1 } headers ||
-                MarkdownText.ReadTableCells(lines[index + 1]) is not { } separators ||
-                !MarkdownText.IsTableSeparator(separators, headers.Length))
+            if (inCode || MarkdownText.ReadTable(lines, index) is not { } content)
                 continue;
 
-            var end = index + 2;
-            var rows = new TableRowGroup();
-            rows.Rows.Add(Row(headers, header: true));
-            while (end < lines.Length && MarkdownText.ReadTableCells(lines[end]) is { } cells && cells.Length == headers.Length)
-            {
-                rows.Rows.Add(Row(cells, header: false));
-                end++;
-            }
-            if (rows.Rows.Count < 2)
-                continue;
-
-            var before = string.Join('\n', lines[..index]).TrimEnd();
-            MarkdownText.RenderInlines(_paragraph.Inlines, before, false, FontSize, FontWeight);
-            var table = new Table { CellSpacing = 0, Margin = new Thickness(0, 11, 0, 9), FontSize = 13 };
-            for (var column = 0; column < headers.Length; column++)
-                table.Columns.Add(new TableColumn { Width = new GridLength(1, GridUnitType.Star) });
-            table.RowGroups.Add(rows);
-            Document.Blocks.Add(table);
-
-            var trailing = new Paragraph { Margin = new Thickness(0) };
-            MarkdownText.RenderInlines(trailing.Inlines, string.Join('\n', lines[end..]).TrimStart('\n'), false, FontSize, FontWeight);
-            if (trailing.Inlines.Count > 0)
-                Document.Blocks.Add(trailing);
-            return true;
-
-            TableRow Row(string[] values, bool header)
-            {
-                var row = new TableRow();
-                row.SetResourceReference(TableRow.BackgroundProperty, header ? "AccentLightBrush" : "SurfaceBrush");
-                for (var column = 0; column < values.Length; column++)
-                {
-                    var paragraph = new Paragraph(new Run(values[column]))
-                    {
-                        Margin = new Thickness(0),
-                        FontWeight = header ? FontWeights.SemiBold : FontWeight,
-                        TextAlignment = separators[column].EndsWith(':') ? TextAlignment.Right : TextAlignment.Left
-                    };
-                    var cell = new TableCell(paragraph)
-                    {
-                        Padding = new Thickness(9, 6, 9, 6),
-                        BorderThickness = new Thickness(0, 0, 0, 1)
-                    };
-                    cell.SetResourceReference(TableCell.BorderBrushProperty, "DividerBrush");
-                    row.Cells.Add(cell);
-                }
-                return row;
-            }
+            RenderRange(start, index);
+            Document.Blocks.Add(CreateTable(content));
+            paragraph = new Paragraph { Margin = new Thickness(0) };
+            start = content.End;
+            index = start - 1;
         }
-        return false;
+        RenderRange(start, lines.Length);
 
+        void RenderRange(int from, int to)
+        {
+            var fragment = string.Join('\n', lines[from..to]).Trim('\n');
+            if (fragment.Length == 0)
+                return;
+            MarkdownText.RenderInlines(paragraph.Inlines, fragment, false, FontSize, FontWeight);
+            if (paragraph != _paragraph)
+                Document.Blocks.Add(paragraph);
+        }
+    }
+
+    private Table CreateTable(MarkdownText.TableContent content)
+    {
+        var table = new Table { CellSpacing = 0, Margin = new Thickness(0, 11, 0, 9), FontSize = 13 };
+        foreach (var _ in content.Headers)
+            table.Columns.Add(new TableColumn { Width = new GridLength(1, GridUnitType.Star) });
+
+        var rows = new TableRowGroup();
+        rows.Rows.Add(CreateRow(content.Headers, header: true));
+        foreach (var values in content.Rows)
+            rows.Rows.Add(CreateRow(values, header: false));
+        table.RowGroups.Add(rows);
+        return table;
+
+        TableRow CreateRow(string[] values, bool header)
+        {
+            var row = new TableRow();
+            row.SetResourceReference(TableRow.BackgroundProperty, header ? "AccentLightBrush" : "SurfaceBrush");
+            for (var column = 0; column < values.Length; column++)
+            {
+                var weight = header ? FontWeights.SemiBold : FontWeight;
+                var paragraph = new Paragraph
+                {
+                    Margin = new Thickness(0),
+                    LineHeight = 19,
+                    TextAlignment = content.AlignRight[column] ? TextAlignment.Right : TextAlignment.Left
+                };
+                MarkdownText.AddInline(paragraph.Inlines, values[column], 13, weight);
+                var cell = new TableCell(paragraph)
+                {
+                    Padding = new Thickness(9, 6, 9, 6),
+                    BorderThickness = new Thickness(0, 0, 0, 1)
+                };
+                cell.SetResourceReference(TableCell.BorderBrushProperty, "DividerBrush");
+                row.Cells.Add(cell);
+            }
+            return row;
+        }
     }
 }

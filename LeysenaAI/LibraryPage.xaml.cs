@@ -1,5 +1,7 @@
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using Microsoft.Win32;
 
 namespace LeysenaAI;
@@ -8,7 +10,42 @@ public partial class LibraryPage : System.Windows.Controls.UserControl
 {
     public LibraryPage() => InitializeComponent();
 
-    private void Document_Changed(object sender, SelectionChangedEventArgs e) => PreviewScroll?.ScrollToTop();
+    private void Document_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        PreviewScroll?.ScrollToTop();
+        if (RenamePanel != null)
+            RenamePanel.Visibility = Visibility.Collapsed;
+    }
+
+    private void Rename_Click(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is not WorkspaceSession { Library.Selected: { } document })
+            return;
+        RenameBox.Text = Path.GetFileNameWithoutExtension(document.Name);
+        RenamePanel.Visibility = Visibility.Visible;
+        RenameBox.Focus();
+        RenameBox.SelectAll();
+    }
+
+    private void CancelRename_Click(object sender, RoutedEventArgs e) => RenamePanel.Visibility = Visibility.Collapsed;
+
+    private void SaveName_Click(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is WorkspaceSession { Library.Selected: { } document } workspace &&
+            workspace.Library.Rename(document, RenameBox.Text))
+            RenamePanel.Visibility = Visibility.Collapsed;
+    }
+
+    private void RenameBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+            SaveName_Click(sender, e);
+        else if (e.Key == Key.Escape)
+            CancelRename_Click(sender, e);
+        else
+            return;
+        e.Handled = true;
+    }
 
     private async void Import_Click(object sender, RoutedEventArgs e)
     {

@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
@@ -8,6 +10,8 @@ namespace LeysenaAI;
 
 public sealed partial class MarkdownText : TextBlock
 {
+    internal sealed record Part(string Text, bool Bold = false, bool Code = false, Uri? Link = null);
+    internal sealed record TableContent(string[] Headers, bool[] AlignRight, IReadOnlyList<string[]> Rows, int End);
     public static readonly DependencyProperty MarkdownProperty = DependencyProperty.Register(nameof(Markdown),
         typeof(string), typeof(MarkdownText), new PropertyMetadata("", OnContentChanged));
 
@@ -75,42 +79,90 @@ public sealed partial class MarkdownText : TextBlock
         }
     }
 
-    private static void AddInline(InlineCollection inlines, string line, double size, FontWeight weight)
+    internal static void AddInline(InlineCollection inlines, string line, double size, FontWeight weight)
+    {
+        foreach (var part in ReadParts(line))
+        {
+            var run = new Run(part.Text) { FontSize = size, FontWeight = part.Bold ? FontWeights.Bold : weight };
+            if (part.Code)
+            {
+                run.FontFamily = CodeFont;
+                run.FontSize = Math.Max(13, size - 1);
+            }
+            if (part.Link is { } address)
+            {
+                var link = new Hyperlink(run) { NavigateUri = address, ToolTip = address.AbsoluteUri };
+                link.SetResourceReference(TextElement.ForegroundProperty, "AccentBrush");
+                link.RequestNavigate += (_, args) =>
+                {
+                    args.Handled = true;
+                    try { Process.Start(new ProcessStartInfo(address.AbsoluteUri) { UseShellExecute = true }); }
+                    catch (Win32Exception) { }
+                };
+                inlines.Add(link);
+            }
+            else
+                inlines.Add(run);
+        }
+    }
+
+    internal static IEnumerable<Part> ReadParts(string line)
     {
         var offset = 0;
         foreach (Match match in InlineFormatting().Matches(line))
         {
-            AddRun(line[offset..match.Index], weight);
-            if (match.Value[0] == '`')
-                inlines.Add(new Run(match.Value[1..^1]) { FontFamily = CodeFont, FontSize = Math.Max(13, size - 1) });
+            if (match.Index > offset)
+                yield return new Part(line[offset..match.Index]);
+            if (match.Groups["label"].Success)
+            {
+                var target = match.Groups["url"].Value;
+                yield return match.Value[0] != '!' && Uri.TryCreate(target, UriKind.Absolute, out var uri) &&
+                    uri.Scheme is "http" or "https" && uri.Host.Length > 0 && uri.UserInfo.Length == 0
+                    ? new Part(match.Groups["label"].Value, Link: uri)
+                    : new Part(match.Value);
+            }
+            else if (match.Value[0] == '`')
+                yield return new Part(match.Value[1..^1], Code: true);
             else
-                AddRun(match.Value[2..^2], FontWeights.Bold);
+                yield return new Part(match.Value[2..^2], Bold: true);
             offset = match.Index + match.Length;
         }
-        AddRun(line[offset..], weight);
-
-        void AddRun(string value, FontWeight runWeight)
-        {
-            if (value.Length > 0)
-                inlines.Add(new Run(value) { FontSize = size, FontWeight = runWeight });
-        }
+        if (offset < line.Length)
+            yield return new Part(line[offset..]);
     }
 
-    internal static string[]? ReadTableCells(string line)
+    internal static TableContent? ReadTable(string[] lines, int index)
+    {
+        if (index + 2 >= lines.Length || ReadTableCells(lines[index]) is not { Length: > 1 } headers ||
+            ReadTableCells(lines[index + 1]) is not { } separators || !IsTableSeparator(separators, headers.Length))
+            return null;
+
+        var rows = new List<string[]>();
+        index += 2;
+        while (index < lines.Length && ReadTableCells(lines[index]) is { } cells && cells.Length == headers.Length)
+        {
+            rows.Add(cells);
+            index++;
+        }
+        return rows.Count == 0 ? null : new TableContent(headers,
+            separators.Select(cell => cell.EndsWith(':')).ToArray(), rows, index);
+    }
+
+    private static string[]? ReadTableCells(string line)
     {
         var trimmed = line.Trim();
         return trimmed.Length > 2 && trimmed[0] == '|' && trimmed[^1] == '|'
             ? trimmed[1..^1].Split('|', StringSplitOptions.TrimEntries) : null;
     }
 
-    internal static bool IsTableSeparator(string[]? cells, int count) =>
-        cells?.Length == count && cells.All(cell => cell.Trim(':') is { Length: >= 3 } dashes && dashes.All(ch => ch == '-'));
+    private static bool IsTableSeparator(string[] cells, int count) =>
+        cells.Length == count && cells.All(cell => cell.Trim(':') is { Length: >= 3 } dashes && dashes.All(ch => ch == '-'));
 
     internal static Match ReadHeading(string line) => Heading().Match(line);
 
     [GeneratedRegex("^(#{1,6})[ \t]+(.+)$")]
     private static partial Regex Heading();
 
-    [GeneratedRegex(@"`[^`]+`|\*\*[^*]+\*\*")]
+    [GeneratedRegex(@"`[^`]+`|\*\*[^*]+\*\*|!?\[(?<label>[^\[\]]+)\]\((?<url>[^\s()]+)\)", RegexOptions.NonBacktracking)]
     private static partial Regex InlineFormatting();
 }

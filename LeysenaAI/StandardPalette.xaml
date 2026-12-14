@@ -1,6 +1,8 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <SolidColorBrush x:Key="CanvasBrush" Color="#F8F7FC" />
+    <SolidColorBrush x:Key="ChatCanvasBrush" Color="#FCFBFE" />
+    <SolidColorBrush x:Key="ChatBubbleBrush" Color="#F0EDF7" />
     <SolidColorBrush x:Key="SurfaceBrush" Color="#FFFFFF" />
     <SolidColorBrush x:Key="FieldBrush" Color="#FCFBFE" />
     <SolidColorBrush x:Key="SidebarBrush" Color="#F1EEF8" />

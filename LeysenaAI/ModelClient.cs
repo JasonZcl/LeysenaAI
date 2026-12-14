@@ -35,6 +35,7 @@ internal sealed class ModelClient
             var key = settings.ResolveKey();
             using var message = CreateRequest(settings, ResponseRoute(settings), key);
             message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+            message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json", 0.9));
             var json = await Task.Run(() =>
                 JsonSerializer.SerializeToUtf8Bytes(BuildBody(settings, context, instructions), RequestJson), token);
             message.Content = new ByteArrayContent(json);
@@ -45,6 +46,10 @@ internal sealed class ModelClient
                 throw await CreateHttpErrorAsync(response, key, token);
 
             await using var stream = await response.Content.ReadAsStreamAsync(token);
+            var mediaType = response.Content.Headers.ContentType?.MediaType;
+            if (mediaType != null && (mediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase) ||
+                mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase)))
+                return await ModelStream.ReadJsonAsync(stream, settings.Provider, request.Workflow.HasValue, update, token, key);
             return await ModelStream.ReadAsync(stream, settings.Provider, request.Workflow.HasValue, update, token, key);
         });
 
@@ -416,7 +421,7 @@ internal sealed class ModelClient
         var context = new List<InputMessage> { latest };
 
         // Keep complete turns together and prefer the most recent ones within the input budget.
-        for (var index = history.Count - 2; index >= 0 && context.Count < 25; index -= 2)
+        for (var index = history.Count - 2; index >= 0 && context.Count < 25; index--)
         {
             var question = history[index];
             var answer = history[index + 1];
@@ -436,6 +441,7 @@ internal sealed class ModelClient
             context.Add(new InputMessage("assistant", answer.Text, []));
             context.Add(questionInput);
             budget -= turnLength;
+            index--;
         }
 
         context.Reverse();
