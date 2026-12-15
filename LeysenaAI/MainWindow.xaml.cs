@@ -48,6 +48,8 @@ public partial class MainWindow : Window
     {
         base.OnClosing(e);
         _scheduleTimer.Stop();
+        _voiceStop?.Cancel();
+        _downloadStop?.Cancel();
         if (HasPendingWork)
         {
             e.Cancel = true;
@@ -70,14 +72,20 @@ public partial class MainWindow : Window
 
     private void Workspace_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName == nameof(WorkspaceSession.ProxyLabel))
+            ComposerModelPicker.ResetCatalog();
         if (e.PropertyName == nameof(WorkspaceSession.IsIdle))
             CloseWhenIdle();
         else if (e.PropertyName == nameof(WorkspaceSession.SelectedArtifact))
             ArtifactPreviewScroll.ScrollToTop();
         else if (e.PropertyName == nameof(WorkspaceSession.ConfiguredModels))
             ComposerModelPicker.ResetCatalog();
+        else if (e.PropertyName == nameof(WorkspaceSession.IsSearchingHistory))
+            SidebarConversationsScroll.ScrollToTop();
         else if (e.PropertyName is nameof(WorkspaceSession.IsWorkbench) or nameof(WorkspaceSession.Current))
         {
+            if (!_workspace.IsWorkbench || e.PropertyName == nameof(WorkspaceSession.Current))
+                CloseVoicePanel();
             if (e.PropertyName == nameof(WorkspaceSession.Current))
             {
                 ChatAssetsPanel.Visibility = Visibility.Collapsed;
@@ -138,6 +146,7 @@ public partial class MainWindow : Window
 
     private async void ScheduleTimer_Tick(object? sender, EventArgs e)
     {
+        _workspace.Usage.RefreshDate();
         if (!_closeWhenIdle && _workspace.IsIdle)
             await _workspace.Automation.TickAsync(DateTimeOffset.UtcNow);
     }
@@ -263,7 +272,7 @@ public partial class MainWindow : Window
         var picker = new OpenFileDialog
         {
             Title = "添加文件",
-            Filter = TextAttachments.FileFilter,
+            Filter = "文档与图片|*.docx;*.pdf;*.txt;*.md;*.csv;*.jpg;*.jpeg;*.png|图片|*.png;*.jpg;*.jpeg|" + TextAttachments.FileFilter,
             Multiselect = true,
             CheckFileExists = true
         };
@@ -305,13 +314,29 @@ public partial class MainWindow : Window
 
     private void Settings_Click(object sender, RoutedEventArgs e) => OpenModelSettings(add: false);
 
-    private void OpenModelSettings(bool add)
+    private void PlanSetup_Click(object sender, RoutedEventArgs e)
+    {
+        ModelPickerPopup.IsOpen = false;
+        var window = new ModelSettingsWindow(_workspace) { Owner = this };
+        window.Loaded += (_, _) => window.SelectPlanSetup();
+        window.ShowDialog();
+        ComposerModelPicker.ResetCatalog();
+    }
+
+    private void Proxy_Click(object sender, RoutedEventArgs e)
+    {
+        ModelPickerPopup.IsOpen = false;
+        new ProxySettingsWindow(_workspace) { Owner = this }.ShowDialog();
+    }
+
+    internal void OpenModelSettings(bool add)
     {
         ModelPickerPopup.IsOpen = false;
         var settings = new ModelSettingsWindow(_workspace) { Owner = this };
         if (add)
             settings.Loaded += (_, _) => settings.AddConnection();
         settings.ShowDialog();
+        ComposerModelPicker.ResetCatalog();
     }
 
     private void ModelPicker_Click(object sender, RoutedEventArgs e)
@@ -391,6 +416,12 @@ public partial class MainWindow : Window
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (VoicePanel.IsVisible && e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            CloseVoicePanel();
+            return;
+        }
         if (ModelPickerPopup.IsOpen && ComposerModelPicker.IsKeyboardFocusWithin)
             return;
 
@@ -439,7 +470,7 @@ public partial class MainWindow : Window
             FocusDraft(atEnd: true);
             return;
         }
-        if (_workspace.IsIdle && GetCodeMode(current, out var folder) is { } codeMode && codeMode != CodeRequestMode.Chat)
+        if (_workspace.IsIdle && !_workspace.HasTool && GetCodeMode(current, out var folder) is { } codeMode && codeMode != CodeRequestMode.Chat)
         {
             await SendCodeFromComposerAsync(current, folder, codeMode);
             return;

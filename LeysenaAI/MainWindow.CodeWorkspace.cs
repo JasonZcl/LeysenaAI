@@ -11,6 +11,8 @@ public partial class MainWindow
     {
         if (visible)
         {
+            CloseVoicePanel();
+            _workspace.SelectTool(ChatTool.None);
             CloseChatRuns();
             ChatAssetsPanel.Visibility = Visibility.Collapsed;
             _workspace.UseWorkflow(null);
@@ -27,8 +29,9 @@ public partial class MainWindow
         var selectedFolder = CodePanel.CurrentProject?.Project.Root;
         var panelOpen = CodePanel.Visibility == Visibility.Visible;
         folder = panelOpen ? selectedFolder ?? boundFolder : boundFolder ?? (project != null ? selectedFolder : null);
-        var hasProjectFolder = project != null && folder != null &&
-            (boundFolder == null || string.Equals(folder, boundFolder, StringComparison.OrdinalIgnoreCase));
+        var hasProjectFolder = folder != null &&
+            ((project != null && (boundFolder == null || string.Equals(folder, boundFolder, StringComparison.OrdinalIgnoreCase))) ||
+             (panelOpen && _workspace.ApprovalMode == OperationApprovalMode.FullAccess));
         var previousMode = conversation.Messages.LastOrDefault(message => !message.IsUser && !message.IsScheduleNote &&
             message.ScheduledJobId == null)?.CodeMode ?? CodeRequestMode.Chat;
         if (previousMode == CodeRequestMode.Chat && hasProjectFolder &&

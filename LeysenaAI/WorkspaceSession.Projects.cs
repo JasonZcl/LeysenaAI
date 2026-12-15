@@ -1,6 +1,5 @@
 using System.Collections.Specialized;
 using System.IO;
-using System.Text.Json;
 
 namespace LeysenaAI;
 
@@ -17,7 +16,6 @@ internal sealed partial class WorkspaceSession
         FindProject(ShowProjects ? _overviewProjectId : IsWorkbench ? Current.ProjectId : null);
     public bool HasActiveProject => ActiveProject != null;
     public bool ShowProjectLink => IsWorkbench && HasActiveProject;
-    public string HistoryHeading => string.IsNullOrWhiteSpace(HistoryQuery) && HasActiveProject ? "项目对话" : "会话";
     public string NewChatLabel => HasActiveProject ? "新建项目对话" : "新建对话";
 
     public IReadOnlyList<Conversation> ProjectChats => ActiveProject is { } project
@@ -32,7 +30,7 @@ internal sealed partial class WorkspaceSession
     private void LoadProjects()
     {
         try { _projects = _store.LoadProjects(); }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception error) when (WorkspaceStore.IsReadError(error))
         {
             _canSaveProjects = false;
             Notice = "无法读取项目配置，原文件已保留。";
@@ -238,10 +236,7 @@ internal sealed partial class WorkspaceSession
         Notify(nameof(ProjectChats));
         Notify(nameof(ProjectSources));
         Notify(nameof(AvailableProjectSources));
-        Notify(nameof(VisibleHistory));
-        Notify(nameof(HasVisibleHistory));
-        Notify(nameof(HistoryHeading));
-        Notify(nameof(HistoryEmptyText));
+        NotifyVisibleHistory();
         Notify(nameof(PageTitle));
     }
 }

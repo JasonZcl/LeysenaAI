@@ -8,7 +8,7 @@ namespace LeysenaAI;
 public partial class MainWindow
 {
     private const double SidebarWidth = 228;
-    private Conversation? _conversationBeingRenamed;
+    private Func<string, string?>? _saveSidebarName;
 
     private void Sidebar_Click(object sender, RoutedEventArgs e) => SetSidebarCollapsed(SidebarPanel.IsVisible);
 
@@ -27,7 +27,7 @@ public partial class MainWindow
         HistorySearchBox.SelectAll();
     }
 
-    private void ConversationMenu_Click(object sender, RoutedEventArgs e)
+    private void SidebarMenu_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button { ContextMenu: { } menu } button)
         {
@@ -43,9 +43,23 @@ public partial class MainWindow
             return;
 
         menu.IsOpen = false;
-        _conversationBeingRenamed = conversation;
+        OpenSidebarNameEditor(anchor, "重命名会话", conversation.Title, "保存", 100, name =>
+        {
+            if (name.Length == 0)
+                return "请输入会话名称。";
+            return _workspace.RenameConversation(conversation, name) ? null : "无法保存名称，请检查名称或工作区权限。";
+        });
+    }
+
+    private void OpenSidebarNameEditor(UIElement anchor, string heading, string name, string action, int maxLength,
+        Func<string, string?> save)
+    {
+        _saveSidebarName = save;
         RenameConversationPopup.PlacementTarget = anchor;
-        ConversationNameBox.Text = conversation.Title;
+        ConversationNameHeading.Text = heading;
+        ConversationNameBox.MaxLength = maxLength;
+        ConversationNameBox.Text = name;
+        ConversationNameSave.Content = action;
         ConversationNameError.Text = "";
         RenameConversationPopup.IsOpen = true;
         Dispatcher.BeginInvoke(() =>
@@ -79,24 +93,19 @@ public partial class MainWindow
 
     private void SaveConversationName()
     {
-        if (_conversationBeingRenamed is not { } conversation)
+        if (_saveSidebarName is not { } save)
             return;
-        if (string.IsNullOrWhiteSpace(ConversationNameBox.Text))
-        {
-            ConversationNameError.Text = "请输入会话名称。";
-            return;
-        }
-        if (_workspace.RenameConversation(conversation, ConversationNameBox.Text))
-            RenameConversationPopup.IsOpen = false;
+        if (save(ConversationNameBox.Text.Trim()) is { } issue)
+            ConversationNameError.Text = issue;
         else
-            ConversationNameError.Text = "无法保存名称，请检查名称或工作区权限。";
+            RenameConversationPopup.IsOpen = false;
     }
 
     private void CancelConversationRename_Click(object sender, RoutedEventArgs e) => RenameConversationPopup.IsOpen = false;
 
     private void RenameConversationPopup_Closed(object? sender, EventArgs e)
     {
-        _conversationBeingRenamed = null;
+        _saveSidebarName = null;
         RenameConversationPopup.PlacementTarget = null;
     }
 

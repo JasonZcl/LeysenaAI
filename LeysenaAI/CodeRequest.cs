@@ -1,4 +1,3 @@
-using System.IO;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -63,14 +62,12 @@ internal static partial class CodeRequest
         }
     }
 
-    public static bool ExcludesAutomaticRead(string path)
-    {
-        var stem = Path.GetFileNameWithoutExtension(path);
-        return stem.Equals("secrets", StringComparison.OrdinalIgnoreCase) ||
-            stem.Equals("credentials", StringComparison.OrdinalIgnoreCase) ||
-            stem.Equals("token", StringComparison.OrdinalIgnoreCase) ||
-            stem.Equals("tokens", StringComparison.OrdinalIgnoreCase);
-    }
+    public static bool ExcludesAutomaticRead(string path) => SensitivePath().IsMatch(path);
+
+    // Check path components and environment suffixes, without matching names like TokenParser.cs.
+    [GeneratedRegex(@"(?:^|[\\/\s._-])(?:secrets?|credentials?|tokens?|api[-_]?keys?|private[-_]?keys?|service[-_]?account|appsettings|local\.settings)(?:$|[\\/\s._-])",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SensitivePath();
 
     [GeneratedRegex(@"代码|源码|源文件|代码库|仓库|项目功能|项目结构|工作区|编译|重构|函数|组件|接口|单元测试|\b(?:source|code|repo|codebase|refactor)\b|[\w\-]+\.(?:cs|xaml|py|tsx?|jsx?|vue|rs|go|java|md)\b", RegexOptions.IgnoreCase)]
     private static partial Regex CodeSubject();

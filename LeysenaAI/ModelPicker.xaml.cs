@@ -24,11 +24,11 @@ public partial class ModelPicker : UserControl
 
     private static readonly PerformanceOption[] Speeds =
         [new("网关默认", null), new("标准", "default"), new("快速", "priority")];
-    private static readonly PerformanceOption[] Efforts =
-        [new("模型默认", null), new("low", "low"), new("medium", "medium"), new("high", "high"),
-            new("xhigh", "xhigh"), new("max", "max")];
+    private static PerformanceOption[] Efforts(ModelSettings model) =>
+        [new("模型默认", null), .. model.Efforts().Select(value => new PerformanceOption(ProviderCapabilities.EffortLabel(value), value))];
 
-    private readonly Dictionary<Guid, IReadOnlyList<string>> _catalogs = [];
+    private readonly Dictionary<Guid, (IReadOnlyList<string> Models, bool IsPublic)> _catalogs = [];
+    private readonly Dictionary<Guid, Dictionary<string, string>> _planNames = [];
     private WorkspaceSession? _workspace;
     private Connection[] _connections = [];
     private Connection? _connection;
@@ -46,7 +46,7 @@ public partial class ModelPicker : UserControl
     {
         _workspace = workspace;
         _connections = workspace.ConfiguredModels
-            .GroupBy(profile => (profile.Provider, profile.BaseUrl.TrimEnd('/'), Key: profile.ResolveKey()))
+            .GroupBy(profile => (profile.Provider, profile.BaseUrl.TrimEnd('/'), Key: profile.ResolveKey(), profile.Billing, profile.ChatGptAccountId))
             .Select(group => new Connection(group.ToArray())).ToArray();
         var connection = _connections.FirstOrDefault(item => item.Contains(workspace.Settings.Id))
             ?? _connections.FirstOrDefault(item => item.Profile.CanBrowseCatalog)
@@ -59,6 +59,7 @@ public partial class ModelPicker : UserControl
     internal void ResetCatalog()
     {
         _catalogs.Clear();
+        _planNames.Clear();
         _loading?.Cancel();
         _loading = null;
         _connection = null;
@@ -80,7 +81,7 @@ public partial class ModelPicker : UserControl
 
     private async Task LoadCatalogAsync(ModelSettings profile)
     {
-        if (_loading != null || !ModelSettings.TryGetAddress(profile.BaseUrl, out var address))
+        if (_workspace == null || _loading != null || !ModelSettings.TryGetAddress(profile.BaseUrl, out var address))
             return;
 
         using var cancellation = new CancellationTokenSource();
@@ -89,9 +90,26 @@ public partial class ModelPicker : UserControl
         UpdateBrowser();
         try
         {
-            var catalog = await ModelClient.ListGatewayModelsAsync(profile.Provider, address, profile.ResolveKey(), cancellation.Token);
+            if (profile.HasChatGptPlan)
+            {
+                try
+                {
+                    var list = await _workspace.ChatGpt.ModelsAsync(profile.ChatGptAccountId, cancellation.Token);
+                    if (!ReferenceEquals(_loading, cancellation)) return;
+                    _planNames[profile.Id] = list.ToDictionary(m => m.Id, m => m.Name);
+                    _catalogs[profile.Id] = (list.Select(m => m.Id).ToArray(), false);
+                    if (profile.UsePlanFirst) return;
+                }
+                catch (AssistantException) when (!profile.UsePlanFirst && ReferenceEquals(_loading, cancellation))
+                {
+                    // A signed-out fallback account must not hide the primary API catalog.
+                    _planNames.Remove(profile.Id);
+                }
+            }
+            var catalog = await OfficialModelCatalog.ForConnectionAsync(_workspace.Client, profile, address, cancellation.Token);
             if (ReferenceEquals(_loading, cancellation))
-                _catalogs[profile.Id] = catalog.Models;
+                _catalogs[profile.Id] = _planNames.TryGetValue(profile.Id, out var names)
+                    ? (names.Keys.Concat(catalog.Models).Distinct(StringComparer.Ordinal).ToArray(), false) : catalog;
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
         catch (AssistantException error)
@@ -128,7 +146,9 @@ public partial class ModelPicker : UserControl
         ManageIcon.Content = Icon(hasConnection ? "IconSettings" : "IconAdd");
         PerformancePanel.Visibility = Visible(current.CanTunePerformance);
         SpeedValue.Text = PerformanceLabel(Speeds, current.ServiceTier);
-        EffortValue.Text = PerformanceLabel(Efforts, current.ReasoningEffort);
+        SpeedAction.Visibility = Visible(current.CanSetSpeed());
+        EffortAction.Visibility = Visible(current.Efforts().Length > 0);
+        EffortValue.Text = PerformanceLabel(Efforts(current), current.EffectiveEffort());
 
         var rows = new List<Row>();
         IReadOnlyList<string> discovered = [];
@@ -142,7 +162,7 @@ public partial class ModelPicker : UserControl
 
             if (_catalogs.TryGetValue(profile.Id, out var models))
             {
-                discovered = models;
+                discovered = models.Models;
                 var connectionId = _connection.Contains(current.Id) ? current.Id : profile.Id;
                 foreach (var model in discovered)
                     AddModel(model, model, connectionId);
@@ -155,7 +175,9 @@ public partial class ModelPicker : UserControl
                     return;
 
                 var active = current.Id == id && current.Model == model;
-                rows.Add(new Row(label, model == label ? profile.ConnectionLabel : model,
+                var planModel = _planNames.GetValueOrDefault(profile.Id)?.GetValueOrDefault(model);
+                if (planModel != null && label == model) label = planModel;
+                rows.Add(new Row(label, planModel != null ? model + " · 会员可用" : model == label ? profile.ConnectionLabel : model,
                     Icon("IconModel"), active, model, id));
             }
         }
@@ -178,6 +200,7 @@ public partial class ModelPicker : UserControl
             : _catalogError != null ? (matches > 0 ? "暂时无法刷新模型列表。" : "无法读取模型列表，可直接输入模型 ID。")
             : discovered == 0 ? "此连接未返回模型列表，可直接输入模型 ID。"
             : matches == 0 ? "没有匹配的模型。"
+            : _catalogs.TryGetValue(profile.Id, out var catalog) && catalog.IsPublic ? "官网公开型号，实际权限以账号为准。"
             : "";
         CatalogStatus.Visibility = Visible(CatalogStatus.Text.Length > 0);
         CatalogStatus.ToolTip = _catalogError;
@@ -187,7 +210,7 @@ public partial class ModelPicker : UserControl
         options.FirstOrDefault(option => option.Value == value)?.Label ?? value ?? options[0].Label;
 
     private static string ConnectionDescription(ModelSettings profile) =>
-        $"{profile.ConnectionLabel} · {ModelPresets.ProtocolName(profile.Provider)}";
+        $"{profile.ConnectionLabel} · {(profile.HasChatGptPlan ? profile.BillingLabel : ModelPresets.ProtocolName(profile.Provider))}";
 
     private static Visibility Visible(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
     private Geometry Icon(string key) => (Geometry)FindResource(key);
@@ -230,7 +253,8 @@ public partial class ModelPicker : UserControl
 
     private void Connections_Click(object sender, RoutedEventArgs e) =>
         ShowOptions("选择连接", _connections.Select(item => new Row(ConnectionDescription(item.Profile),
-            item.Profile.Name.Length > 0 ? item.Profile.Name : item.Profile.BaseUrl, Icon("IconModel"),
+            item.Profile.HasChatGptPlan && _workspace?.ChatGpt.Find(item.Profile.ChatGptAccountId) is { } account
+                ? account.Label : item.Profile.Name.Length > 0 ? item.Profile.Name : item.Profile.BaseUrl, Icon("IconModel"),
             item == _connection, ConnectionId: item.Profile.Id)), row =>
         {
             SelectConnection(_connections.First(item => item.Profile.Id == row.ConnectionId));
@@ -245,8 +269,8 @@ public partial class ModelPicker : UserControl
         if (_workspace == null)
             return;
         var current = _workspace.Settings;
-        var value = adjustSpeed ? current.ServiceTier : current.ReasoningEffort;
-        var options = adjustSpeed ? Speeds : Efforts;
+        var value = adjustSpeed ? current.ServiceTier : current.EffectiveEffort();
+        var options = adjustSpeed ? Speeds : Efforts(current);
         ShowOptions(adjustSpeed ? "速度" : "思考强度", options.Select(option =>
             new Row(option.Label, "", Icon(adjustSpeed ? "IconClock" : "IconSettings"), option.Value == value, option.Value)),
             row =>

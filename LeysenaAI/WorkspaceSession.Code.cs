@@ -61,6 +61,11 @@ internal sealed partial class WorkspaceSession
             var project = await Task.Run(() => CodeProject.Open(code.Folder, token), token);
             var automatic = code.SelectedPaths.Length == 0;
             var paths = automatic ? await ChooseProjectFilesAsync(project, request.Text, settings, history, reply, token) : code.SelectedPaths;
+            var sensitive = paths.Where(CodeRequest.ExcludesAutomaticRead).ToArray();
+            if (sensitive.Length > 0 && !await ApproveOperationAsync(reply, "向模型发送配置文件",
+                $"本轮将把所选文件内容发送给 {settings.Model}（{settings.BaseUrl}）。", sensitive,
+                "这些文件可能含有密钥或凭据，请确认内容可分享。", token))
+                throw new OperationCanceledException();
             reply.Notice = "正在读取源文件并处理请求…";
             var files = await Task.Run(() => project.ReadSelection(paths, token, fitContext: automatic), token);
             return new CodeInput(project, files);
@@ -95,7 +100,7 @@ internal sealed partial class WorkspaceSession
             IsUser = true, Text = prompt + "\n\n项目相对路径列表：\n" + string.Join('\n', manifest)
         };
         var answer = await _model.ReplyAsync(settings, history.TakeLast(6).ToArray(), selection, _ => { }, token,
-            instructionsOverride: CodeRequest.FileSelectionInstructions);
+            instructionsOverride: CodeRequest.FileSelectionInstructions, exchange: Track(settings, reply, "定位源文件"));
         var chosen = CodeRequest.ReadFileChoices(answer, manifest);
         return chosen.Length > 0 ? chosen : ordered.Take(CodeProject.MaxSelection).ToArray();
     }
@@ -122,7 +127,8 @@ internal sealed partial class WorkspaceSession
         ("导出", "export"), ("界面", "window"), ("界面", ".xaml"), ("测试", "test")
     ];
 
-    private async Task ApplyCodeResponseAsync(CodeTurn code, CodeInput input, string text, ChatMessage reply, CancellationToken token)
+    private async Task ApplyCodeResponseAsync(CodeTurn code, CodeInput input, string text, ChatMessage reply, bool usesWebSources,
+        CancellationToken token)
     {
         var proposal = CodeProposal.Read(text, input.Files);
         if (proposal.Changes.Count == 0)
@@ -134,16 +140,21 @@ internal sealed partial class WorkspaceSession
         }
 
         var result = new CodeRunResult(input.Project, proposal);
-        if (code.Mode == CodeRequestMode.Apply)
+        reply.CodeResult = result;
+        var files = proposal.Changes.Select(change => change.Source.Path).ToArray();
+        var reason = CodeApprovalReason(proposal) ?? (usesWebSources ? "改动参考了外部网页，请核对差异。" : null);
+        var writeBack = code.Mode == CodeRequestMode.Apply &&
+            await ApproveOperationAsync(reply, "写回项目文件", input.Project.Root, files, reason, token);
+        if (writeBack)
         {
-            reply.Notice = "正在检查文件并自动写回…";
+            reply.Notice = "正在检查文件并写回…";
             result = await Task.Run(() => input.Project.ApplyProposal(proposal, token), token);
         }
         reply.CodeResult = result;
         reply.Notice = "";
         code.OnResult(result);
 
-        var paths = string.Join("\n", proposal.Changes.Select(change => $"- {change.Source.Path}"));
+        var paths = string.Join("\n", files.Select(path => $"- {path}"));
         if (result.ApplyIssue is { } issue)
         {
             reply.Text = $"已写回 {result.AppliedFiles.Count} / {proposal.Changes.Count} 个文件。\n\n{paths}";
@@ -151,7 +162,7 @@ internal sealed partial class WorkspaceSession
             reply.State = result.AppliedFiles.Count > 0 ? ReplyState.Partial : ReplyState.Failed;
             return;
         }
-        var title = code.Mode == CodeRequestMode.Apply ? $"已写回 {result.AppliedFiles.Count} 个文件。" :
+        var title = writeBack ? $"已写回 {result.AppliedFiles.Count} 个文件。" :
             $"已生成 {proposal.Changes.Count} 个文件的改动预览。";
         reply.Text = $"{title}\n\n{paths}\n\n{proposal.Summary}";
     }

@@ -51,6 +51,15 @@ internal static class ClipboardImage
 {
     private const int MaxSide = 2560;
 
+    public static Task<ImageAttachment> FromFileAsync(string path) => Task.Run(() =>
+    {
+        using var stream = File.OpenRead(path);
+        if (stream.Length > 32 * 1024 * 1024) throw new InvalidDataException("图片过大。");
+        var source = BitmapFrame.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
+        if ((long)source.PixelWidth * source.PixelHeight > 32_000_000) throw new InvalidDataException("图片过大。");
+        return EncodePicture(source, Path.GetFileName(path));
+    });
+
     public static bool IsAvailable() => Clipboard.ContainsImage() || Clipboard.ContainsData("PNG");
 
     public static BitmapSource? Read()
@@ -69,20 +78,23 @@ internal static class ClipboardImage
     public static Task<ImageAttachment> EncodeAsync(BitmapSource source)
     {
         var bitmap = source.IsFrozen ? source : (BitmapSource)source.GetAsFrozen();
-        return Task.Run(() =>
-        {
-            var ratio = (double)MaxSide / Math.Max(bitmap.PixelWidth, bitmap.PixelHeight);
-            var scaled = ratio < 1 ? new TransformedBitmap(bitmap, new ScaleTransform(ratio, ratio)) : bitmap;
-            var frame = BitmapFrame.Create(scaled);
-            var bytes = Encode(frame, new PngBitmapEncoder());
-            if (bytes.Length <= ImageAttachment.MaxBytes)
-                return new ImageAttachment("截图", "image/png", bytes);
+        return Task.Run(() => EncodePicture(bitmap, "截图"));
+    }
 
-            bytes = Encode(frame, new JpegBitmapEncoder { QualityLevel = 90 });
-            if (bytes.Length > ImageAttachment.MaxBytes)
-                throw new InvalidDataException("截图过大，请裁剪后再粘贴。");
-            return new ImageAttachment("截图", "image/jpeg", bytes);
-        });
+    private static ImageAttachment EncodePicture(BitmapSource bitmap, string name)
+    {
+        var ratio = (double)MaxSide / Math.Max(bitmap.PixelWidth, bitmap.PixelHeight);
+        var scaled = ratio < 1 ? new TransformedBitmap(bitmap, new ScaleTransform(ratio, ratio)) : bitmap;
+        // A frozen clipboard frame can still have a dispatcher-bound metadata decoder.
+        var frame = BitmapFrame.Create(scaled, null, null, null);
+        var bytes = Encode(frame, new PngBitmapEncoder());
+        if (bytes.Length <= ImageAttachment.MaxBytes)
+            return new ImageAttachment(name, "image/png", bytes);
+
+        bytes = Encode(frame, new JpegBitmapEncoder { QualityLevel = 90 });
+        if (bytes.Length > ImageAttachment.MaxBytes)
+            throw new InvalidDataException("图片过大，请裁剪后再添加。");
+        return new ImageAttachment(name, "image/jpeg", bytes);
     }
 
     private static byte[] Encode(BitmapFrame frame, BitmapEncoder encoder)

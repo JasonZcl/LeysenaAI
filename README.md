@@ -32,7 +32,7 @@ dotnet publish LeysenaAI/LeysenaAI.csproj -c Release -r win-x64 --self-contained
 
 ## 体验第一项任务
 
-1. 在 **模型中心**添加模型后，选择 **整理会议纪要**、**提炼资料摘要**或**起草工作周报**。
+1. 在 **模型中心**添加连接并选好模型后，选择 **整理会议纪要**、**提炼资料摘要**或**起草工作周报**。
 2. 粘贴素材，选择 **添加文件**，或使用 **填入示例**。附件支持 Word（.docx）、PDF、TXT、Markdown 和 CSV。每轮最多添加四份资料，正文与附件合计最多 128,000 个字符。
 3. 发送任务，在会话中查看执行进度和文档。可以在 **任务记录** 按状态筛选，或在 **成果库** 预览、导出 Word 或 Markdown、返回原会话。侧栏支持搜索会话标题和消息正文。
 
@@ -46,6 +46,12 @@ Word 提取正文与表格文字，PDF 提取带页码的文本层，纯扫描 P
 
 提取的文本保存在当前工作区。向模型发送请求时，已引用的文本会随请求一起发出。已经发送的会话保留发送时引用的内容。
 
+## 会话分组
+
+点击侧栏 **分组** 标题旁的 **＋** 创建分组。在具体分组右侧选择 **… → 新建对话**，发送第一条消息后，对话会出现在对应分组。从侧栏顶部新建的对话默认不分组。
+
+在会话的 **… → 移动到分组** 中可以选择已有分组、创建分组，或选 **不分组** 移出。点击分组名称可展开或收起。分组右侧的 **…** 可以重命名或解散，解散后组内会话回到未分组。侧栏搜索可以查找所有会话。
+
 ## 项目
 
 点侧栏 **项目** 旁的 **＋** 创建项目。可设置项目指令、添加共享资料，并从项目内开始聊天。已有会话可通过侧栏会话菜单的 **移动到项目** 调整归属，移出后回到独立会话列表。
@@ -54,9 +60,89 @@ Word 提取正文与表格文字，PDF 提取带页码的文本层，纯扫描 P
 
 ## 代码工作区
 
-项目绑定本地目录后，在项目对话里直接描述要改的代码。应用会从目录定位相关源文件，交给当前模型处理并写回修改。每轮最多读取四个 UTF-8 源文件，也可打开右上角的 **代码工作区** 手动勾选。
+项目绑定本地目录后，在项目对话里直接描述要改的代码。应用会定位相关源文件，交给当前模型处理，再按所选操作权限写回。每轮最多读取四个 UTF-8 源文件，也可打开右上角的 **代码工作区** 手动勾选。
+
+自动选文件时会按路径跳过常见的凭据和本地配置，例如 `secrets.prod.yaml`、`credentials/`、`appsettings.Production.json`。手动勾选这些文件后，在 **请求批准** 和 **帮我批准** 模式下，发送前会显示文件名和模型地址供核对。文件名判断无法识别普通源码里写入的密钥，请避免在源码中存放凭据。
 
 输入「先看差异」可以预览，输入「只分析代码」可以阅读和分析源码。回复下方的 **查看改动** 可逐个查看差异，在当前应用会话里撤销已写回的文件。文件在生成期间发生变更时，应用会提示冲突。同一对话的后续修改会读取文件的当前内容。
+
+## 操作权限
+
+在输入框下方点盾牌图标选择审批方式。设置保存在当前工作区。
+
+- **请求批准** 在写回项目文件或读取网页前，在当前对话中选择 **允许本次** 或 **拒绝**。可以先查看代码差异。
+- **帮我批准** 默认执行常规修改。涉及脚本、构建配置、清空文件、外部网页参与的改动，以及使用明文连接或带参数的链接时会询问。
+- **完全访问权限** 直接执行应用支持的项目写回与网页读取。文件操作使用你在应用里选定的项目目录。
+
+在对话中粘贴公开链接并输入「总结这个网页」，应用会把读取的正文提供给当前模型。每轮可读取两个网页。在 **请求批准** 模式下，定时行情运行会记录需要确认的联网操作，可在定时任务中使用 **立即执行** 确认本次读取。
+
+## 在聊天里使用工具
+
+点击输入框下方的 **工具**，或输入 `/` 筛选指令。文件、资料库、代码工作区、文档和定时任务由应用管理，各家聊天模型均可使用。模型工具菜单显示本轮使用的服务，点标签的 × 可取消。
+
+在 **工具 → 工具与计价** 中，为搜索、计算、绘图和语音分别选择「跟随当前连接」或固定的服务连接。固定服务可展开模型 ID 列表，也可直接输入。列表来自选定连接，是否支持对应工具取决于具体模型、网关和账号权限。保存后可随时切换主模型。
+
+例如，使用 Claude 或 DeepSeek 聊天，在联网搜索一栏选择支持搜索的 OpenAI Responses 连接，在绘图一栏选择 Gemini 图片模型。下次选 **联网搜索** 时，搜索结果交回原聊天模型整理。选 **绘图与编辑** 时，应用直接保存图片，聊天模型保持不变。
+
+| 工具 | 用法 |
+| --- | --- |
+| 联网搜索 | 输入要查的问题。回复下方可打开引用来源，生成文档时也会保留来源。 |
+| 数据分析 | 添加 CSV、文本或图片，说明要做的计算。工具服务在云端运行代码。OpenAI 沙箱返回的可下载文件请及时保存。 |
+| 智能工具 | 按需搜索和计算。需要分别调用时，由主模型从已配置的工具中选择，再整理结果。多次调用分别计费。 |
+| 绘图与编辑 | 输入描述生成图片，或附上 PNG、JPEG、粘贴截图并描述修改要求。图片自动保存在工作区的 `Images` 目录，可复制、另存或继续编辑。 |
+| 实时语音 | 指定 OpenAI 官方连接，点击麦克风和 **开始通话**。支持静音、实时字幕和结束通话。离开页面、切换会话或按 Esc 会断开连接。 |
+
+下表列出各预设在应用内可以直接使用的工具接口。实际调用仍需服务商开放相应模型和权限。「共享」表示可在 **工具与计价** 指定其他连接。例如用硅基流动聊天、DeepSeek 搜索、千问计算、豆包绘图，聊天模型保持不变。指定搜索或计算时，未收到执行记录会显示失败原因，不会自动切换服务。
+
+| 服务 | 联网搜索 | 云端计算 | 图片生成与编辑 |
+| --- | --- | --- | --- |
+| DeepSeek | [Responses 联网工具](https://api-docs.deepseek.com/guides/web_tools/) | 共享 | 共享 |
+| 通义千问 · 阿里云百炼 | [Chat 搜索](https://help.aliyun.com/zh/model-studio/web-search/) | [Responses 代码解释器](https://help.aliyun.com/zh/model-studio/qwen-code-interpreter) | [Qwen-Image](https://help.aliyun.com/zh/model-studio/qwen-image-generation-and-editing-api-reference) |
+| Kimi | [搜索 Pro](https://platform.kimi.com/docs/guide/best-practices-for-web-search)，先从本轮文字提取关键词 | 共享 | 共享 |
+| 混元 · 腾讯云 TokenHub | [联网搜索插件](https://cloud.tencent.com/document/product/1823/132358) | 共享 | 共享 |
+| 智谱 GLM | [联网搜索](https://docs.bigmodel.cn/cn/guide/tools/web-search) | 共享 | [GLM-Image](https://docs.bigmodel.cn/cn/guide/models/image-generation/glm-image)，仅文生图 |
+| 豆包 · 火山方舟 | [Chat API 联网搜索](https://console.volcengine.com/ark/region:cn-beijing/docs/web-search) | 共享 | [Seedream](https://docs.volcengine.com/docs/ark/image-generation-api?lang=en) |
+| MiniMax | 共享 | 共享 | [H3-Image 生成](https://platform.minimax.cn/docs/api-reference/image-generation-h3-generations)与[编辑](https://platform.minimax.cn/docs/api-reference/image-generation-h3-edits) |
+| 硅基流动 | 共享 | 共享 | [Qwen-Image / Image-Edit](https://docs.siliconflow.cn/docs/api/images-generations-post) |
+| OpenAI、Claude、Gemini | [OpenAI](https://developers.openai.com/api/docs/guides/tools)、[Claude](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)、[Gemini](https://ai.google.dev/api/generate-content) | 三者均可使用支持代码执行的模型 | OpenAI、Gemini 可绘图，Claude 使用共享服务 |
+| OpenRouter | [服务端搜索](https://openrouter.ai/docs/guides/features/server-tools/web-search) | 共享 | [Images API](https://openrouter.ai/docs/guides/overview/multimodal/image-generation) |
+| Grok | [联网搜索](https://docs.x.ai/developers/tools/web-search) | [代码执行](https://docs.x.ai/developers/tools/code-execution) | [图片模型](https://docs.x.ai/developers/model-capabilities/images/generation) |
+| Mistral | [Conversations 搜索](https://docs.mistral.ai/studio/agents/agent-tools/websearch) | [代码解释器](https://docs.mistral.ai/studio/agents/agent-tools/code-interpreter) | 共享 |
+| Ollama、LM Studio、自定义 API | 可共享 | 可共享 | 可共享，兼容 Images API 的自定义连接也可直接调用 |
+
+旧版混元连接保留原地址与 `HUNYUAN_API_KEY`，可用共享搜索。新建混元连接使用 TokenHub 和 `TOKENHUB_API_KEY`，如有需要请在腾讯云开通联网插件。百炼可以将基础地址换成[业务空间的专属域名](https://help.aliyun.com/zh/model-studio/regions/)，保留 `/compatible-mode/v1` 路径。火山方舟也可手动填写已开通的推理接入点 ID。
+
+直接使用主模型的原生工具时，沿用聊天上下文。使用协作模型时，只给它发送本轮问题、随附的文件和图片，不附加历史对话、项目指令或自动检索的项目资料。协作结果作为外部参考交给主模型。**请求批准** 模式显示审批卡。**帮我批准** 模式遇到跨连接调用、带附件或项目上下文的检索也会确认。**完全访问** 按已配置的服务直接执行。每个服务使用自己的密钥，工具设置只记录连接标识、地址与协议的摘要和模型 ID。
+
+绘图仅发送本轮提示词和图片。跟随连接时使用对应服务商的图片模型，硅基流动使用参考图时会选用编辑模型。固定模型时请确认它支持所需操作。服务商返回临时图片链接时，客户端只通过公开 HTTPS 地址下载图片，不携带模型密钥。
+
+[实时语音](https://developers.openai.com/api/docs/guides/realtime-conversations) 使用 OpenAI 官方连接和独立通话上下文，单次最长 30 分钟。通话会将麦克风音频传给 OpenAI，应用不在本机保存录音。播放回答时会暂停发送麦克风音频。
+
+## 使用 ChatGPT 会员额度
+
+在 **模型中心 → OpenAI → 额度来源** 点击 **使用 ChatGPT 继续**，在系统浏览器中登录，并允许 LeysenaAI 使用会员额度。回到模型中心选择额度来源、账号和模型，保存连接。原先的余额不足消息下方也可点 **设置会员接续**。
+
+| 额度来源 | 调用方式 |
+| --- | --- |
+| 仅使用 API | 只用项目密钥。已有连接默认保持此设置。 |
+| API 优先，余额用完转会员 | 有密钥时每次先请求 API。官方明确返回 `credit_balance_exhausted` 且尚未开始生成时，用会员授权重发一次。没有密钥时直接使用会员。 |
+| 仅使用 ChatGPT 会员 | 该连接的对话不使用 API 密钥。适合希望保留已购 API 余额的用户。 |
+
+[OpenAI 的扣费顺序](https://developers.openai.com/api/docs/guides/chatgpt-api-credits)为先赠金再已购余额。两者同时存在时，应用无法在赠金刚用完时自动跳过已购余额。密钥无效、请求过快、消费上限、网络中断、已收到部分回复或工具执行事件均不会触发自动重发。
+
+会员授权只用于 OpenAI 官方连接。点 **查会员模型** 查看当前账号可用的型号。接续保留原模型与上下文，不自动换模型。会员通道支持对话、代码、文档、截图和账号允许的联网搜索，使用会员默认速度。[会员通道当前限制](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)包括绘图、实时语音和云端代码执行。单独绑定的工具仍使用各自的连接和计费方式。
+
+登录通过 [OpenAI 官方授权流程](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)完成，回调仅监听本机。账号凭据由 Windows 当前用户加密保存在工作区的 `chatgpt-session.bin` 中，支持自动续期、切换账号和退出。会员调用不计入 API 预估费用，可在[管理 ChatGPT 用量](https://chatgpt.com/settings/usage)查看会员和应用的用量限制。
+
+## 用量与预算
+
+- 在 **模型中心 → 添加连接 → OpenAI** 可打开官方账单页和密钥页。符合条件的订阅可以[按官方说明领取赠金](https://developers.openai.com/api/docs/guides/chatgpt-api-credits)，并使用同一 API 组织的项目密钥。官方地址为 `https://api.openai.com/v1`。第三方网关使用自己的密钥与计费规则。
+- **ChatGPT 可以聊天，应用却提示 `credit_balance_exhausted`** 时，当前密钥所属的 API 组织没有可用余额。先在 [API 账单](https://platform.openai.com/settings/organization/billing/)核对领取赠金的组织，再查看[到账记录与到期日](https://platform.openai.com/settings/organization/billing/credit-grants)。有余额时，请对照该组织的[项目密钥](https://platform.openai.com/api-keys)，在 **模型中心** 更新连接后再重试。请勿在聊天中粘贴密钥。
+- **HTTP 429** 也可能是请求过快、组织用量到顶或项目和密钥达到消费上限。请根据[具体错误码](https://developers.openai.com/api/docs/guides/error-codes)排查。调整本机月预算不会改变这些限制。
+- 回复下方显示服务返回的 Token 用量。悬停查看输入、缓存和输出，点击打开 **用量与预算**。Chat Completions 网关可选择 **请求网关返回流式 Token 用量**。服务不支持 `stream_options` 时请关闭此项。没有收到用量时会显示「用量未返回」。
+- 用量按本机自然月保存到 `usage-yyyy-MM.jsonl`，包括测试连接、定位源文件、定时任务、协作模型、图片与语音回复。内置费率覆盖部分官方模型，依据 2026-12-15 核对的 [OpenAI](https://developers.openai.com/api/docs/pricing)、[Claude](https://platform.claude.com/docs/en/about-claude/pricing)、[Gemini](https://ai.google.dev/gemini-api/docs/pricing) 和 [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing/) 公开价格。OpenAI 默认计价包含可识别的搜索和沙箱费用。其他服务只估算 token 费用。DeepSeek 按工作日和 UTC 时段估算，未单独处理节假日。
+- 在 **工具与计价 → 模型计价** 填写每百万 tokens 的输入、缓存读取和输出美元单价。自定义单价按连接、地址、协议和模型 ID 匹配，优先于内置费率，只计算 token 费用。修改或恢复默认均不追溯历史费用。网关不会自动套用官方价格，用量或费率缺失时标为未估价。
+- 月预算默认关闭。填写美元金额后，达到 80% 和 100% 会在界面提醒，调用仍可继续。金额未扣除赠金，也不会自动调整官方账户的消费上限。授予金额、账期和实际支出以[官方账单](https://platform.openai.com/settings/organization/billing/)为准。
 
 ## 定时任务
 
@@ -64,19 +150,39 @@ Word 提取正文与表格文字，PDF 提取带页码的文本层，纯扫描 P
 2. 设置本机日期与时间，选择单次、每天、工作日（周一至周五）、每周或按分钟间隔。在卡片上启停计划，或者打开卡片菜单立即执行。**批量管理**可以一次启停或移除多项任务。
 3. 在 **运行记录**按任务和状态筛选，查看触发时间、耗时和生成的会话。成功生成的文档也会出现在 **成果库**。
 
+使用模型的计划会固定执行模型 ID、速度、思考强度、地址和协议。旧计划缺少这些信息时，首次加载会按当时可用的原连接补齐。修改连接地址或协议后，计划会在发出请求前停止，请编辑计划并重新选择执行模型。专用行情任务沿用原报价来源。
+
+需要查询最新资料时，勾选 **联网搜索**，或在聊天输入框选好联网搜索再创建定时任务。计划会固定搜索连接和模型 ID。要更新服务，请编辑任务，取消后重新勾选联网搜索并保存。跨连接搜索会把任务指令和引用文件发到所选服务，可能单独计费。**请求批准** 模式下的联网计划，以及 **帮我批准** 模式下跨连接或含项目、资料的联网计划，会跳过自动执行并记录原因。点击 **立即执行** 可确认本次联网。
+
 计划由运行中的 Windows 客户端触发，最小化期间也会执行。程序重新启动后，每条已到期计划补跑一次，重复计划随后恢复后续周期。模型连接和引用资料在实际执行时读取。
 
 也可在聊天输入框发送「每隔五分钟生成一次库存简报」直接创建计划。保存后，会话卡片显示首次运行时间和编辑入口。缺少执行时间时可在会话里补充。定时结果出现在 **运行记录**。需要实时行情等外部信息的任务依赖配置的模型服务和数据来源。
 
+定期引用的文件请先导入资料库。直接附上的本地文件若尚未入库，或输入框里还有截图，应用会保留草稿并提示处理。补充执行时间时，之前引用的资料仍会保留。
+
 包含腾讯批量行情地址和沪深交易日规则的行情播报计划，会按北京时间的指定时段读取报价并写回创建计划的会话。休市或时段外的执行记为跳过，部分报价缺失时保留可用数据。客户端依据沪深交易所公布的 2026 年度安排核验，并按日缓存核验结果。 [上交所休市安排](https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml) · [深交所休市安排](https://www.szse.cn/disclosure/notice/general/t20251222_618087.html)
+
+## 网络代理
+
+从左侧栏或模型中心左下角打开 **网络代理**。设置只影响当前 LeysenaAI 工作区，不修改 Windows 全局代理。
+
+1. 启动本地代理软件，查看它的 HTTP、混合或 SOCKS5 监听端口。无需开启系统代理。
+2. 选择 **自定义代理** 并填写代理软件实际提供的地址。HTTP 或混合端口的示例为 `http://127.0.0.1:7890`，SOCKS5 的示例为 `socks5://127.0.0.1:1080`。使用 HTTPS 代理服务器时可填 `https://主机:端口`。协议以代理服务器的设置为准。
+3. 如有需要，打开 **国内模型接口和腾讯行情直连**，或单独填写代理用户名和密码。不要把账号或密码拼进地址。
+4. 点击 **测试连接** 可以在保存前检查连通性。测试向界面显示的站点根路径发送 HEAD 请求，不附带模型密钥、聊天记录或附件。连通后仍需在模型中心单独验证 API 权限。
+5. 点击 **保存并应用**。新请求立即生效，已建立的连接保持原设置。若不再需要代理，选择 **直接连接** 并保存。默认的 **跟随系统** 会沿用系统或环境变量的配置。
+
+模型聊天、拉取目录、工具调用、网页读取、图片与文件下载、实时语音和定时任务共用该设置。回环地址上的本机服务始终直连。国内直连选项按内置服务域名匹配，不根据模型名称判断。自定义代理无法连接时不会自动改走直连。处理外部网页与图片链接时，应用仍需在本机解析域名以验证目标为公网地址。外部浏览器打开的网页使用浏览器自己的网络设置。
+
+代理配置通过 Windows 当前用户加密后保存在工作区的 `network-proxy.json` 中。切换模式时会保留上次保存的自定义配置。要清除已保存的密码，请在自定义代理下关闭认证并保存。若配置损坏或无法解密，应用会暂停联网，重新保存网络设置后恢复。
 
 ## 接入模型
 
-1. 打开 **模型中心 → 添加模型**，选择服务商预设或 **自定义 API**，核对 API 基础地址。
+1. 打开 **模型中心 → 添加连接**，选择服务商预设或 **自定义 API**，核对 API 基础地址。
 2. 点击 **拉取模型**，从服务商官网获取公开型号。本机和自定义服务会按所选协议在填写的网关查询公开模型列表。对于需要授权的网关，填入密钥后点击 **查账号模型**。
-3. 按服务要求填写密钥并点击 **保存并使用**，此模型会用于当前和之后新建的会话。输入框右侧可以切换当前会话的模型，已保存的会话各自记住所选配置。正在生成时，切换会从下一轮生效。
+3. 按服务要求填写密钥并点击 **保存并使用默认模型**，此模型会用于当前和之后新建的会话。输入框右侧可以切换当前会话的模型，已保存的会话各自记住所选配置。正在生成时，切换会从下一轮生效。
 
-OpenAI Responses 和 Chat Completions 的模型配置提供 **速度** 和 **思考强度**。也可从输入框旁的模型菜单进入这两项设置。选择快速会请求 `priority` 服务档位，思考强度最高可选 `max`。实际可用档位由模型、网关及账号决定。 [OpenAI Docs](https://developers.openai.com/api/docs/guides/fast-mode)
+配置页和聊天模型菜单按服务商、模型 ID 显示适用的速度和思考选项。OpenAI 及通用自定义网关可以请求 `priority`。国内连接会按各家的字段发送思考档位或开关。详见 [DeepSeek](https://api-docs.deepseek.com/guides/thinking_mode/)、[Kimi K3.1](https://platform.kimi.com/docs/guide/kimi-k3-1-pro-quickstart)、[千问](https://help.aliyun.com/zh/model-studio/deep-thinking)、[混元](https://cloud.tencent.com/document/product/1823/131208)、[智谱](https://docs.bigmodel.cn/cn/guide/capabilities/thinking-mode)、[豆包](https://docs.volcengine.com/docs/ark/chat-api?lang=zh)、[MiniMax](https://platform.minimax.cn/docs/api-reference/text-openai-api) 和[硅基流动](https://docs.siliconflow.cn/docs/api/chat-completions-post)。
 
 | 接入方式 | 服务预设 |
 | --- | --- |
@@ -90,12 +196,28 @@ API 基础地址可以粘贴所选协议的标准推理 URL，程序会取出其
 
 勾选 **记住此密钥** 后，Windows 会为当前用户加密保存密钥。已知服务的默认地址也可以使用界面提示的环境变量。联网模式会将当前请求、近期会话上下文及相关附件和截图发送到所选服务。
 
+模型中心更换接口地址或协议时会清空刚输入的密钥。保存连接前，请核对地址和使用的账号。
+
 会话、资料库、定时计划及任务成果存放在 `%LOCALAPPDATA%\LeysenaAI`。可用 `LEYSENAAI_DATA_DIR` 指定其他工作区目录。Windows 程序使用 `Assets\LeysenaAI.ico`，另有透明背景的 PNG 图标。
+
+启动时无法解析的会话或资料会单独跳过并保留原文件。模型或定时任务配置无法解析时，重新保存会在同目录保留原文件的 `.bak` 备份。权限设置损坏时会回到 **请求批准**。
+
+## 离线验证
+
+在 Windows 项目根目录运行以下命令。测试使用临时工作区、本机 HTTP 和 WebSocket 模拟服务与虚拟音频数据，不需要真实密钥或麦克风。
+
+```powershell
+dotnet run --project .\tests\LeysenaAI.Checks\LeysenaAI.Checks.csproj --artifacts-path "$env:TEMP\LeysenaAI-appearance-build"
+```
+
+如需另行检查 14 个公开模型目录，可在上面的命令末尾加 ` -- --public-catalogs`。这项检查会联网访问公开文档或目录，不使用账号密钥。
 
 ## 项目入口
 
 - `MainWindow.xaml` 和 `MainWindow.xaml.cs` 定义桌面工作台和交互。
 - `WorkspaceSession.cs` 管理会话、任务进度及取消和重试。
+- `WorkspaceNetwork.cs` 管理各工作区的代理与连接池，`ProxySettingsWindow.xaml` 提供代理设置与连接测试。
+- `ToolRouting.cs` 选择和校验服务，`WorkspaceSession.ToolExecution.cs` 组织协作调用，`ModelExchange.Tools.cs` 解析各协议的执行记录与来源。
 - `OfficeWorkflows.cs` 定义任务模板和示例，`TextAttachments.cs` 负责读取本地资料。
 - `ModelSettings.cs` 定义服务商预设，`ModelClient.cs` 和 `ModelStream.cs` 实现模型查询与流式请求。
 - `KnowledgeLibrary.cs` 和 `ScheduledTasks.cs` 分别管理资料引用和定时计划、执行记录。

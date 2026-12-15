@@ -5,6 +5,7 @@ namespace LeysenaAI;
 
 // Keep numeric values for the settings saved by the first version.
 public enum ModelProvider { OpenAI = 1, Compatible, Claude, Gemini }
+public enum ChatGptBilling { ApiOnly, ApiThenPlan, PlanOnly }
 
 public sealed record ModelSettings
 {
@@ -25,11 +26,29 @@ public sealed record ModelSettings
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ReasoningEffort { get; init; }
 
-    [JsonIgnore]
-    public bool CanTunePerformance => IsValid && SupportsPerformanceOptions(Provider);
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool RequestStreamUsage { get; init; }
 
-    internal static bool SupportsPerformanceOptions(ModelProvider provider) =>
-        provider is ModelProvider.OpenAI or ModelProvider.Compatible;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ChatGptBilling Billing { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public Guid ChatGptAccountId { get; init; }
+
+    [JsonIgnore] public bool HasChatGptPlan => IsOfficialOpenAI &&
+        Billing is ChatGptBilling.ApiThenPlan or ChatGptBilling.PlanOnly && ChatGptAccountId != Guid.Empty;
+    [JsonIgnore] public bool UsePlanFirst => HasChatGptPlan && (Billing == ChatGptBilling.PlanOnly || ResolveKey().Length == 0);
+    [JsonIgnore] public string BillingLabel => UsePlanFirst ? "使用 ChatGPT 会员" : HasChatGptPlan ? "API 优先 · 余额用完转会员" : "";
+
+    [JsonIgnore]
+    public bool CanTunePerformance => IsValid && (this.CanSetSpeed() || this.Efforts().Length != 0);
+
+    [JsonIgnore]
+    public bool IsOfficialOpenAI => Provider is ModelProvider.OpenAI or ModelProvider.Compatible &&
+        TryGetAddress(BaseUrl, out var uri) && IsOpenAiOrigin(uri) && uri.AbsolutePath.TrimEnd('/') == "/v1";
+
+    internal static bool IsOpenAiOrigin(Uri? uri) =>
+        uri is { IsAbsoluteUri: true, Scheme: "https", IsDefaultPort: true, UserInfo.Length: 0 } &&
+        uri.IdnHost.Equals("api.openai.com", StringComparison.OrdinalIgnoreCase);
 
     [JsonIgnore]
     public string ApiKey { get; init; } = "";
@@ -43,7 +62,7 @@ public sealed record ModelSettings
 
     [JsonIgnore]
     public string ChatLabel => !IsValid ? "选择模型" :
-        ReasoningEffort is { Length: > 0 } effort ? $"{Label} · {effort}" : Label;
+        this.EffectiveEffort() is { } effort ? $"{Label} · {ProviderCapabilities.EffortLabel(effort)}" : Label;
 
     [JsonIgnore]
     public string ConnectionLabel => Preset is { Id: not "custom" } preset ? preset.Name
@@ -57,7 +76,7 @@ public sealed record ModelSettings
         !address.IsLoopback && (Provider != ModelProvider.Compatible || Preset?.EnvironmentKey != null);
 
     [JsonIgnore]
-    public bool CanBrowseCatalog => IsConnectionValid && (!RequiresKey || ResolveKey().Length > 0);
+    public bool CanBrowseCatalog => IsConnectionValid && (HasChatGptPlan || !RequiresKey || ResolveKey().Length > 0);
 
     [JsonIgnore]
     public bool IsAvailable => IsValid && CanBrowseCatalog;
@@ -68,14 +87,18 @@ public sealed record ModelSettings
     [JsonIgnore]
     public ModelPreset? Preset => ModelPresets.Find(PresetId);
 
-    internal string ResolveKey() => ApiKey.Length > 0 ? ApiKey : EnvironmentKey();
+    internal string ResolveKey() => IsOfficialOpenAI && Billing == ChatGptBilling.PlanOnly ? "" :
+        ApiKey.Length > 0 ? ApiKey : EnvironmentKey();
 
     internal string EnvironmentKey()
     {
         if (Preset is not { EnvironmentKey: { } variable } preset ||
-            Provider != preset.Provider || !string.Equals(BaseUrl.TrimEnd('/'), preset.BaseUrl, StringComparison.Ordinal))
+            Provider != preset.Provider || !(string.Equals(BaseUrl.TrimEnd('/'), preset.BaseUrl, StringComparison.Ordinal) ||
+                preset.Id == "hunyuan" && BaseUrl.TrimEnd('/') == ProviderCapabilities.LegacyHunyuan))
             return "";
 
+        if (preset.Id == "hunyuan" && BaseUrl.TrimEnd('/') == ProviderCapabilities.LegacyHunyuan)
+            variable = "HUNYUAN_API_KEY";
         var key = Environment.GetEnvironmentVariable(variable)?.Trim() ?? "";
         return key.Any(char.IsWhiteSpace) ? "" : key;
     }
@@ -124,13 +147,13 @@ internal static class ModelPresets
         new("claude", "Anthropic Claude", ModelProvider.Claude, "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
         new("gemini", "Google Gemini", ModelProvider.Gemini, "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY"),
         new("deepseek", "DeepSeek", ModelProvider.Compatible, "https://api.deepseek.com", "DEEPSEEK_API_KEY", "deepseek-flash"),
-        new("qwen", "通义千问 · 阿里云百炼", ModelProvider.Compatible, "https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY", "qwen-plus"),
-        new("kimi", "Kimi · 月之暗面", ModelProvider.Compatible, "https://api.moonshot.cn/v1", "MOONSHOT_API_KEY"),
-        new("hunyuan", "混元 · 腾讯云 TokenHub", ModelProvider.Compatible, "https://api.hunyuan.cloud.tencent.com/v1", "HUNYUAN_API_KEY", "hunyuan-turbos-latest"),
-        new("glm", "GLM · 智谱", ModelProvider.Compatible, "https://open.bigmodel.cn/api/paas/v4", "ZHIPUAI_API_KEY"),
-        new("doubao", "豆包 · 火山方舟", ModelProvider.Compatible, "https://ark.cn-beijing.volces.com/api/v3", "ARK_API_KEY"),
-        new("minimax", "MiniMax", ModelProvider.Compatible, "https://api.minimax.cn/v1", "MINIMAX_API_KEY"),
-        new("siliconflow", "硅基流动", ModelProvider.Compatible, "https://api.siliconflow.cn/v1", "SILICONFLOW_API_KEY"),
+        new("qwen", "通义千问 · 阿里云百炼", ModelProvider.Compatible, "https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY", "qwen3.7-plus"),
+        new("kimi", "Kimi · 月之暗面", ModelProvider.Compatible, "https://api.moonshot.cn/v1", "MOONSHOT_API_KEY", "kimi-k3.1-pro"),
+        new("hunyuan", "混元 · 腾讯云 TokenHub", ModelProvider.Compatible, ProviderCapabilities.TokenHub, "TOKENHUB_API_KEY", "hy3"),
+        new("glm", "GLM · 智谱", ModelProvider.Compatible, "https://open.bigmodel.cn/api/paas/v4", "ZHIPUAI_API_KEY", "glm-5.3-flash"),
+        new("doubao", "豆包 · 火山方舟", ModelProvider.Compatible, "https://ark.cn-beijing.volces.com/api/v3", "ARK_API_KEY", "doubao-seed-2-0-lite-260428"),
+        new("minimax", "MiniMax", ModelProvider.Compatible, "https://api.minimax.cn/v1", "MINIMAX_API_KEY", "MiniMax-M4"),
+        new("siliconflow", "硅基流动", ModelProvider.Compatible, "https://api.siliconflow.cn/v1", "SILICONFLOW_API_KEY", "deepseek-ai/DeepSeek-V4-Flash"),
         new("openrouter", "OpenRouter", ModelProvider.Compatible, "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
         new("grok", "Grok · xAI", ModelProvider.Compatible, "https://api.x.ai/v1", "XAI_API_KEY"),
         new("mistral", "Mistral", ModelProvider.Compatible, "https://api.mistral.ai/v1", "MISTRAL_API_KEY", "mistral-small-latest"),

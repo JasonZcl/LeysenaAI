@@ -6,7 +6,7 @@ using System.Text.Json.Serialization;
 
 namespace LeysenaAI;
 
-internal sealed class WorkspaceStore : IDisposable
+internal sealed partial class WorkspaceStore : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -16,14 +16,58 @@ internal sealed class WorkspaceStore : IDisposable
     private readonly string _root;
     private readonly string _historyDirectory;
     private readonly FileStream _workspaceLock;
+    internal WorkspaceNetwork Network { get; }
+    private readonly HashSet<string> _preserveOnWrite = new(StringComparer.OrdinalIgnoreCase);
 
-    public WorkspaceStore(string directory)
+    internal static bool IsReadError(Exception error) =>
+        error is IOException or UnauthorizedAccessException or InvalidDataException or JsonException;
+
+    public WorkspaceStore(string directory) : this(directory, null) { }
+
+    internal WorkspaceStore(string directory, System.Net.Http.HttpMessageHandler? modelHandler)
     {
         _root = Path.GetFullPath(directory);
         _historyDirectory = Path.Combine(_root, "Conversations");
         Directory.CreateDirectory(_historyDirectory);
         _workspaceLock = new FileStream(Path.Combine(_root, "workspace.lock"),
             FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        Network = new WorkspaceNetwork(LoadProxy(), modelHandler);
+    }
+
+    private string ProxyPath => Path.Combine(_root, "network-proxy.json");
+    private static readonly byte[] ProxyEntropy = Encoding.UTF8.GetBytes("LeysenaAI/workspace-proxy/v1");
+
+    private ProxySettings LoadProxy()
+    {
+        try
+        {
+            var encrypted = ReadJson<byte[]>(ProxyPath);
+            var bytes = ProtectedData.Unprotect(encrypted, ProxyEntropy, DataProtectionScope.CurrentUser);
+            try
+            {
+                return JsonSerializer.Deserialize<ProxySettings>(bytes, JsonOptions)?.Validate() ?? throw new InvalidDataException();
+            }
+            finally { CryptographicOperations.ZeroMemory(bytes); }
+        }
+        catch (FileNotFoundException) { return new ProxySettings(); }
+        catch (Exception e) when (IsReadError(e) || e is CryptographicException or AssistantException)
+        {
+            _preserveOnWrite.Add(ProxyPath);
+            return new ProxySettings(ProxyMode.Unavailable);
+        }
+    }
+
+    internal void SaveProxy(ProxySettings settings)
+    {
+        var valid = settings.Validate();
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(valid, JsonOptions);
+        try
+        {
+            var encrypted = ProtectedData.Protect(bytes, ProxyEntropy, DataProtectionScope.CurrentUser);
+            WriteText(ProxyPath, JsonSerializer.Serialize(encrypted));
+        }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
+        Network.Apply(valid);
     }
 
     public Appearance LoadAppearance()
@@ -33,7 +77,7 @@ internal sealed class WorkspaceStore : IDisposable
         {
             return File.Exists(path) && ReadJson<string>(path) == "dark" ? Appearance.Dark : Appearance.Standard;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception error) when (IsReadError(error))
         {
             return Appearance.Standard;
         }
@@ -41,6 +85,64 @@ internal sealed class WorkspaceStore : IDisposable
 
     public void SaveAppearance(Appearance appearance) => WriteText(Path.Combine(_root, "appearance.json"),
         JsonSerializer.Serialize(appearance == Appearance.Dark ? "dark" : "standard", JsonOptions));
+
+    internal string UsagePath(DateTime month) => Path.Combine(_root, $"usage-{month:yyyy-MM}.jsonl");
+    internal ToolPreferences LoadToolServices()
+    {
+        var path = Path.Combine(_root, "tool-services.json");
+        return File.Exists(path) ? ReadJson<ToolPreferences>(path) : new();
+    }
+    internal void SaveToolServices(ToolPreferences services) =>
+        WriteText(Path.Combine(_root, "tool-services.json"), JsonSerializer.Serialize(services, JsonOptions));
+    internal ModelPrice[] LoadPrices() => File.Exists(Path.Combine(_root, "model-prices.json"))
+        ? ReadJson<ModelPrice[]>(Path.Combine(_root, "model-prices.json")) : [];
+    internal void SavePrices(ModelPrice[] prices) =>
+        WriteText(Path.Combine(_root, "model-prices.json"), JsonSerializer.Serialize(prices, JsonOptions));
+    internal decimal LoadBudget() => File.Exists(Path.Combine(_root, "budget.json"))
+        ? ReadJson<decimal>(Path.Combine(_root, "budget.json")) : 0;
+    internal void SaveBudget(decimal budget) => WriteText(Path.Combine(_root, "budget.json"), JsonSerializer.Serialize(budget));
+
+    internal string ImagePath(Guid id) => Path.Combine(_root, "Images", $"{id:N}.png");
+
+    internal async Task<Guid> SaveImageAsync(byte[] png, CancellationToken token)
+    {
+        var id = Guid.NewGuid();
+        var path = ImagePath(id);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await WriteFileAsync(path, temporary => File.WriteAllBytesAsync(temporary, png, token), token);
+        return id;
+    }
+
+    public OperationApprovalMode LoadApprovalMode()
+    {
+        var path = Path.Combine(_root, "operation-approval.json");
+        try
+        {
+            var setting = ReadJson<string>(path);
+            return setting switch
+            {
+                "automatic" => OperationApprovalMode.Automatic,
+                "full" => OperationApprovalMode.FullAccess,
+                _ => OperationApprovalMode.Ask
+            };
+        }
+        catch (FileNotFoundException)
+        {
+            return OperationApprovalMode.Automatic;
+        }
+        catch (Exception error) when (IsReadError(error))
+        {
+            return OperationApprovalMode.Ask;
+        }
+    }
+
+    public void SaveApprovalMode(OperationApprovalMode mode) => WriteText(Path.Combine(_root, "operation-approval.json"),
+        JsonSerializer.Serialize(mode switch
+        {
+            OperationApprovalMode.Automatic => "automatic",
+            OperationApprovalMode.FullAccess => "full",
+            _ => "ask"
+        }, JsonOptions));
 
     public IReadOnlyList<WorkspaceProject> LoadProjects()
     {
@@ -60,6 +162,30 @@ internal sealed class WorkspaceStore : IDisposable
     public void SaveProjects(IReadOnlyList<WorkspaceProject> projects) =>
         WriteText(Path.Combine(_root, "projects.json"), JsonSerializer.Serialize(projects, JsonOptions));
 
+    public IReadOnlyList<ConversationGroup> LoadConversationGroups()
+    {
+        var path = Path.Combine(_root, "conversation-groups.json");
+        if (!File.Exists(path))
+            return [];
+
+        var groups = ReadJson<ConversationGroup[]>(path);
+        var groupIds = new HashSet<Guid>();
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var conversations = new HashSet<Guid>();
+        foreach (var group in groups)
+        {
+            if (group == null || group.Id == Guid.Empty || !groupIds.Add(group.Id) ||
+                !ConversationGroup.IsValidName(group.Name) || !names.Add(group.Name.Trim()) ||
+                group.ConversationIds == null ||
+                group.ConversationIds.Any(id => id == Guid.Empty || !conversations.Add(id)))
+                throw new InvalidDataException("会话分组配置无效。");
+        }
+        return groups;
+    }
+
+    public void SaveConversationGroups(IReadOnlyList<ConversationGroup> groups) =>
+        WriteText(Path.Combine(_root, "conversation-groups.json"), JsonSerializer.Serialize(groups, JsonOptions));
+
     public IReadOnlyList<Conversation> LoadHistory(List<string> unreadableFiles)
     {
         var conversations = new List<Conversation>();
@@ -68,17 +194,23 @@ internal sealed class WorkspaceStore : IDisposable
             try
             {
                 var conversation = ReadJson<Conversation>(path);
-                if (conversation.Id.ToString("N") != Path.GetFileNameWithoutExtension(path) ||
+                if (conversation.Id == Guid.Empty || conversation.Id.ToString("N") != Path.GetFileNameWithoutExtension(path) ||
+                    conversation.Title == null ||
+                    conversation.PendingSchedule is { } pending && (string.IsNullOrWhiteSpace(pending.Prompt) ||
+                        pending.DocumentIds == null || !Enum.IsDefined(pending.Workflow)) ||
                     conversation.Messages is not { Count: > 0 } ||
                     conversation.Messages.Any(message => message == null || message.Text == null ||
-                        message.Steps == null || message.Attachments == null || message.Images == null ||
+                        message.Workflow is { } kind && !Enum.IsDefined(kind) ||
+                        message.Steps == null || message.Steps.Any(step => step?.Label == null) ||
+                        message.Attachments == null || message.Attachments.Any(file => file?.Name == null || file.Text == null) ||
+                        message.Images == null ||
                         message.Images.Count > ImageAttachment.MaxPerTurn ||
                         message.Images.Any(image => image is not { IsValid: true })))
                     throw new InvalidDataException();
 
                 conversations.Add(conversation);
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+            catch (Exception error) when (IsReadError(error))
             {
                 unreadableFiles.Add(Path.GetFileName(path));
             }
@@ -100,18 +232,14 @@ internal sealed class WorkspaceStore : IDisposable
         if (!File.Exists(path))
             return LoadLegacyModel();
 
-        var saved = ReadJson<StoredProfiles>(path);
-        if (saved.Items == null)
-            throw new InvalidDataException();
-
-        var profiles = new List<ModelSettings>();
         var ids = new HashSet<Guid>();
+        var saved = ReadJson<StoredProfiles>(path, data => data.Items != null &&
+            data.Items.All(item => item?.Profile is { IsConnectionValid: true } profile &&
+                (profile.Model == "" || ModelSettings.IsModelName(profile.Model)) && ids.Add(profile.Id)));
+        var profiles = new List<ModelSettings>();
         foreach (var item in saved.Items)
         {
-            if (item?.Profile is not { IsConnectionValid: true } profile ||
-                (profile.Model != "" && !ModelSettings.IsModelName(profile.Model)) || !ids.Add(profile.Id))
-                throw new InvalidDataException();
-
+            var profile = item.Profile;
             if (item.ProtectedKey is { Length: > 0 } encrypted)
             {
                 try
@@ -199,7 +327,7 @@ internal sealed class WorkspaceStore : IDisposable
                     throw new InvalidDataException();
                 documents.Add(document);
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+            catch (Exception error) when (IsReadError(error))
             {
                 unreadableFiles.Add(Path.GetFileName(path));
             }
@@ -221,7 +349,7 @@ internal sealed class WorkspaceStore : IDisposable
     public AutomationData LoadAutomation()
     {
         var path = Path.Combine(_root, "schedules.json");
-        return File.Exists(path) ? ReadJson<AutomationData>(path) : AutomationData.Empty;
+        return File.Exists(path) ? ReadJson<AutomationData>(path, data => data.IsValid()) : AutomationData.Empty;
     }
 
     public void SaveAutomation(AutomationData data) =>
@@ -235,7 +363,7 @@ internal sealed class WorkspaceStore : IDisposable
             if (File.Exists(path) && ReadJson<TradingDayCache>(path) is { IsTradingDay: not null } cache && cache.Date == date)
                 return cache.IsTradingDay;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
+        catch (Exception error) when (IsReadError(error)) { }
 
         var open = StockBriefing.ScheduledTradingDay(date);
         if (open.HasValue)
@@ -260,21 +388,42 @@ internal sealed class WorkspaceStore : IDisposable
         return artifact;
     }
 
+    internal static Task ExportFileAsync(string path, byte[] bytes, CancellationToken token) =>
+        WriteFileAsync(path, tmp => File.WriteAllBytesAsync(tmp, bytes, token), token);
+
     public static Task ExportAsync(string path, string content) =>
         Path.GetExtension(path).Equals(".docx", StringComparison.OrdinalIgnoreCase)
             ? WriteFileAsync(path, temporaryPath => Task.Run(() => WordExport.Write(temporaryPath, content)), CancellationToken.None)
             : WriteTextAsync(path, content, CancellationToken.None);
 
-    private static T ReadJson<T>(string path) =>
-        JsonSerializer.Deserialize<T>(File.ReadAllText(path), JsonOptions) ?? throw new InvalidDataException();
+    private T ReadJson<T>(string path, Func<T, bool>? validate = null)
+    {
+        try
+        {
+            var data = JsonSerializer.Deserialize<T>(File.ReadAllText(path), JsonOptions);
+            if (data == null || validate != null && !validate(data))
+                throw new InvalidDataException();
+            return data;
+        }
+        catch (Exception error) when (IsReadError(error) && error is not FileNotFoundException)
+        {
+            // A later explicit save may recreate the settings. Preserve the unreadable original first.
+            _preserveOnWrite.Add(path);
+            throw;
+        }
+    }
 
-    private static void WriteText(string path, string content)
+    private void WriteText(string path, string content)
     {
         var temporaryPath = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
             File.WriteAllText(temporaryPath, content, Encoding.UTF8);
-            File.Move(temporaryPath, path, overwrite: true);
+            if (_preserveOnWrite.Contains(path) && File.Exists(path))
+                File.Replace(temporaryPath, path, $"{path}.{Guid.NewGuid():N}.bak");
+            else
+                File.Move(temporaryPath, path, overwrite: true);
+            _preserveOnWrite.Remove(path);
         }
         finally
         {
@@ -307,5 +456,9 @@ internal sealed class WorkspaceStore : IDisposable
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
     }
 
-    public void Dispose() => _workspaceLock.Dispose();
+    public void Dispose()
+    {
+        Network.Dispose();
+        _workspaceLock.Dispose();
+    }
 }

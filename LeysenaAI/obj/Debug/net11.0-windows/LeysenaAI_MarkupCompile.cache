@@ -4,17 +4,17 @@
 winexe
 C#
 .cs
-/Volumes/Jason/Me/Git/LeysenaAI/LeysenaAI/obj/Debug/net11.0-windows/
+E:\Jason\MyGit\LeysenaAI\LeysenaAI\obj\Debug\net11.0-windows\
 LeysenaAI
 none
 false
 TRACE;DEBUG;NET;NET11_0;NETCOREAPP;WINDOWS;WINDOWS7_0;NET5_0_OR_GREATER;NET6_0_OR_GREATER;NET7_0_OR_GREATER;NET8_0_OR_GREATER;NET9_0_OR_GREATER;NET10_0_OR_GREATER;NET11_0_OR_GREATER;NETCOREAPP1_0_OR_GREATER;NETCOREAPP1_1_OR_GREATER;NETCOREAPP2_0_OR_GREATER;NETCOREAPP2_1_OR_GREATER;NETCOREAPP2_2_OR_GREATER;NETCOREAPP3_0_OR_GREATER;NETCOREAPP3_1_OR_GREATER;WINDOWS7_0_OR_GREATER
-/Volumes/Jason/Me/Git/LeysenaAI/LeysenaAI/App.xaml
-156619830
+E:\Jason\MyGit\LeysenaAI\LeysenaAI\App.xaml
+18147191986
 
-401458050056
-224897168011
-CodeReviewWindow.xaml;CodeWorkspacePanel.xaml;DarkPalette.xaml;LibraryPage.xaml;LibraryReferenceWindow.xaml;MainWindow.xaml;ModelPicker.xaml;ModelSettingsWindow.xaml;ProjectEditorWindow.xaml;ProjectsPage.xaml;ScheduleEditorWindow.xaml;SchedulePage.xaml;StandardPalette.xaml;WelcomeArtwork.xaml;WorkbenchTheme.xaml;
+651731705721
+2311712336664
+CodeReviewWindow.xaml;CodeWorkspacePanel.xaml;DarkPalette.xaml;LibraryPage.xaml;LibraryReferenceWindow.xaml;MainWindow.xaml;ModelPicker.xaml;ModelSettingsWindow.xaml;ProjectEditorWindow.xaml;ProjectsPage.xaml;ProxySettingsWindow.xaml;ScheduleEditorWindow.xaml;SchedulePage.xaml;StandardPalette.xaml;ToolSettingsPage.xaml;UsagePage.xaml;WelcomeArtwork.xaml;WorkbenchTheme.xaml;
 
 True
 

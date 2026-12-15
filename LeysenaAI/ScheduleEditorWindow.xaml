@@ -82,6 +82,7 @@
                     </StackPanel>
                 </Grid>
 
+                <TextBlock x:Name="ExecutionHint" Style="{StaticResource MutedText}" Margin="1,6,0,0" TextWrapping="Wrap" />
                 <TextBlock Text="任务指令" Style="{StaticResource FieldLabel}" />
                 <TextBox x:Name="PromptBox" Style="{StaticResource TextField}" AcceptsReturn="True" TextWrapping="Wrap" Height="104"
                          VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto" MaxLength="16000" AutomationProperties.Name="任务指令" />
@@ -92,11 +93,16 @@
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled" />
                 </Border>
                 <TextBlock x:Name="DocumentsHint" Style="{StaticResource FeedbackText}" />
-                <CheckBox x:Name="EnabledBox" Content="启用定时运行" Margin="0,13,0,0" VerticalContentAlignment="Center" />
+                <WrapPanel Margin="0,13,0,0">
+                    <CheckBox x:Name="EnabledBox" Content="启用定时运行" VerticalContentAlignment="Center" />
+                    <CheckBox x:Name="WebSearchBox" Content="联网搜索" VerticalContentAlignment="Center" Margin="24,0,0,0"
+                              ToolTip="任务会固定保存时的搜索服务。请求批准模式下需点击立即执行。" />
+                </WrapPanel>
+                <TextBlock x:Name="SearchHint" Style="{StaticResource MutedText}" Margin="0,6,0,0" TextWrapping="Wrap" />
             </StackPanel>
         </ScrollViewer>
 
-        <Border Grid.Row="1" Background="#FFF" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0" Padding="20,11,20,12">
+        <Border Grid.Row="1" Background="{DynamicResource FieldBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0" Padding="20,11,20,12">
             <DockPanel>
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                     <Button Style="{StaticResource ButtonBase}" IsCancel="True" Content="取消" MinWidth="66" Margin="0,0,7,0" />
