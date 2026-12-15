@@ -7,10 +7,31 @@ namespace LeysenaAI;
 
 public partial class MainWindow
 {
-    private enum ComposerAction { File, Library, Document, Workflow, Conversation, Schedule, Code }
+    private enum ComposerAction { File, Library, Document, Workflow, Conversation, Schedule, Code, Tool, Voice }
 
     private sealed record ComposerChoice(string Label, string Detail, ComposerAction Action,
-        WorkflowKind? Workflow = null, LibraryDocument? Document = null);
+        WorkflowKind? Workflow = null, LibraryDocument? Document = null, ChatTool Tool = ChatTool.None)
+    {
+        public object? Icon => Application.Current.TryFindResource(Action switch
+        {
+            ComposerAction.File => "IconAttach", ComposerAction.Library => "IconLibrary", ComposerAction.Schedule => "IconSchedule",
+            ComposerAction.Code => "IconArchive", ComposerAction.Conversation => "IconChat", ComposerAction.Voice => "IconVoice",
+            ComposerAction.Tool when Tool == ChatTool.Search => "IconGlobe",
+            ComposerAction.Tool when Tool == ChatTool.Image => "IconPicture",
+            ComposerAction.Tool when Tool == ChatTool.Analyze => "IconUsage",
+            ComposerAction.Tool => "IconMagic",
+            _ => "IconFile"
+        });
+    }
+    private ComposerChoice[] ToolChoices => new[] { ChatTool.Auto, ChatTool.Search, ChatTool.Analyze, ChatTool.Image, ChatTool.Voice }
+        .Select(tool => new ComposerChoice(tool.Label(), _workspace.ToolDescription(tool),
+            tool == ChatTool.Voice ? ComposerAction.Voice : ComposerAction.Tool, Tool: tool)).ToArray();
+
+    private void ToolSettings_Click(object sender, RoutedEventArgs e)
+    {
+        CloseComposerMenu();
+        _workspace.OpenToolSettings();
+    }
     private sealed record ComposerToken(int Start, int End, bool Command, string Query);
     private sealed record FollowUp(string Label, string Prompt);
 
@@ -20,6 +41,20 @@ public partial class MainWindow
         new("引用资料库", "搜索并选择多份资料", ComposerAction.Library),
         new("创建定时任务", "按聊天中的内容和时间保存", ComposerAction.Schedule)
     ];
+
+    private static readonly ComposerChoice[] AppToolChoices =
+    [
+        ContextChoices[0] with { Label = "文件" },
+        ContextChoices[1] with { Label = "资料库" },
+        new("代码", "打开代码工作区", ComposerAction.Code),
+        ContextChoices[2] with { Label = "定时任务" }
+    ];
+
+    private async void AppTool_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: ComposerChoice choice })
+            await AcceptComposerChoiceAsync(choice);
+    }
 
     private static readonly ComposerChoice[] CommandChoices =
     [
@@ -36,9 +71,15 @@ public partial class MainWindow
     private ComposerToken? _dismissedToken;
     private bool _composerMenuQueued;
     private bool _addingContext;
+    private bool _showingTools;
     private Guid? _chatRunJobId;
 
-    private void ComposerInput_Changed(object sender, RoutedEventArgs e) => QueueComposerMenu();
+    private void ComposerInput_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_addingContext && e is TextChangedEventArgs)
+            CloseComposerMenu();
+        QueueComposerMenu();
+    }
 
     private void QueueComposerMenu()
     {
@@ -58,7 +99,7 @@ public partial class MainWindow
 
     private void AddContext_Click(object sender, RoutedEventArgs e)
     {
-        if (_addingContext && ComposerCommandPopup.IsOpen)
+        if (_addingContext && !_showingTools && ComposerCommandPopup.IsOpen)
         {
             CloseComposerMenu(dismiss: true);
             return;
@@ -67,8 +108,24 @@ public partial class MainWindow
         ModelPickerPopup.IsOpen = false;
         FocusDraft();
         _addingContext = true;
+        _showingTools = false;
         _composerToken = null;
         ShowComposerChoices("添加上下文", ContextChoices);
+    }
+
+    private void Tools_Click(object sender, RoutedEventArgs e)
+    {
+        if (_showingTools && ComposerCommandPopup.IsOpen)
+        {
+            CloseComposerMenu(dismiss: true);
+            return;
+        }
+        ModelPickerPopup.IsOpen = false;
+        FocusDraft();
+        _addingContext = _showingTools = true;
+        _composerToken = null;
+        AppTools.ItemsSource = AppToolChoices;
+        ShowComposerChoices("模型工具  ·  按服务商费率计费", ToolChoices);
     }
 
     private void UpdateComposerMenu()
@@ -88,7 +145,7 @@ public partial class MainWindow
             return;
 
         _composerToken = token;
-        IEnumerable<ComposerChoice> choices = token.Command ? CommandChoices :
+        IEnumerable<ComposerChoice> choices = token.Command ? CommandChoices.Concat(ToolChoices) :
             ContextChoices.Take(2).Concat(_workspace.ProjectSources.Concat(_workspace.Library.Documents).DistinctBy(document => document.Id)
                 .Select(document => new ComposerChoice(document.Name, "资料库", ComposerAction.Document, Document: document)));
         var matches = choices.Where(choice => choice.Label.Contains(token.Query, StringComparison.OrdinalIgnoreCase) ||
@@ -118,6 +175,7 @@ public partial class MainWindow
     private void ShowComposerChoices(string title, IReadOnlyList<ComposerChoice> choices)
     {
         ComposerMenuTitle.Text = title;
+        ToolSettingsLink.Visibility = _showingTools ? Visibility.Visible : Visibility.Collapsed;
         ComposerChoices.ItemsSource = choices;
         ComposerChoices.SelectedIndex = choices.Count > 0 ? 0 : -1;
         ComposerEmpty.Visibility = choices.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -129,6 +187,7 @@ public partial class MainWindow
         if (dismiss)
             _dismissedToken = DraftBox.SelectionLength == 0 ? ReadComposerToken(DraftBox.Text, DraftBox.CaretIndex) : null;
         _addingContext = false;
+        _showingTools = false;
         _composerToken = null;
         ComposerCommandPopup.IsOpen = false;
     }
@@ -201,7 +260,18 @@ public partial class MainWindow
                 CreateScheduleFromDraft();
                 break;
             case ComposerAction.Code:
+                _workspace.SelectTool(ChatTool.None);
                 SetCodePanelVisibility(true);
+                break;
+            case ComposerAction.Tool:
+                try { _workspace.PlanTools(_workspace.Settings, choice.Tool); }
+                catch (AssistantException) { _workspace.OpenToolSettings(); break; }
+                SetCodePanelVisibility(false);
+                _workspace.SelectTool(choice.Tool);
+                FocusDraft(atEnd: true);
+                break;
+            case ComposerAction.Voice:
+                OpenVoice();
                 break;
         }
     }
@@ -211,7 +281,7 @@ public partial class MainWindow
         var reply = _workspace.Current.Messages.LastOrDefault();
         if (!_workspace.IsIdle || reply is not { IsUser: false, IsScheduleNote: false, IsScheduleConfirmation: false,
                 IsCodeSuggestion: false, State: ReplyState.Complete } ||
-            string.IsNullOrWhiteSpace(reply.Text))
+            reply.HasPicture || string.IsNullOrWhiteSpace(reply.Text))
         {
             ChatFollowUps.ItemsSource = null;
             ChatFollowUps.Visibility = Visibility.Collapsed;

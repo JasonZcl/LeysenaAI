@@ -8,6 +8,7 @@ internal enum Appearance { Standard, Dark }
 public partial class App : Application
 {
     private Appearance? _appearance;
+    internal bool OpenWorkspaceOnStartup { get; init; } = true;
 
     internal void ApplyAppearance(Appearance appearance)
     {
@@ -31,6 +32,8 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        if (!OpenWorkspaceOnStartup)
+            return;
         var directory = Environment.GetEnvironmentVariable("LEYSENAAI_DATA_DIR");
         if (string.IsNullOrWhiteSpace(directory))
             directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LeysenaAI");

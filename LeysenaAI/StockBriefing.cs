@@ -12,11 +12,6 @@ internal static partial class StockBriefing
 {
     private const string QuoteAddress = "https://qt.gtimg.cn/q=";
     internal static readonly TimeSpan BeijingOffset = TimeSpan.FromHours(8);
-    private static readonly HttpClient Quotes = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
-    {
-        Timeout = TimeSpan.FromSeconds(12),
-        MaxResponseContentBufferSize = 256 * 1024
-    };
 
     static StockBriefing() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
@@ -24,7 +19,7 @@ internal static partial class StockBriefing
         prompt.Contains("行情", StringComparison.Ordinal) && prompt.Contains("交易日", StringComparison.Ordinal) &&
         prompt.Contains("播报", StringComparison.Ordinal);
 
-    public static async Task<StockBriefingResult> RunAsync(string prompt, DateTimeOffset started, WorkspaceStore store)
+    public static async Task<StockBriefingResult> RunAsync(string prompt, DateTimeOffset started, WorkspaceStore store, bool allowNetwork)
     {
         var beijing = started.ToOffset(BeijingOffset);
         var date = DateOnly.FromDateTime(beijing.DateTime);
@@ -43,11 +38,14 @@ internal static partial class StockBriefing
         var list = QuoteList().Match(prompt);
         if (!list.Success)
             return Failed(beijing, "腾讯行情地址缺少有效的沪深股票代码。");
+        if (!allowNetwork)
+            return Skipped("联网需要本次确认。可在定时任务中选择「立即执行」读取行情。");
         var symbols = list.Groups["symbols"].Value.ToLowerInvariant().Split(',').Distinct().ToArray();
         var address = new Uri(QuoteAddress + string.Join(',', symbols));
         try
         {
-            using var response = await Quotes.GetAsync(address);
+            using var lease = store.Network.Open();
+            using var response = await lease.Http.Quotes.GetAsync(address);
             if (!response.IsSuccessStatusCode)
                 return Failed(beijing, $"腾讯行情返回 HTTP {(int)response.StatusCode}。", address);
             var bytes = await response.Content.ReadAsByteArrayAsync();

@@ -14,18 +14,23 @@ public partial class ModelSettingsWindow : Window
     private sealed record CatalogRequest(CancellationTokenSource Cancellation, bool UsesAccountKey);
 
     private readonly WorkspaceSession _workspace;
-    private readonly ModelClient _client = new();
+    private ModelClient _client => _workspace.Client;
     private ModelSettings? _editing;
     private CatalogRequest? _catalogLoad;
     private CancellationTokenSource? _connectionTest;
     private bool _hasAccountModelOptions;
     private bool _refreshing = true;
+    private (ModelProvider Provider, string Address)? _enteredKeyScope;
+    private bool _keyCleared;
 
     internal ModelSettingsWindow(WorkspaceSession workspace)
     {
         _workspace = workspace;
         InitializeComponent();
+        ProxyButton.DataContext = workspace;
         PresetBox.ItemsSource = ModelPresets.All;
+        ModelBox.AddHandler(System.Windows.Controls.Primitives.TextBoxBase.TextChangedEvent,
+            new TextChangedEventHandler((_, _) => { if (!_refreshing && PresetBox.SelectedItem != null) RefreshHints(); }));
         RefreshProfiles(workspace.ConfiguredModels.FirstOrDefault(profile => profile.Id == workspace.Settings.Id)
             ?? workspace.ConfiguredModels.FirstOrDefault());
     }
@@ -52,6 +57,7 @@ public partial class ModelSettingsWindow : Window
         CancelCatalogLoad();
         _refreshing = true;
         _editing = profile;
+        LoadPlanOptions(profile);
         EditorTitle.Text = profile == null ? "添加连接" : "编辑连接";
         RemoveButton.Visibility = profile == null ? Visibility.Collapsed : Visibility.Visible;
         PresetBox.SelectedItem = profile?.Preset ?? (profile == null ? ModelPresets.OpenAi : ModelPresets.Find("custom"));
@@ -59,8 +65,10 @@ public partial class ModelSettingsWindow : Window
         AddressBox.Text = profile?.BaseUrl ?? Preset.BaseUrl;
         ResetModelOptions(profile?.Model ?? Preset.SuggestedModel);
         NameBox.Text = profile?.Name ?? "";
+        _keyCleared = false;
         KeyBox.Clear();
         RememberKeyBox.IsChecked = profile?.RememberKey ?? false;
+        StreamUsageBox.IsChecked = profile?.RequestStreamUsage ?? false;
         SelectPerformanceOption(SpeedBox, profile?.ServiceTier);
         SelectPerformanceOption(EffortBox, profile?.ReasoningEffort);
         _refreshing = false;
@@ -77,9 +85,15 @@ public partial class ModelSettingsWindow : Window
 
     private void Add_Click(object sender, RoutedEventArgs e) => AddConnection();
 
+    private void Proxy_Click(object sender, RoutedEventArgs e)
+    {
+        if (CancelCatalogLoad()) RefreshCatalogHint();
+        new ProxySettingsWindow(_workspace) { Owner = this }.ShowDialog();
+    }
+
     internal void AddConnection()
     {
-        if (_connectionTest != null)
+        if (_connectionTest != null || _accountRequest != null)
             return;
 
         _refreshing = true;
@@ -103,10 +117,13 @@ public partial class ModelSettingsWindow : Window
         CancelCatalogLoad();
         _refreshing = true;
         SelectProtocol(preset.Provider);
+        LoadPlanOptions(null);
         AddressBox.Text = preset.BaseUrl;
         ResetModelOptions(preset.SuggestedModel);
+        _keyCleared = false;
         KeyBox.Clear();
         RememberKeyBox.IsChecked = _editing?.RememberKey == true && CanReuseKey(preset.BaseUrl);
+        StreamUsageBox.IsChecked = false;
         SpeedBox.SelectedIndex = 0;
         EffortBox.SelectedIndex = 0;
         _refreshing = false;
@@ -120,7 +137,17 @@ public partial class ModelSettingsWindow : Window
         if (_refreshing)
             return;
 
-        if (OfficialModelCatalog.Find(Preset.Id) == null)
+        var address = EditorAddress();
+        if (_enteredKeyScope is { } scope && scope != (Provider, address))
+        {
+            KeyBox.Clear();
+            _keyCleared = true;
+            RememberKeyBox.IsChecked = false;
+        }
+        else if (_enteredKeyScope == null)
+            RememberKeyBox.IsChecked = _editing?.RememberKey == true && CanReuseKey(address);
+
+        if (OfficialModelCatalog.Find(Preset.Id) == null || _catalogLoad?.UsesAccountKey == true || _hasAccountModelOptions)
         {
             CancelCatalogLoad();
             ResetModelOptions(ModelBox.Text);
@@ -143,9 +170,18 @@ public partial class ModelSettingsWindow : Window
 
     private void Key_Changed(object sender, RoutedEventArgs e)
     {
+        _enteredKeyScope = null;
         if (_refreshing)
             return;
 
+        using var password = KeyBox.SecurePassword;
+        if (password.Length > 0)
+            _enteredKeyScope = (Provider, EditorAddress());
+        if (_keyCleared)
+        {
+            _keyCleared = false;
+            RefreshHints();
+        }
         var canceled = _catalogLoad is { UsesAccountKey: true } && CancelCatalogLoad();
         var hadAccountOptions = _hasAccountModelOptions;
         if (hadAccountOptions)
@@ -164,12 +200,34 @@ public partial class ModelSettingsWindow : Window
     private void RefreshHints()
     {
         CustomProtocol.Visibility = Preset.Id == "custom" ? Visibility.Visible : Visibility.Collapsed;
-        PerformanceOptions.Visibility = ModelSettings.SupportsPerformanceOptions(Provider) ? Visibility.Visible : Visibility.Collapsed;
-        ProtocolHint.Text = Preset.Id == "custom" ? "可配置自建网关或本机模型服务器。" : Preset.Protocol;
-        var address = NormalizeAddress(AddressBox.Text, Provider);
+        var address = EditorAddress();
+        var service = new ModelSettings { PresetId = Preset.Id, Provider = Provider, BaseUrl = address, Model = ModelBox.Text.Trim() };
+        var options = service.Efforts();
+        var speed = service.CanSetSpeed() && !(service.IsOfficialOpenAI && SelectedBilling == ChatGptBilling.PlanOnly);
+        PerformanceOptions.Visibility = speed || options.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        SpeedSection.Visibility = speed ? Visibility.Visible : Visibility.Collapsed;
+        EffortSection.Visibility = options.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        Grid.SetColumn(EffortSection, speed ? 1 : 0);
+        Grid.SetColumnSpan(EffortSection, speed ? 1 : 2);
+        foreach (var item in EffortBox.Items.OfType<ComboBoxItem>())
+            item.Visibility = item.Tag is not string tag || options.Contains(tag) ? Visibility.Visible : Visibility.Collapsed;
+        if (EffortBox.SelectedItem is ComboBoxItem { Visibility: Visibility.Collapsed }) EffortBox.SelectedIndex = 0;
+        ProtocolHint.Text = service.Service() == "hunyuan-legacy" ? "旧版混元连接。联网搜索请单独添加腾讯云 TokenHub。" : service.CapabilityHint();
+        var isOfficial = service.IsOfficialOpenAI;
+        OpenAiLinks.Visibility = isOfficial ? Visibility.Visible : Visibility.Collapsed;
+        StreamUsageBox.Visibility = Provider == ModelProvider.Compatible && !isOfficial ? Visibility.Visible : Visibility.Collapsed;
+        CreditHint.Visibility = isOfficial || Preset.Id is "custom" or "openai" ? Visibility.Visible : Visibility.Collapsed;
+        CreditHint.Text = isOfficial ? "ChatGPT 对话额度与 API 余额分开计算。领取赠金后，请使用接收赠金的组织下的项目密钥。"
+            : "第三方连接独立计费。请使用该服务商的密钥，勿填入 OpenAI 官方密钥。";
+        CreditHint.SetResourceReference(TextBlock.ForegroundProperty, isOfficial ? "MutedBrush" : "WarmBrush");
+        UpdatePlanOptions(isOfficial);
         if (CanReuseKey(address))
         {
             KeyHint.Text = "留空沿用此配置的现有密钥。";
+        }
+        else if (_keyCleared)
+        {
+            KeyHint.Text = "地址或协议已更换，已清空刚输入的密钥。请按需填写新密钥。";
         }
         else if (Preset.EnvironmentKey is { } variable && address == Preset.BaseUrl)
         {
@@ -177,21 +235,30 @@ public partial class ModelSettingsWindow : Window
         }
         else
         {
-            KeyHint.Text = "服务无需鉴权时，可将密钥留空。";
+            KeyHint.Text = service.Service() == "hunyuan-legacy" ? "旧版混元连接可继续使用 HUNYUAN_API_KEY。" :
+                service.RequiresKey ? "请填写当前 API 地址对应的服务密钥。" : "服务无需鉴权时，可将密钥留空。";
         }
     }
 
     private void RefreshCatalogHint()
     {
         var hasOfficialCatalog = OfficialModelCatalog.Find(Preset.Id) != null;
+        AccountCatalogButton.Visibility = hasOfficialCatalog ? Visibility.Visible : Visibility.Collapsed;
         CatalogActionButton.Content = hasOfficialCatalog ? "打开官网目录" : "查账号模型";
         CatalogActionButton.ToolTip = hasOfficialCatalog ? "在浏览器中查看服务商官网目录" : "使用当前密钥查询网关的账号模型列表";
-        ShowCatalogStatus(hasOfficialCatalog ? "从服务商官网获取公开型号，无需填写密钥。" :
+        ShowCatalogStatus(PlanPanel.Visibility == Visibility.Visible && SelectedBilling != ChatGptBilling.ApiOnly ? "点击「查会员模型」核对账号支持的型号。" :
+            hasOfficialCatalog ? "从服务商官网获取公开型号，无需填写密钥。" :
             "按所选协议查询网关目录。需要授权时，可点「查账号模型」。");
     }
 
     private bool CanReuseKey(string address) => _editing is { ApiKey.Length: > 0 } previous &&
         Provider == previous.Provider && address.Equals(previous.BaseUrl.TrimEnd('/'), StringComparison.Ordinal);
+
+    private string EditorAddress()
+    {
+        var address = NormalizeAddress(AddressBox.Text, Provider);
+        return ModelSettings.TryGetAddress(address, out var endpoint) ? endpoint.AbsoluteUri.TrimEnd('/') : address;
+    }
 
     private static string NormalizeAddress(string address, ModelProvider provider)
     {
@@ -239,7 +306,6 @@ public partial class ModelSettingsWindow : Window
         if (key.Any(char.IsWhiteSpace))
             return Invalid("API 密钥应当为一行连续字符。", KeyBox);
 
-        var supportsPerformanceOptions = ModelSettings.SupportsPerformanceOptions(Provider);
         var settings = new ModelSettings
         {
             Id = _editing?.Id ?? Guid.NewGuid(),
@@ -250,17 +316,24 @@ public partial class ModelSettingsWindow : Window
             Name = NameBox.Text.Trim(),
             ApiKey = key,
             RememberKey = key.Length > 0 && RememberKeyBox.IsChecked == true,
-            ServiceTier = supportsPerformanceOptions ? (SpeedBox.SelectedItem as ComboBoxItem)?.Tag as string : null,
-            ReasoningEffort = supportsPerformanceOptions ? (EffortBox.SelectedItem as ComboBoxItem)?.Tag as string : null
+            RequestStreamUsage = StreamUsageBox.Visibility == Visibility.Visible && StreamUsageBox.IsChecked == true,
+            ServiceTier = SpeedSection.Visibility == Visibility.Visible ? (SpeedBox.SelectedItem as ComboBoxItem)?.Tag as string : null,
+            ReasoningEffort = EffortSection.Visibility == Visibility.Visible ? (EffortBox.SelectedItem as ComboBoxItem)?.Tag as string : null
         };
-        return needKey && settings.RequiresKey && settings.ResolveKey().Length == 0
+        if (settings.IsOfficialOpenAI && SelectedBilling != ChatGptBilling.ApiOnly)
+        {
+            if (SelectedAccount is not { Granted: true } account)
+                return Invalid("请先登录 ChatGPT 并允许使用会员额度，或选择「仅使用 API」。", SignInButton);
+            settings = settings with { Billing = SelectedBilling, ChatGptAccountId = account.Id };
+        }
+        return needKey && !settings.HasChatGptPlan && settings.RequiresKey && settings.ResolveKey().Length == 0
             ? Invalid("请填写该服务商的 API 密钥。", KeyBox)
             : settings;
     }
 
     private string ReadKeyFor(string address)
     {
-        var key = KeyBox.Password.Trim();
+        var key = _enteredKeyScope == (Provider, address) ? KeyBox.Password.Trim() : "";
         return key.Length == 0 && CanReuseKey(address) ? _editing!.ApiKey : key;
     }
 
@@ -272,6 +345,7 @@ public partial class ModelSettingsWindow : Window
     }
 
     private async void FindModels_Click(object sender, RoutedEventArgs e) => await LoadCatalogAsync(useAccountKey: false);
+    private async void AccountCatalog_Click(object sender, RoutedEventArgs e) => await LoadCatalogAsync(useAccountKey: true);
 
     private async Task LoadCatalogAsync(bool useAccountKey)
     {
@@ -281,6 +355,12 @@ public partial class ModelSettingsWindow : Window
             return;
         }
 
+        if (PlanPanel.Visibility == Visibility.Visible && SelectedBilling != ChatGptBilling.ApiOnly &&
+            (useAccountKey || SelectedBilling == ChatGptBilling.PlanOnly || ReadKeyFor(EditorAddress()).Length == 0))
+        {
+            await LoadPlanModelsAsync();
+            return;
+        }
         var source = useAccountKey ? null : OfficialModelCatalog.Find(Preset.Id);
         var provider = Provider;
         Uri? address = null;
@@ -294,7 +374,10 @@ public partial class ModelSettingsWindow : Window
         var key = "";
         if (useAccountKey)
         {
-            key = ReadKeyFor(address!.AbsoluteUri.TrimEnd('/'));
+            var endpoint = address!.AbsoluteUri.TrimEnd('/');
+            key = ReadKeyFor(endpoint);
+            if (key.Length == 0)
+                key = new ModelSettings { PresetId = Preset.Id, Provider = provider, BaseUrl = endpoint }.EnvironmentKey();
             if (key.Length == 0 || key.Any(char.IsWhiteSpace))
             {
                 ShowCatalogStatus("请填写当前网关的 API 密钥，再查询账号模型。", error: true);
@@ -314,9 +397,9 @@ public partial class ModelSettingsWindow : Window
         try
         {
             var gateway = source == null
-                ? await ModelClient.ListGatewayModelsAsync(provider, address!, key, cancellation.Token)
+                ? await _client.ListGatewayModelsAsync(provider, address!, key, cancellation.Token)
                 : null;
-            var models = gateway?.Models ?? await OfficialModelCatalog.FetchAsync(source!, cancellation.Token);
+            var models = gateway?.Models ?? await OfficialModelCatalog.FetchAsync(_client, source!, cancellation.Token);
 
             if (_catalogLoad != load)
                 return;
@@ -376,6 +459,7 @@ public partial class ModelSettingsWindow : Window
     {
         FetchModelsButton.Content = loading ? "取消拉取" : "拉取模型";
         CatalogActionButton.IsEnabled = !loading || OfficialModelCatalog.Find(Preset.Id) != null;
+        AccountCatalogButton.IsEnabled = !loading;
         CatalogProgress.Visibility = loading ? Visibility.Visible : Visibility.Collapsed;
         CatalogProgress.IsIndeterminate = loading;
     }
@@ -404,6 +488,12 @@ public partial class ModelSettingsWindow : Window
         }
     }
 
+    private void OpenAiPlatform_Click(object sender, RoutedEventArgs e)
+    {
+        if (!OpenAiPlatform.TryOpen(((Button)sender).Tag as string))
+            ShowStatus("无法打开浏览器，请检查系统默认浏览器。", error: true);
+    }
+
     private async void Test_Click(object sender, RoutedEventArgs e)
     {
         if (_connectionTest != null || ReadEditor(needKey: true) is not { } settings)
@@ -416,9 +506,15 @@ public partial class ModelSettingsWindow : Window
         try
         {
             var request = new ChatMessage { IsUser = true, Text = "请用一个词回复：连接成功。" };
-            await _client.ReplyAsync(settings, [], request, _ => { }, cancellation.Token);
+            var usedPlan = false;
+            await _client.ReplyAsync(settings, [], request, _ => { }, cancellation.Token,
+                exchange: new ModelExchange(settings, "测试连接", call =>
+                {
+                    usedPlan = call.ChatGptPlan;
+                    _workspace.Usage.Record(call);
+                }, status => ShowStatus(status), _workspace.Usage.PriceFor(settings)));
             if (!cancellation.IsCancellationRequested)
-                ShowStatus("连接成功，模型已返回文本。");
+                ShowStatus(usedPlan ? "连接成功，已使用 ChatGPT 会员额度。" : "API 连接成功，模型已返回文本。");
         }
         catch (AssistantException error) { ShowStatus(error.Message, error: true); }
         catch (OperationCanceledException)
@@ -496,6 +592,7 @@ public partial class ModelSettingsWindow : Window
     {
         CancelCatalogLoad();
         _connectionTest?.Cancel();
+        _accountRequest?.Cancel();
         base.OnClosed(e);
     }
 }

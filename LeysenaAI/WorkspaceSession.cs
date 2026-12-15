@@ -7,17 +7,26 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
 using System.Windows.Media.Imaging;
 
 namespace LeysenaAI;
 
 internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
 {
-    private enum Page { Workbench, Tasks, Artifacts, Library, Schedules, Projects }
+    private enum Page { Workbench, Tasks, Artifacts, Library, Schedules, Projects, Usage, ToolSettings }
 
     private readonly WorkspaceStore _store;
-    private readonly ModelClient _model = new();
+    private readonly ModelClient _model;
+    internal ModelClient Client => _model;
+    internal ChatGptAccounts ChatGpt { get; }
+    internal ProxySettings Proxy => _store.Network.Settings;
+    public string ProxyLabel => Proxy.Label;
+
+    internal void SaveProxy(ProxySettings settings)
+    {
+        _store.SaveProxy(settings);
+        Notify(nameof(ProxyLabel));
+    }
     private readonly HashSet<Conversation> _unsaved = [];
     private Conversation _newConversation = new();
     private Conversation _current;
@@ -34,7 +43,16 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
     public WorkspaceSession(WorkspaceStore store)
     {
         _store = store;
+        ChatGpt = new ChatGptAccounts(store);
+        _model = new ModelClient(store.Network, ChatGpt);
+        Usage = new UsageLedger(store);
+        try { ToolServices = store.LoadToolServices(); }
+        catch (Exception e) when (WorkspaceStore.IsReadError(e))
+        {
+            Notice = "共享工具设置无法读取，已停用跨连接调用，请检查「工具与计价」。";
+        }
         Appearance = store.LoadAppearance();
+        ApprovalMode = store.LoadApprovalMode();
         _current = _newConversation;
         WatchDraft(_current);
 
@@ -45,6 +63,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             History.Add(conversation);
             foreach (var reply in conversation.Messages.Where(message => !message.IsUser))
             {
+                if (reply.PictureId is { } id && File.Exists(store.ImagePath(id)))
+                    reply.PicturePath = store.ImagePath(id);
                 if (reply.State == ReplyState.Running)
                 {
                     FinishInterrupted(reply, ReplyState.Canceled, "上次退出时生成尚未结束，可以重新运行。");
@@ -71,14 +91,17 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             if (unavailableKeys > 0)
                 Notice = $"有 {unavailableKeys} 个模型密钥需要在模型中心重新填写。";
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception error) when (WorkspaceStore.IsReadError(error))
         {
             Notice = "模型配置无法读取，请在模型中心检查连接。";
         }
 
         Library = new KnowledgeLibrary(store);
         LoadProjects();
-        Automation = new ScheduledTasks(store, ExecuteScheduledAsync, RecoverScheduledRun);
+        LoadConversationGroups();
+        Automation = new ScheduledTasks(store, ExecuteScheduledAsync, RecoverScheduledRun, BindScheduleTargets);
+        if (Proxy.Mode == ProxyMode.Unavailable)
+            Notice = "代理设置无法读取，已暂停联网。请打开「网络代理」重新设置。";
     }
 
     public ObservableCollection<Conversation> History { get; } = [];
@@ -86,6 +109,14 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
     public ObservableCollection<TaskEntry> Tasks { get; } = [];
     public KnowledgeLibrary Library { get; }
     public ScheduledTasks Automation { get; }
+    public UsageLedger Usage { get; }
+    public bool ShowUsage => _page == Page.Usage;
+    public void OpenUsage()
+    {
+        Usage.RefreshDate();
+        Usage.MoveMonth(0);
+        OpenPage(Page.Usage);
+    }
     public Appearance Appearance { get; private set; }
 
     public void SetAppearance(Appearance appearance)
@@ -124,7 +155,9 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         Page.Library => "资料库",
         Page.Schedules => "定时任务",
         Page.Projects => "项目",
-        _ => ShowWelcome ? ActiveProject?.Name ?? "工作台" : Current.Title
+        Page.Usage => "用量与预算",
+        Page.ToolSettings => "工具与计价",
+        _ => ShowWelcome ? ActiveProject?.Name ?? GroupDraftTitle ?? "工作台" : Current.Title
     };
     public string HistoryQuery
     {
@@ -133,12 +166,14 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         {
             if (!Set(ref _historyQuery, value))
                 return;
-            Notify(nameof(VisibleHistory));
-            Notify(nameof(HasVisibleHistory));
-            Notify(nameof(HistoryHeading));
-            Notify(nameof(HistoryEmptyText));
+            Notify(nameof(IsSearchingHistory));
+            NotifyVisibleHistory();
         }
     }
+    public bool IsSearchingHistory => !string.IsNullOrWhiteSpace(HistoryQuery);
+    public string HistoryHeading => IsSearchingHistory ? "搜索结果"
+        : ConversationGroups.Count > 0 ? HasActiveProject ? "项目未分组对话" : "未分组"
+        : HasActiveProject ? "项目对话" : "会话";
     public IEnumerable<Conversation> VisibleHistory
     {
         get
@@ -146,7 +181,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             var query = HistoryQuery.Trim();
             var active = ActiveProject?.Id;
             var filtered = query.Length == 0
-                ? History.Where(item => active.HasValue ? item.ProjectId == active : FindProject(item.ProjectId) == null)
+                ? History.Where(item => !_groupByConversation.ContainsKey(item.Id) &&
+                    (active.HasValue ? item.ProjectId == active : FindProject(item.ProjectId) == null))
                 : History.Where(item =>
                 item.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
                 item.Messages.Any(message => message.Text.Contains(query, StringComparison.OrdinalIgnoreCase)));
@@ -154,8 +190,17 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         }
     }
     public bool HasVisibleHistory => VisibleHistory.Any();
-    public string HistoryEmptyText => !string.IsNullOrWhiteSpace(HistoryQuery) ? "没有匹配的会话"
+    public string HistoryEmptyText => IsSearchingHistory ? "没有匹配的会话"
+        : ConversationGroups.Count > 0 ? "暂无未分组会话"
         : HasActiveProject ? "项目还没有对话" : "还没有独立对话";
+
+    private void NotifyVisibleHistory()
+    {
+        Notify(nameof(VisibleHistory));
+        Notify(nameof(HasVisibleHistory));
+        Notify(nameof(HistoryHeading));
+        Notify(nameof(HistoryEmptyText));
+    }
 
     public bool RenameConversation(Conversation conversation, string title)
     {
@@ -173,11 +218,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             return false;
         }
         Notify(nameof(PageTitle));
-        if (!string.IsNullOrWhiteSpace(HistoryQuery))
-        {
-            Notify(nameof(VisibleHistory));
-            Notify(nameof(HasVisibleHistory));
-        }
+        if (IsSearchingHistory)
+            NotifyVisibleHistory();
         return true;
     }
 
@@ -189,7 +231,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         conversation.IsPinned = !conversation.IsPinned;
         if (!Save(conversation))
             conversation.IsPinned = !conversation.IsPinned;
-        Notify(nameof(VisibleHistory));
+        NotifyVisibleHistory();
+        RefreshGroupedConversations(ConversationGroups);
         Notify(nameof(ProjectChats));
     }
 
@@ -215,13 +258,26 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
     public bool IsTaskMode => Current.DraftWorkflow.HasValue;
     public bool IsChatMode => !IsTaskMode;
     public string TemplateName => Current.DraftWorkflow is { } kind ? OfficeWorkflows.Get(kind).Title : "";
-    public bool IsIdle => _runningConversation == null && !_readingFiles;
+    public bool IsIdle => _runningConversation == null && !_readingFiles && !_voiceRunning;
+    private bool _voiceRunning;
+    internal void MarkVoiceRunning(bool active)
+    {
+        _voiceRunning = active;
+        RefreshBusy();
+    }
     public bool IsInputLocked => IsRunningHere || _readingFiles;
     public bool IsRunningHere => ReferenceEquals(Current, _runningConversation);
     public bool CanSend => IsRunningHere ? _runCancellation?.IsCancellationRequested == false
         : IsIdle && (!string.IsNullOrWhiteSpace(Current.Draft) || HasAttachments || HasImages);
     public string SendLabel => IsRunningHere ? "停止生成" : "发送";
-    public string Placeholder => IsTaskMode ? "描述要生成的文档，或粘贴素材…" : "发消息… @ 引用资料，/ 使用指令";
+    public string Placeholder => Current.DraftTool switch
+    {
+        ChatTool.Image => HasImages ? "描述需要怎样修改这张图片…" : "描述要创作的画面，或粘贴图片进行编辑…",
+        ChatTool.Search => "想在网上查什么？",
+        ChatTool.Analyze => "添加数据文件，或直接输入要计算的问题…",
+        ChatTool.Auto => "描述任务，模型可按需联网搜索或运行云端计算…",
+        _ => IsTaskMode ? "描述要生成的文档，或粘贴素材…" : "发消息… @ 引用资料，/ 使用指令"
+    };
     public string Notice { get => _notice; set => Set(ref _notice, value); }
 
     public void OpenHome() => OpenConversation(_newConversation);
@@ -250,6 +306,7 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         }
 
         _current.IsSelected = History.Contains(_current);
+        ExpandConversationGroup(GetConversationGroupId(_current));
         Notice = "";
         RefreshNavigation();
         RefreshModel();
@@ -260,6 +317,30 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
     public void OpenTasks() => OpenPage(Page.Tasks);
     public void OpenLibrary() => OpenPage(Page.Library);
     public void OpenSchedules() => OpenPage(Page.Schedules);
+
+    private string? ScheduleAttachmentIssue(ChatMessage? source, string prompt, List<Guid> ids)
+    {
+        if ((source?.Images.Count ?? Current.DraftImages.Count) > 0)
+            return "暂未创建定时任务。请先移除截图，或将截图内容整理成资料库文档。";
+        foreach (var file in source?.Attachments ?? (IEnumerable<TextAttachment>)Current.DraftAttachments)
+        {
+            var document = Library.Documents.FirstOrDefault(item => item.Name == file.Name && item.Text == file.Text);
+            if (document == null)
+                return $"暂未创建定时任务。请先把「{file.Name}」导入资料库，再发送定时指令。";
+            if (!ids.Contains(document.Id)) ids.Add(document.Id);
+        }
+        if (ids.Count > 0 && StockBriefing.Matches(prompt))
+            return "行情播报只使用指令中的行情来源，请移除引用资料再创建。";
+
+        long characters = prompt.Length;
+        foreach (var id in ids)
+        {
+            if (Library.Find(id) is not { } document)
+                return "先前引用的资料已移除。请回复「取消」，再选择资料重新创建。";
+            characters += document.Text.Length;
+        }
+        return TextAttachments.GetRequestLimitIssue(ids.Count, characters);
+    }
 
     public bool TryScheduleFromChat(bool requested = false, ChatMessage? source = null)
     {
@@ -272,6 +353,12 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         var cancel = pending != null && input.TrimEnd('。', '！', '!') is ("取消" or "取消定时" or "取消创建" or "算了");
         if (!create && (pending == null || (!cancel && !isTimingReply)))
             return false;
+        var tool = source?.Tool ?? conversation.DraftTool;
+        if (!cancel && tool is (ChatTool.Image or ChatTool.Analyze or ChatTool.Auto))
+        {
+            Notice = "定时任务支持文档与联网搜索，请先取消当前工具。";
+            return true;
+        }
         if (requested && !cancel && !isTimingReply)
             pending = null;
         if (!IsIdle || input.Length == 0)
@@ -284,20 +371,26 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         if (cancel)
         {
             conversation.PendingSchedule = null;
+            conversation.DraftTool = ChatTool.None;
             conversation.Draft = "";
             RecordScheduleMessage(submitted, new ChatMessage { Text = "已取消创建定时任务。", IsScheduleNote = true }, conversation.Title);
             return true;
         }
 
+        var ids = pending?.DocumentIds.ToList() ?? [];
+        if (ScheduleAttachmentIssue(source, pending?.Prompt ?? input, ids) is { } referenceIssue)
+        {
+            Notice = referenceIssue;
+            return true;
+        }
+
         if (pending == null)
         {
-            var references = (source?.Attachments ?? (IEnumerable<TextAttachment>)conversation.DraftAttachments).ToHashSet();
-            var ids = Library.Documents.Where(document => references.Contains(document.ToAttachment())).Select(document => document.Id).ToArray();
-            pending = new PendingScheduleDraft(input, null, source?.Workflow ?? conversation.DraftWorkflow ?? WorkflowKind.Document, ids);
+            pending = new PendingScheduleDraft(input, null, source?.Workflow ?? conversation.DraftWorkflow ?? WorkflowKind.Document, ids, tool == ChatTool.Search);
         }
         else
         {
-            pending = pending with { Timing = pending.Timing == null ? input : pending.Timing + "\n" + input };
+            pending = pending with { Timing = pending.Timing == null ? input : pending.Timing + "\n" + input, DocumentIds = ids };
         }
 
         var now = DateTimeOffset.Now;
@@ -307,13 +400,29 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         {
             conversation.PendingSchedule = pending;
             if (source == null)
+            {
                 conversation.Draft = "";
+                conversation.DraftAttachments.Clear();
+            }
             var question = draft == null ? issue : "这个时间已过。请告诉我新的执行时间。";
+            if (ids.Count > 0) question += $" 已保留 {ids.Count} 份引用资料。";
             RecordScheduleMessage(submitted, new ChatMessage { Text = question, IsScheduleNote = true }, "新建定时任务");
             return true;
         }
 
-        var model = Settings.IsValid ? Settings : ConfiguredModels.FirstOrDefault(item => item.IsAvailable);
+        var model = Settings is { IsValid: true } currentModel ? currentModel : null;
+        if (pending.WebSearch && WebPageReader.DeclinesBrowsing(pending.Prompt))
+        {
+            conversation.PendingSchedule = null;
+            Notice = "指令要求不联网，请取消联网搜索后再创建。";
+            return true;
+        }
+        ToolBinding? search = null;
+        if (pending.WebSearch && model != null && !StockBriefing.Matches(pending.Prompt))
+        {
+            try { search = BindSearch(model); }
+            catch (AssistantException e) { Notice = e.Message; return true; }
+        }
         if (model is not { IsAvailable: true } && !StockBriefing.Matches(pending.Prompt))
         {
             Notice = "请先在模型中心配置执行模型，再发送这条定时指令。";
@@ -324,8 +433,9 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         {
             ProjectId = ActiveProject?.Id,
             ModelId = model?.Id ?? Guid.Empty,
-            ModelSelection = model is { } selected && Settings.Id == selected.Id ? CurrentModelSelection : null,
+            ModelSelection = model != null ? CurrentModelSelection : null,
             Workflow = pending.Workflow,
+            WebSearch = search != null, SearchService = search,
             DocumentIds = pending.DocumentIds,
             NextRunAt = next
         };
@@ -337,11 +447,17 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
 
         conversation.PendingSchedule = null;
         if (source == null)
+        {
             conversation.Draft = "";
+            conversation.DraftAttachments.Clear();
+            conversation.DraftTool = ChatTool.None;
+        }
         RecordScheduleMessage(submitted, new ChatMessage
         {
             ScheduledJobId = job.Id,
-            Text = $"已保存定时任务「{job.Name}」。\n{job.RepeatLabel} · 首次运行 {next.Value.ToLocalTime():yyyy-MM-dd HH:mm}"
+            Text = $"已保存定时任务「{job.Name}」。\n{job.RepeatLabel} · 首次运行 {next.Value.ToLocalTime():yyyy-MM-dd HH:mm}" +
+                (ids.Count > 0 ? $" · 引用 {ids.Count} 份资料" : "") +
+                (search != null ? $" · 联网搜索 {search.Model}" + (ScheduledSearchNeedsApproval(job) ? "（当前权限下请手动执行）" : "") : "")
         }, job.Name, model?.Id, job.ModelSelection);
         return true;
     }
@@ -420,6 +536,7 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             return;
 
         var previousPrompt = Current.DraftWorkflow is { } previous ? OfficeWorkflows.Get(previous).Prompt : "";
+        if (kind != null && Current.DraftTool == ChatTool.Image) Current.DraftTool = ChatTool.None;
         var untouched = string.IsNullOrWhiteSpace(Current.Draft) || Current.Draft.Trim() == previousPrompt;
         Current.DraftWorkflow = kind;
         if (untouched)
@@ -451,6 +568,21 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         {
             foreach (var path in paths)
             {
+                if (Path.GetExtension(path).ToLowerInvariant() is ".jpg" or ".jpeg" or ".png")
+                {
+                    if (conversation.DraftImages.Count >= ImageAttachment.MaxPerTurn)
+                    {
+                        issues.Add($"每轮最多添加 {ImageAttachment.MaxPerTurn} 张图片。");
+                        continue;
+                    }
+                    try { conversation.DraftImages.Add(await ClipboardImage.FromFileAsync(path)); }
+                    catch (Exception error) when (error is IOException or InvalidDataException or FileFormatException or UnauthorizedAccessException or NotSupportedException or
+                        ArgumentException or InvalidOperationException or ExternalException)
+                    {
+                        issues.Add($"无法添加 {Path.GetFileName(path)}，请检查图片格式和大小。");
+                    }
+                    continue;
+                }
                 if (conversation.DraftAttachments.Count >= TextAttachments.MaxCount)
                 {
                     issues.Add($"每轮最多添加 {TextAttachments.MaxCount} 个文件。");
@@ -611,6 +743,7 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         {
             IsUser = true,
             Text = Current.Draft.Trim(),
+            Tool = Current.DraftTool,
             Workflow = Current.DraftWorkflow,
             Attachments = Current.DraftAttachments.ToArray(),
             Images = Current.DraftImages.ToArray()
@@ -621,6 +754,7 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             return;
 
         Current.Draft = "";
+        Current.DraftTool = ChatTool.None;
         Current.DraftAttachments.Clear();
         Current.DraftImages.Clear();
         await RunAsync(Current, request, settings);
@@ -639,7 +773,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         var original = conversation.Messages[index - 1];
         var request = new ChatMessage
         {
-            IsUser = true, Text = original.Text, Attachments = original.Attachments, Workflow = original.Workflow, Images = original.Images
+            IsUser = true, Text = original.Text, Attachments = original.Attachments, Workflow = original.Workflow, Images = original.Images,
+            Tool = original.Tool, SearchService = original.SearchService
         };
         var settings = Settings;
         if (ValidateRequest(request, settings))
@@ -667,6 +802,17 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             return "请先在输入框下方选择模型。";
         if (!settings.IsAvailable)
             return "请在模型中心填写所选模型的 API 密钥。";
+        try
+        {
+            var plan = PlanTools(settings, request.Tool, request.SearchService, request.Images.Count > 0);
+            if (request.Tool == ChatTool.Image && plan.Steps[0].Service.ImageIssue(request.Images.Count) is { } issue)
+                return issue;
+        }
+        catch (AssistantException e) { return e.Message; }
+        if (request.Tool == ChatTool.Image && (request.Text.Length == 0 || request.Attachments.Count != 0 || request.Workflow != null))
+            return "请描述画面或修改要求。绘图只接受文字和图片，请移除文档附件。";
+        if (request.Tool is ChatTool.Search or ChatTool.Auto && WebPageReader.DeclinesBrowsing(request.Text))
+            return "指令要求不联网，请先取消联网工具或修改指令。";
         if (request.Images.Count > ImageAttachment.MaxPerTurn || request.Images.Any(image => !image.IsValid))
             return $"每轮最多添加 {ImageAttachment.MaxPerTurn} 张可读取的截图。";
         if (request.Workflow is { } kind && request.Images.Count == 0 &&
@@ -677,12 +823,37 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             request.Text.Length + request.Attachments.Sum(file => (long)file.Text.Length));
     }
 
+    // Capture a legacy plan once. A later profile edit must never rebind an existing plan.
+    private ScheduledJob BindScheduleTargets(ScheduledJob job)
+    {
+        if (StockBriefing.Matches(job.Prompt) || job.ExecutionEndpoint != null && job.ModelSelection != null &&
+            (!job.WebSearch || job.SearchService != null))
+            return job;
+        var model = ResolveModel(job.ModelId, job.ModelSelection);
+        if (!model.IsValid || job.ModelSelection != null && !ModelSettings.IsModelName(job.ModelSelection.Model))
+            return job;
+        var endpoint = ToolBinding.Fingerprint(model);
+        if (job.ExecutionEndpoint != null && job.ExecutionEndpoint != endpoint)
+            return job;
+        return job with
+        {
+            ExecutionEndpoint = endpoint,
+            ModelSelection = job.ModelSelection ?? new ModelSelection(model.Model, model.ServiceTier, model.ReasoningEffort),
+            SearchService = job.WebSearch ? job.SearchService ?? ToolBinding.For(model) : null
+        };
+    }
+
     private async Task<ScheduledRun> ExecuteScheduledAsync(ScheduledJob job, ScheduledRun run)
     {
         if (StockBriefing.Matches(job.Prompt))
             return await ExecuteStockBriefingAsync(job, run);
 
         var settings = ResolveModel(job.ModelId, job.ModelSelection);
+        if (!settings.IsValid || job.ExecutionEndpoint != ToolBinding.Fingerprint(settings) ||
+            !ModelSettings.IsModelName(job.ModelSelection?.Model) || job.WebSearch && job.SearchService == null)
+            return run with { State = ReplyState.Failed, Notice = "任务执行连接已移除或地址已更改，请编辑任务并核对执行模型。" };
+        if (job.ProjectId.HasValue && FindProject(job.ProjectId) == null)
+            return run with { State = ReplyState.Failed, Notice = "关联项目已移除或无法读取，请检查项目设置。" };
         var references = new List<TextAttachment>();
         foreach (var documentId in job.DocumentIds)
         {
@@ -692,7 +863,11 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             references.Add(document.ToAttachment());
         }
 
-        var request = new ChatMessage { IsUser = true, Text = job.Prompt, Workflow = job.Workflow, Attachments = references };
+        if (!run.Manual && ScheduledSearchNeedsApproval(job))
+            return run with { State = ReplyState.Skipped, Notice = "联网搜索需要批准，请点击「立即执行」确认本次联网。" };
+        var request = new ChatMessage { IsUser = true, Text = job.Prompt, Workflow = job.Workflow, Attachments = references,
+            Tool = job.WebSearch ? ChatTool.Search : ChatTool.None,
+            SearchService = job.WebSearch ? job.SearchService : null };
         var issue = RequestIssue(request, settings, job.ProjectId);
         if (issue != null)
             return run with { State = ReplyState.Failed, Notice = issue };
@@ -707,7 +882,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
 
     private async Task<ScheduledRun> ExecuteStockBriefingAsync(ScheduledJob job, ScheduledRun run)
     {
-        var output = await StockBriefing.RunAsync(job.Prompt, run.StartedAt, _store);
+        var output = await StockBriefing.RunAsync(job.Prompt, run.StartedAt, _store,
+            allowNetwork: run.Manual || !RequiresApproval(reason: null));
         var completed = run with { State = output.State, Notice = output.Notice };
         if (output.State == ReplyState.Skipped)
             return completed;
@@ -746,6 +922,7 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
     private async Task<ChatMessage> RunAsync(Conversation conversation, ChatMessage request, ModelSettings settings,
         ScheduledRun? schedule = null, int? historyEnd = null, CodeTurn? code = null)
     {
+        var plan = PlanTools(settings, request.Tool, request.SearchService, request.Images.Count > 0);
         using var cancellation = new CancellationTokenSource();
         _runningConversation = conversation;
         _runCancellation = cancellation;
@@ -762,7 +939,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         var workflow = request.Workflow is { } kind ? OfficeWorkflows.Get(kind) : null;
         var reply = new ChatMessage
         {
-            ModelLabel = settings.Model,
+            ModelLabel = request.Tool == ChatTool.Image ? plan.Steps[0].Service.Model : settings.Model,
+            Tool = request.Tool,
             IsCodeSuggestion = code != null,
             CodeMode = code?.Mode ?? CodeRequestMode.Chat,
             ScheduledRunId = schedule?.Id,
@@ -808,32 +986,66 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
                 reply.Notice = "正在生成文档…";
             }
 
-            var input = code == null ? null : await PrepareCodeInputAsync(code, request, settings, history, reply, cancellation.Token);
-            var modelRequest = input == null ? request : new ChatMessage
+            if (request.Tool != ChatTool.None && schedule == null &&
+                !await ConfirmToolAsync(conversation, request, settings, plan, reply, cancellation.Token))
             {
-                IsUser = true, Text = request.Text,
-                Images = request.Images,
-                Attachments = input.Files.Select(file => new TextAttachment(file.Path, file.Text)).Concat(request.Attachments).ToArray()
-            };
-            var codeInstructions = code?.Mode == CodeRequestMode.Inspect ? CodeProposal.InspectInstructions : CodeProposal.Instructions;
-            var text = await _model.ReplyAsync(settings, history, modelRequest, AddDelta, cancellation.Token, schedule?.StartedAt,
-                code == null ? null : codeInstructions, ProjectContextFor(conversation, request));
+                FinishInterrupted(reply, ReplyState.Canceled, "已取消本次工具调用。");
+                return reply;
+            }
+            if (request.Tool == ChatTool.Image)
+            {
+                await GenerateImageAsync(request, plan.Steps[0].Service, reply, cancellation.Token);
+                return reply;
+            }
+            var pages = schedule == null && request.Tool == ChatTool.None
+                ? await PrepareWebSourcesAsync(request, reply, cancellation.Token) : [];
+            if (pages == null)
+            {
+                FinishInterrupted(reply, ReplyState.Canceled, "已取消网页读取。");
+                return reply;
+            }
 
+            var input = code == null ? null : await PrepareCodeInputAsync(code, request, settings, history, reply, cancellation.Token);
+            var modelRequest = request;
+            if (input != null || pages.Length > 0)
+            {
+                var sources = input?.Files.Select(file => new TextAttachment(file.Path, file.Text)) ?? [];
+                var attachments = sources.Concat(request.Attachments).Concat(pages).ToArray();
+                if (pages.Length > 0 && request.Text.Length + attachments.Sum(file => (long)file.Text.Length) > TextAttachments.MaxRequestCharacters)
+                    throw new AssistantException("本轮网页和资料合计过长，请减少引用后重试。");
+                modelRequest = new ChatMessage
+                {
+                    IsUser = true, Text = request.Text, Workflow = request.Workflow, Images = request.Images, Attachments = attachments, Tool = request.Tool
+                };
+            }
+            var codeInstructions = code?.Mode == CodeRequestMode.Inspect ? CodeProposal.InspectInstructions : CodeProposal.Instructions;
+            var activity = schedule != null ? "定时任务" : code != null ? "项目代码" :
+                request.Tool != ChatTool.None ? request.Tool.Label() : workflow != null ? "生成文档" : "聊天";
+            var (text, toolStatus) = await RunWithToolsAsync(settings, history, modelRequest, reply, plan, AddDelta,
+                schedule?.StartedAt, code == null ? null : codeInstructions, ProjectContextFor(conversation, request),
+                pages.Length > 0, activity, cancellation.Token);
             cancellation.Token.ThrowIfCancellationRequested();
             if (code is { Mode: not CodeRequestMode.Inspect } && input != null)
-                await ApplyCodeResponseAsync(code, input, text, reply, cancellation.Token);
+                await ApplyCodeResponseAsync(code, input, text, reply, pages.Length > 0, cancellation.Token);
             else
             {
                 reply.Text = text;
-                reply.Notice = "";
+                reply.Notice = pages.Length > 0 ? $"已读取 {pages.Length} 个网页。" : toolStatus;
             }
             if (workflow != null)
             {
                 reply.Steps[1].State = StepState.Complete;
                 reply.Steps[2].State = StepState.Running;
                 reply.Notice = "正在保存文档…";
+                if (reply.Sources.Count > 0)
+                {
+                    var sources = reply.Sources.Where(source => !text.Contains(source.Url, StringComparison.Ordinal)).ToArray();
+                    if (sources.Length > 0)
+                        reply.Text = text += "\n\n## 参考来源\n\n" + string.Join("\n", sources.Select(source => $"- [{source.Host}]({source.Url})"));
+                }
                 reply.Artifact = await _store.SaveArtifactAsync(workflow.FileName, text, cancellation.Token);
                 reply.Steps[2].State = StepState.Complete;
+                reply.Notice = toolStatus;
             }
 
             if (reply.State == ReplyState.Running)
@@ -845,6 +1057,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         }
         catch (AssistantException error)
         {
+            reply.IsOpenAiCreditIssue = error.IsOpenAiCreditIssue;
+            reply.IsPlanError = error.IsPlanError;
             FinishInterrupted(reply, ReplyState.Failed, error.Message);
         }
         catch (InvalidDataException error) when (code != null)
@@ -863,11 +1077,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             _runningConversation = null;
             _runCancellation = null;
             Save(conversation);
-            if (!string.IsNullOrWhiteSpace(HistoryQuery))
-            {
-                Notify(nameof(VisibleHistory));
-                Notify(nameof(HasVisibleHistory));
-            }
+            if (IsSearchingHistory)
+                NotifyVisibleHistory();
             RefreshBusy();
         }
 
@@ -927,14 +1138,16 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         conversation.UpdatedAt = DateTimeOffset.Now;
         var index = History.IndexOf(conversation);
         if (index < 0)
+        {
             History.Insert(0, conversation);
+            AssignGroupDraft(conversation);
+        }
         else if (index > 0)
             History.Move(index, 0);
 
         Notify(nameof(HasHistory));
-        Notify(nameof(VisibleHistory));
-        Notify(nameof(HasVisibleHistory));
-        Notify(nameof(HistoryEmptyText));
+        NotifyVisibleHistory();
+        RefreshGroupedConversations(ConversationGroups);
         Notify(nameof(ProjectChats));
     }
 
@@ -988,7 +1201,7 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
 
     private void OnDraftChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(Conversation.Draft) or nameof(Conversation.DraftWorkflow))
+        if (e.PropertyName is nameof(Conversation.Draft) or nameof(Conversation.DraftWorkflow) or nameof(Conversation.DraftTool))
             RefreshDraft();
     }
 
@@ -999,6 +1212,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         Notify(nameof(IsTaskMode));
         Notify(nameof(IsChatMode));
         Notify(nameof(TemplateName));
+        Notify(nameof(HasTool));
+        Notify(nameof(ActiveToolLabel));
         Notify(nameof(HasAttachments));
         Notify(nameof(HasImages));
         Notify(nameof(Placeholder));
@@ -1017,6 +1232,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
     private void RefreshNavigation()
     {
         Notify(nameof(ShowTasks));
+        Notify(nameof(ShowUsage));
+        Notify(nameof(ShowToolSettings));
         Notify(nameof(ShowArtifacts));
         Notify(nameof(ShowLibrary));
         Notify(nameof(ShowSchedules));
@@ -1029,6 +1246,7 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
     private void RefreshModel()
     {
         Notify(nameof(Settings));
+        Notify(nameof(ActiveToolLabel));
         Notify(nameof(NeedsModel));
     }
 

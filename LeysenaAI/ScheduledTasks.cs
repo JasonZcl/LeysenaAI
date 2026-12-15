@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.IO;
-using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace LeysenaAI;
@@ -24,6 +23,12 @@ public sealed record ScheduledJob
     public TimeOnly Time { get; init; } = new(9, 0);
     public IReadOnlyList<Guid> DocumentIds { get; init; } = [];
     public bool Enabled { get; init; } = true;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool WebSearch { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ToolBinding? SearchService { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ExecutionEndpoint { get; init; }
     public DateTimeOffset? NextRunAt { get; init; }
 
     [JsonIgnore]
@@ -114,6 +119,20 @@ public sealed record ScheduledRun(Guid Id, Guid JobId, string JobName, DateTimeO
 internal sealed record AutomationData(IReadOnlyList<ScheduledJob> Jobs, IReadOnlyList<ScheduledRun> Runs)
 {
     public static AutomationData Empty { get; } = new([], []);
+
+    internal bool IsValid()
+    {
+        var jobIds = new HashSet<Guid>();
+        var runIds = new HashSet<Guid>();
+        return Jobs != null && Runs != null &&
+            Jobs.All(job => job != null && job.Id != Guid.Empty && jobIds.Add(job.Id) &&
+                !string.IsNullOrWhiteSpace(job.Name) && !string.IsNullOrWhiteSpace(job.Prompt) &&
+                Enum.IsDefined(job.Frequency) && Enum.IsDefined(job.Workflow) &&
+                (job.Frequency != ScheduleFrequency.Interval || job.IntervalMinutes > 0) &&
+                job.DocumentIds is { Count: <= TextAttachments.MaxCount }) &&
+            Runs.All(run => run != null && run.Id != Guid.Empty && runIds.Add(run.Id) &&
+                run.JobName != null && run.Notice != null && Enum.IsDefined(run.State));
+    }
 }
 
 internal static class ScheduleTime
@@ -177,32 +196,26 @@ internal sealed class ScheduledTasks : ObservableModel
 {
     private readonly WorkspaceStore _store;
     private readonly Func<ScheduledJob, ScheduledRun, Task<ScheduledRun>> _execute;
+    private readonly Func<ScheduledJob, ScheduledJob> _bindTargets;
     private AutomationData _data = AutomationData.Empty;
     private bool _isExecuting;
     private string _notice = "";
 
     public ScheduledTasks(WorkspaceStore store, Func<ScheduledJob, ScheduledRun, Task<ScheduledRun>> execute,
-        Func<ScheduledRun, ScheduledRun> recover)
+        Func<ScheduledRun, ScheduledRun> recover, Func<ScheduledJob, ScheduledJob> bindTargets)
     {
         _store = store;
         _execute = execute;
+        _bindTargets = bindTargets;
         try
         {
-            var loaded = _store.LoadAutomation();
-            if (loaded.Jobs == null || loaded.Runs == null ||
-                loaded.Jobs.Any(job => job == null || job.Id == Guid.Empty || string.IsNullOrWhiteSpace(job.Name) ||
-                    string.IsNullOrWhiteSpace(job.Prompt) || !Enum.IsDefined(job.Frequency) || !Enum.IsDefined(job.Workflow) ||
-                    (job.Frequency == ScheduleFrequency.Interval && job.IntervalMinutes <= 0) ||
-                    job.DocumentIds == null || job.DocumentIds.Count > TextAttachments.MaxCount) ||
-                loaded.Runs.Any(run => run == null || run.Id == Guid.Empty))
-                throw new InvalidDataException();
-
-            _data = loaded;
-            if (loaded.Runs.Any(run => run.State == ReplyState.Running))
-                Commit(loaded with { Runs = loaded.Runs.Select(run => run.State == ReplyState.Running ? recover(run) : run).ToArray() },
-                    preserveInMemory: true);
+            _data = _store.LoadAutomation();
+            var jobs = _data.Jobs.Select(_bindTargets).ToArray();
+            if (!jobs.SequenceEqual(_data.Jobs) || _data.Runs.Any(run => run.State == ReplyState.Running))
+                Commit(new AutomationData(jobs, _data.Runs.Select(run =>
+                    run.State == ReplyState.Running ? recover(run) : run).ToArray()), preserveInMemory: true);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception error) when (WorkspaceStore.IsReadError(error))
         {
             Notice = "无法读取定时任务，原计划文件已保留。";
         }
@@ -230,6 +243,12 @@ internal sealed class ScheduledTasks : ObservableModel
 
     public bool SaveJob(ScheduledJob job)
     {
+        job = _bindTargets(job);
+        if (!StockBriefing.Matches(job.Prompt) && (job.ExecutionEndpoint == null || job.ModelSelection == null))
+        {
+            Notice = "请重新选择定时任务的执行模型。";
+            return false;
+        }
         var others = _data.Jobs.Where(existing => existing.Id != job.Id);
         if (!Commit(_data with { Jobs = others.Prepend(job).ToArray() }))
             return false;
@@ -290,7 +309,8 @@ internal sealed class ScheduledTasks : ObservableModel
     }
 
     public Task RunNowAsync(ScheduledJob job) =>
-        IsExecuting ? Task.CompletedTask : RunAsync(job, DateTimeOffset.UtcNow, manual: true);
+        !IsExecuting && Jobs.FirstOrDefault(item => item.Id == job.Id) is { } current
+            ? RunAsync(current, DateTimeOffset.UtcNow, manual: true) : Task.CompletedTask;
 
     private async Task RunAsync(ScheduledJob job, DateTimeOffset now, bool manual)
     {

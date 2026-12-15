@@ -1,14 +1,19 @@
 {
   "version": 2,
-  "dgSpecHash": "qnrBnxEGbjI=",
+  "dgSpecHash": "JGyXntnH4sM=",
   "success": true,
-  "projectFilePath": "/Volumes/Jason/Me/Git/LeysenaAI/LeysenaAI/LeysenaAI.csproj",
+  "projectFilePath": "E:\\Jason\\MyGit\\LeysenaAI\\LeysenaAI\\LeysenaAI.csproj",
   "expectedPackageFiles": [
-    "/Users/zhaoconglin/.nuget/packages/documentformat.openxml/3.5.1/documentformat.openxml.3.5.1.nupkg.sha512",
-    "/Users/zhaoconglin/.nuget/packages/documentformat.openxml.framework/3.5.1/documentformat.openxml.framework.3.5.1.nupkg.sha512",
-    "/Users/zhaoconglin/.nuget/packages/pdfpig/0.1.16/pdfpig.0.1.16.nupkg.sha512",
-    "/Users/zhaoconglin/.nuget/packages/system.io.packaging/10.0.2/system.io.packaging.10.0.2.nupkg.sha512",
-    "/Users/zhaoconglin/.nuget/packages/microsoft.windowsdesktop.app.ref/11.0.0/microsoft.windowsdesktop.app.ref.11.0.0.nupkg.sha512"
+    "C:\\Users\\adm\\.nuget\\packages\\documentformat.openxml\\3.5.1\\documentformat.openxml.3.5.1.nupkg.sha512",
+    "C:\\Users\\adm\\.nuget\\packages\\documentformat.openxml.framework\\3.5.1\\documentformat.openxml.framework.3.5.1.nupkg.sha512",
+    "C:\\Users\\adm\\.nuget\\packages\\microsoft.bcl.cryptography\\11.0.1\\microsoft.bcl.cryptography.11.0.1.nupkg.sha512",
+    "C:\\Users\\adm\\.nuget\\packages\\microsoft.identitymodel.abstractions\\8.23.0\\microsoft.identitymodel.abstractions.8.23.0.nupkg.sha512",
+    "C:\\Users\\adm\\.nuget\\packages\\microsoft.identitymodel.jsonwebtokens\\8.23.0\\microsoft.identitymodel.jsonwebtokens.8.23.0.nupkg.sha512",
+    "C:\\Users\\adm\\.nuget\\packages\\microsoft.identitymodel.logging\\8.23.0\\microsoft.identitymodel.logging.8.23.0.nupkg.sha512",
+    "C:\\Users\\adm\\.nuget\\packages\\microsoft.identitymodel.tokens\\8.23.0\\microsoft.identitymodel.tokens.8.23.0.nupkg.sha512",
+    "C:\\Users\\adm\\.nuget\\packages\\naudio.core\\2.2.1\\naudio.core.2.2.1.nupkg.sha512",
+    "C:\\Users\\adm\\.nuget\\packages\\naudio.winmm\\2.2.1\\naudio.winmm.2.2.1.nupkg.sha512",
+    "C:\\Users\\adm\\.nuget\\packages\\pdfpig\\0.1.16\\pdfpig.0.1.16.nupkg.sha512"
   ],
   "logs": []
 }

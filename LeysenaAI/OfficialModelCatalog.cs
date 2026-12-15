@@ -43,8 +43,8 @@ internal static class OfficialModelCatalog
             "https://platform.kimi.com/docs/pricing/chat.md",
             """`(?<id>kimi-k[0-9][a-z0-9.-]*)`"""),
         ["hunyuan"] = new(
-            "https://cloud.tencent.com/document/product/1823/130051",
-            "https://www-sg.tencentcloud.com/ind/document/product/1300/78934",
+            "https://cloud.tencent.com/document/product/1823/130079",
+            "https://cloud.tencent.com/document/product/1823/130079",
             """\b(?<id>hy[0-9]+(?:-(?:preview|flash|pro|turbo))?|hunyuan-(?:turbos|turbo|standard|lite)-latest)\b(?![.-])""",
             Exclude: ["-image"]),
         ["glm"] = new(
@@ -60,7 +60,7 @@ internal static class OfficialModelCatalog
         ["minimax"] = new(
             "https://platform.minimax.cn/docs/api-reference/text-openai-api",
             "https://platform.minimax.cn/docs/api-reference/text-openai-api.md",
-            """^\|\s*(?<id>MiniMax-M[0-9][A-Za-z0-9.-]*)\s*\|"""),
+            """(?:^\|\s*|<td>\s*)(?<id>MiniMax-M[0-9][A-Za-z0-9.-]*)\s*(?:\||</td>)"""),
         ["siliconflow"] = new(
             "https://cloud.siliconflow.cn/models",
             "https://docs.siliconflow.cn/docs/userguide/capabilities/text-generation",
@@ -77,31 +77,44 @@ internal static class OfficialModelCatalog
             """\b(?<id>mistral-(?:large|medium|small)-latest)\b""")
     };
 
-    private static readonly HttpClient DocumentationHttp = new(new HttpClientHandler
-    {
-        UseCookies = false,
-        AllowAutoRedirect = true,
-        MaxAutomaticRedirections = 5,
-        AutomaticDecompression = DecompressionMethods.All
-    })
-    {
-        Timeout = TimeSpan.FromSeconds(16),
-        MaxResponseContentBufferSize = 4 * 1024 * 1024
-    };
-
     public static OfficialModelSource? Find(string presetId) => Sources.GetValueOrDefault(presetId);
 
-    public static async Task<IReadOnlyList<string>> FetchAsync(OfficialModelSource source, CancellationToken token)
+    // Only built-in endpoints can fall back to public docs. Neither endpoint nor credentials go to the public feed.
+    internal static async Task<(IReadOnlyList<string> Models, bool IsPublic)> ForConnectionAsync(ModelClient client, ModelSettings profile,
+        Uri address, CancellationToken token)
+    {
+        if (profile.UsePlanFirst)
+        {
+            if (client.ChatGpt == null) throw new AssistantException("请在模型中心登录 ChatGPT。");
+            var available = await client.ChatGpt.ModelsAsync(profile.ChatGptAccountId, token);
+            return (available.Select(item => item.Id).ToArray(), false);
+        }
+        var preset = ModelPresets.Match(profile);
+        var source = preset == null ? null : Find(preset.Id);
+        try
+        {
+            var catalog = await client.ListGatewayModelsAsync(profile.Provider, address, profile.ResolveKey(), token);
+            if (catalog.Models.Count != 0 || source == null) return (catalog.Models, false);
+        }
+        catch (AssistantException error) when (source != null && error.StatusCode is not (HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests))
+        {
+            token.ThrowIfCancellationRequested();
+        }
+        return (await FetchAsync(client, source!, token), true);
+    }
+
+    public static async Task<IReadOnlyList<string>> FetchAsync(ModelClient client, OfficialModelSource source, CancellationToken token)
     {
         if (source.Pattern == null)
-            return await ModelClient.ListPublicModelsAsync(ModelProvider.Compatible, new Uri(source.Feed), token).ConfigureAwait(false);
+            return await client.ListPublicModelsAsync(ModelProvider.Compatible, new Uri(source.Feed), token).ConfigureAwait(false);
 
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, source.Feed);
             request.Headers.UserAgent.ParseAdd("LeysenaAI/1.0");
             request.Headers.Accept.ParseAdd("text/markdown, text/html;q=0.9, text/plain;q=0.8");
-            using var response = await DocumentationHttp.SendAsync(request, token).ConfigureAwait(false);
+            using var lease = client.Network.Open();
+            using var response = await lease.Http.Documentation.SendAsync(request, token).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
             var document = await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
             return ReadDocument(source, document);

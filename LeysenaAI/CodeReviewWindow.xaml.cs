@@ -9,6 +9,7 @@ public partial class CodeReviewWindow : Window
 {
     private readonly CodeProject _project;
     private readonly HashSet<string> _applied;
+    private bool _readOnly;
     private bool _writing;
     private bool _closeAfterWriting;
 
@@ -58,9 +59,15 @@ public partial class CodeReviewWindow : Window
     private async void Apply_Click(object sender, RoutedEventArgs e) => await WriteAsync(undo: false);
     private async void Undo_Click(object sender, RoutedEventArgs e) => await WriteAsync(undo: true);
 
+    internal void MakeReadOnly()
+    {
+        _readOnly = true;
+        ApplyButton.Visibility = UndoButton.Visibility = Visibility.Collapsed;
+    }
+
     private async Task WriteAsync(bool undo)
     {
-        if (_writing || ChangesBox.SelectedItem is not CodeFileChange change || _applied.Contains(change.Source.Path) != undo)
+        if (_readOnly || _writing || ChangesBox.SelectedItem is not CodeFileChange change || _applied.Contains(change.Source.Path) != undo)
             return;
         _writing = true;
         RefreshButtons(change);

@@ -158,14 +158,14 @@
                 </Button>
                 <StackPanel x:Name="PerformancePanel">
                     <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="3,6,3,3" />
-                    <Button Style="{StaticResource PickerAction}" Click="Speed_Click">
+                    <Button x:Name="SpeedAction" Style="{StaticResource PickerAction}" Click="Speed_Click">
                         <DockPanel>
                             <ContentControl DockPanel.Dock="Right" Style="{StaticResource Icon}" Content="{StaticResource IconChevron}" Width="13" Height="13" />
                             <TextBlock x:Name="SpeedValue" DockPanel.Dock="Right" Foreground="{DynamicResource MutedBrush}" Margin="3,0,6,0" />
                             <TextBlock Text="速度" />
                         </DockPanel>
                     </Button>
-                    <Button Style="{StaticResource PickerAction}" Click="Effort_Click">
+                    <Button x:Name="EffortAction" Style="{StaticResource PickerAction}" Click="Effort_Click">
                         <DockPanel>
                             <ContentControl DockPanel.Dock="Right" Style="{StaticResource Icon}" Content="{StaticResource IconChevron}" Width="13" Height="13" />
                             <TextBlock x:Name="EffortValue" DockPanel.Dock="Right" Foreground="{DynamicResource MutedBrush}" Margin="3,0,6,0" />

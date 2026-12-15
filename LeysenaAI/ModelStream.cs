@@ -13,7 +13,7 @@ internal static class ModelStream
     private readonly record struct Chunk(string? Text = null, bool Complete = false, bool Refusal = false);
 
     public static async Task<string> ReadJsonAsync(Stream stream, ModelProvider provider, bool artifact,
-        Action<string> update, CancellationToken cancellationToken, string key)
+        Action<string> update, CancellationToken cancellationToken, string key, ModelExchange? exchange = null, bool officialOpenAI = false)
     {
         using var buffer = new MemoryStream();
         var bytes = new byte[8192];
@@ -25,7 +25,8 @@ internal static class ModelStream
         }
         using var json = JsonDocument.Parse(buffer.GetBuffer().AsMemory(0, (int)buffer.Length));
         var root = json.RootElement;
-        RequireResult(root, key);
+        RequireResult(root, key, officialOpenAI);
+        exchange?.Observe(root);
         var chunk = provider switch
         {
             ModelProvider.OpenAI => ReadResponseDocument(root),
@@ -41,13 +42,17 @@ internal static class ModelStream
     }
 
     public static async Task<string> ReadAsync(Stream stream, ModelProvider provider, bool artifact,
-        Action<string> update, CancellationToken cancellationToken, string key)
+        Action<string> update, CancellationToken cancellationToken, string key, ModelExchange? exchange = null, bool officialOpenAI = false,
+        Action? started = null)
     {
         var result = new StringBuilder();
         var complete = false;
         var refusal = false;
-        await foreach (var data in ReadEventsAsync(stream, cancellationToken))
+        using var readToken = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        await using var events = ReadEventsAsync(stream, readToken.Token).GetAsyncEnumerator();
+        while (await events.MoveNextAsync())
         {
+            var data = events.Current;
             if (data == "[DONE]")
             {
                 complete |= provider == ModelProvider.Compatible;
@@ -56,7 +61,9 @@ internal static class ModelStream
 
             using var json = JsonDocument.Parse(data);
             var root = json.RootElement;
-            RequireResult(root, key);
+            RequireResult(root, key, officialOpenAI);
+            if (Text(root, "type") is not ("response.created" or "response.in_progress")) started?.Invoke();
+            exchange?.Observe(root);
 
             var chunk = provider switch
             {
@@ -77,6 +84,30 @@ internal static class ModelStream
             if (chunk.Complete)
             {
                 complete = true;
+                // Chat Completions may send usage in a final choices: [] chunk after finish_reason.
+                if (provider == ModelProvider.Compatible && exchange is { HasUsage: false })
+                {
+                    readToken.CancelAfter(TimeSpan.FromSeconds(1));
+                    try
+                    {
+                        for (var i = 0; i < 4 && !exchange.HasUsage && await events.MoveNextAsync() && events.Current != "[DONE]"; i++)
+                        {
+                            using var tail = JsonDocument.Parse(events.Current);
+                            exchange.Observe(tail.RootElement);
+                        }
+                    }
+                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
+                    catch (Exception e) when (e is JsonException or IOException) { }
+                }
+                if (provider == ModelProvider.OpenAI && result.Length == 0 &&
+                    ReadResponseDocument(Property(root, "response")) is { Text.Length: > 0 } final)
+                {
+                    if (final.Text.Length > ReplyLimit)
+                        throw new AssistantException("回复超过工作台可显示的长度，请缩小任务范围。");
+                    refusal |= final.Refusal;
+                    result.Append(final.Text);
+                    update(final.Text);
+                }
                 break;
             }
         }
@@ -89,13 +120,16 @@ internal static class ModelStream
         return ReplyText(result.ToString());
     }
 
-    private static void RequireResult(JsonElement root, string key)
+    private static void RequireResult(JsonElement root, string key, bool officialOpenAI)
     {
         if (root.ValueKind != JsonValueKind.Object)
             throw new JsonException();
+        if (Text(root, "type") == "response.failed" && Property(root, "response") is { ValueKind: JsonValueKind.Object } failed &&
+            Property(failed, "error").ValueKind is JsonValueKind.Object or JsonValueKind.String)
+            root = failed;
         if (Property(root, "error").ValueKind is JsonValueKind.Object or JsonValueKind.String || Text(root, "type") == "error")
-            throw new AssistantException(ModelClient.ServiceErrorDetails(root, key) ??
-                "模型服务报告请求失败，请检查模型配置或稍后重试。");
+            throw ModelClient.ServiceError(root, key, officialOpenAI) ??
+                new AssistantException("模型服务报告请求失败，请检查模型配置或稍后重试。");
     }
 
     private static string ReplyText(string? value)
@@ -212,9 +246,9 @@ internal static class ModelStream
     private static async IAsyncEnumerable<string> ReadEventsAsync(Stream stream,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        using var reader = new StreamReader(stream, Encoding.UTF8);
+        using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
         var data = new StringBuilder();
-        while (await reader.ReadLineAsync(cancellationToken) is { } line)
+        await foreach (var line in ReadLinesAsync(reader, cancellationToken))
         {
             if (line.StartsWith("data:", StringComparison.Ordinal))
             {
@@ -232,6 +266,35 @@ internal static class ModelStream
         }
         if (data.Length > 0 && data.ToString().Trim() is { Length: > 0 } finalPacket)
             yield return finalPacket;
+    }
+
+    // A gateway may not send a newline. Limit the growing line before allocating the whole string.
+    private static async IAsyncEnumerable<string> ReadLinesAsync(TextReader reader,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        var buffer = new char[8192];
+        var line = new StringBuilder();
+        var afterCr = false;
+        while (await reader.ReadAsync(buffer.AsMemory(), token) is var count && count > 0)
+        {
+            var offset = 0;
+            while (offset < count)
+            {
+                if (afterCr && buffer[offset] == '\n') offset++;
+                afterCr = false;
+                var end = buffer.AsSpan(offset, count - offset).IndexOfAny('\r', '\n');
+                var length = end < 0 ? count - offset : end;
+                if (line.Length + length > EventLimit)
+                    throw new AssistantException("模型返回的数据块超过可读取的大小。");
+                line.Append(buffer, offset, length);
+                if (end < 0) break;
+                offset += length;
+                afterCr = buffer[offset++] == '\r';
+                yield return line.ToString();
+                line.Clear();
+            }
+        }
+        if (line.Length > 0) yield return line.ToString();
     }
 
     private static AssistantException LengthLimit() => new("回复达到模型的长度限制，请缩短输入或重试。");

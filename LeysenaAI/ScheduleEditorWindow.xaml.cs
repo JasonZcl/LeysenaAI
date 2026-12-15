@@ -10,11 +10,35 @@ public partial class ScheduleEditorWindow : Window
     private readonly Guid _jobId;
     private readonly ModelSettings? _selectedVariant;
     private readonly ModelSelection? _selection;
+    private readonly Guid? _projectId;
+    private readonly bool _missingProject;
+    private ToolBinding? _search;
+
+    private void UpdateSearch()
+    {
+        ExecutionHint.Text = ModelBox.SelectedItem is ModelSettings selected
+            ? $"{selected.Model} · {selected.BaseUrl}" : "请重新选择执行模型，确认任务的接收地址。";
+        if (_missingProject) ExecutionHint.Text += " 原项目无法读取，保存后将解除项目关联。";
+        SearchHint.Text = "";
+        if (WebSearchBox.IsChecked != true || ModelBox.SelectedItem is not ModelSettings model) return;
+        try
+        {
+            var route = _workspace.PlanTools(model, ChatTool.Search, _search);
+            var manual = _workspace.SearchNeedsApproval(model.Id, route.Steps[0].Service.Id,
+                _projectId.HasValue || DocumentsBox.SelectedItems.Count > 0);
+            SearchHint.Text = $"搜索服务 · {route.Summary}" + (route.Shared(model) ? "。每次运行将发送任务指令和引用文件。" : "") +
+                (_search != null ? " 重新勾选可更新服务。" : "") +
+                (manual ? " 当前权限下需点击「立即执行」确认联网。" : "");
+        }
+        catch (AssistantException e) { SearchHint.Text = e.Message; }
+    }
 
     internal ScheduleEditorWindow(WorkspaceSession workspace, ScheduledJob? job)
     {
         _workspace = workspace;
         _jobId = job?.Id ?? Guid.NewGuid();
+        _projectId = workspace.FindProject(job?.ProjectId)?.Id;
+        _missingProject = job?.ProjectId != null && _projectId == null;
         InitializeComponent();
         Title = job == null ? "新建定时任务" : "编辑定时任务";
         var initial = DateTime.Now.AddMinutes(5);
@@ -26,19 +50,26 @@ public partial class ScheduleEditorWindow : Window
         WorkflowBox.SelectedIndex = (int)(job?.Workflow ?? WorkflowKind.Document);
         PromptBox.Text = job?.Prompt ?? "";
         EnabledBox.IsChecked = job?.Enabled ?? true;
+        WebSearchBox.IsChecked = job?.WebSearch == true;
 
         var modelId = job?.ModelId ?? workspace.Settings.Id;
         _selection = job == null ? workspace.CurrentModelSelection : job.ModelSelection;
         var models = workspace.ConfiguredModels.Where(model => model.IsValid).ToList();
-        if (_selection != null && workspace.ResolveModel(modelId, _selection) is { IsValid: true } variant)
+        var variant = workspace.ResolveModel(modelId, _selection);
+        var changed = job?.ExecutionEndpoint is { } endpoint && endpoint != ToolBinding.Fingerprint(variant);
+        if (!changed && _selection != null && variant.IsValid && !models.Contains(variant))
         {
             _selectedVariant = variant;
             models.Insert(0, variant);
         }
         ModelBox.ItemsSource = models;
-        ModelBox.SelectedItem = _selectedVariant ?? models.FirstOrDefault(model => model.Id == modelId)
+        ModelBox.SelectedItem = changed ? null : _selectedVariant ?? models.FirstOrDefault(model => model.Id == modelId)
             ?? (job == null ? models.FirstOrDefault(model => model.IsAvailable) : null);
 
+        _search = job?.WebSearch == true ? job.SearchService ?? (ModelBox.SelectedItem is ModelSettings m ? ToolBinding.For(m) : null) : null;
+        WebSearchBox.Checked += (_, _) => UpdateSearch();
+        WebSearchBox.Unchecked += (_, _) => { _search = null; UpdateSearch(); };
+        ModelBox.SelectionChanged += (_, _) => { _search = null; UpdateSearch(); };
         DocumentsBox.ItemsSource = workspace.Library.Documents;
         if (job != null)
         {
@@ -53,6 +84,8 @@ public partial class ScheduleEditorWindow : Window
         }
         else if (job != null && DocumentsBox.SelectedItems.Count != job.DocumentIds.Count)
             DocumentsHint.Text = "有引用资料已移除，可为计划选择新的资料。";
+        DocumentsBox.SelectionChanged += (_, _) => UpdateSearch();
+        UpdateSearch();
     }
 
     private void Frequency_Changed(object sender, SelectionChangedEventArgs e)
@@ -82,12 +115,27 @@ public partial class ScheduleEditorWindow : Window
             return;
         }
         var model = ModelBox.SelectedItem as ModelSettings;
+        if (WebSearchBox.IsChecked == true && (StockBriefing.Matches(prompt) || WebPageReader.DeclinesBrowsing(prompt)))
+        {
+            ShowError("请取消联网搜索。指令已禁止联网或使用专用行情服务。", WebSearchBox);
+            return;
+        }
         if (model == null && !StockBriefing.Matches(prompt))
         {
             ShowError("请选择执行模型。可在模型中心添加连接。", ModelBox);
             return;
         }
+        if (WebSearchBox.IsChecked == true && model != null)
+        {
+            try { _search = ToolBinding.For(_workspace.PlanTools(model, ChatTool.Search, _search).Steps[0].Service); }
+            catch (AssistantException error) { ShowError(error.Message, WebSearchBox); return; }
+        }
         var references = DocumentsBox.SelectedItems.OfType<LibraryDocument>().ToArray();
+        if (references.Length > 0 && StockBriefing.Matches(prompt))
+        {
+            ShowError("行情播报只使用指令中的行情来源，请移除引用资料。", DocumentsBox);
+            return;
+        }
         var referenceIssue = TextAttachments.GetRequestLimitIssue(references.Length,
             prompt.Length + references.Sum(document => (long)document.Text.Length));
         if (referenceIssue != null)
@@ -111,8 +159,9 @@ public partial class ScheduleEditorWindow : Window
             Id = _jobId,
             Name = NameBox.Text.Trim(),
             Prompt = prompt,
+            WebSearch = WebSearchBox.IsChecked == true, SearchService = _search,
             ModelId = model?.Id ?? Guid.Empty,
-            ProjectId = existing?.ProjectId,
+            ProjectId = _projectId,
             ModelSelection = model != null && ReferenceEquals(model, _selectedVariant) ? _selection : null,
             Workflow = workflow,
             Frequency = frequency,

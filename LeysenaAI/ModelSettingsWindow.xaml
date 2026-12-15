@@ -32,6 +32,16 @@
                     <Button Style="{StaticResource AccentButton}" Content="+  添加连接" Click="Add_Click" Height="37" Margin="0,22,0,16" />
                     <TextBlock Text="已配置的连接" Foreground="{DynamicResource SidebarMutedBrush}" Margin="4,0,0,8" FontWeight="SemiBold" />
                 </StackPanel>
+                <Button x:Name="ProxyButton" DockPanel.Dock="Bottom" Style="{StaticResource SidebarButton}" Margin="0,10,0,0"
+                        Click="Proxy_Click" AutomationProperties.Name="网络代理">
+                    <DockPanel>
+                        <ContentControl DockPanel.Dock="Left" Style="{StaticResource Icon}" Content="{StaticResource IconGlobe}" Margin="0,0,8,0" />
+                        <ContentControl DockPanel.Dock="Right" Style="{StaticResource Icon}" Content="{StaticResource IconChevron}" Width="14" Height="14" />
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding ProxyLabel}" Margin="0,0,4,0" FontSize="12"
+                                   Foreground="{DynamicResource SidebarMutedBrush}" VerticalAlignment="Center" />
+                        <TextBlock Text="网络代理" VerticalAlignment="Center" />
+                    </DockPanel>
+                </Button>
                 <Grid>
                     <TextBlock x:Name="EmptyProfiles" Text="添加连接后，可在输入框中选择模型。" Foreground="{DynamicResource SidebarMutedBrush}"
                                TextWrapping="Wrap" Margin="4,8,4,0" VerticalAlignment="Top" />
@@ -96,7 +106,7 @@
                             </Border>
                             <StackPanel VerticalAlignment="Center">
                                 <TextBlock x:Name="EditorTitle" FontSize="23" FontWeight="Bold" />
-                                <TextBlock Text="保存服务地址和密钥后，可在聊天输入框里直接选择模型。" Style="{StaticResource MutedText}" FontSize="12" Margin="0,4,0,0" />
+                                <TextBlock Text="配置连接后，即可在聊天输入框选择模型。" Style="{StaticResource MutedText}" FontSize="12" Margin="0,4,0,0" />
                             </StackPanel>
                         </DockPanel>
                     </Border>
@@ -117,6 +127,34 @@
 
                             <TextBlock Text="API 基础地址" Style="{StaticResource FieldLabel}" />
                             <TextBox x:Name="AddressBox" AutomationProperties.Name="API 基础地址" MaxLength="1024" TextChanged="Endpoint_Changed" />
+
+                            <Border x:Name="PlanPanel" Visibility="Collapsed" Margin="0,14,0,0" Padding="12,8,12,10" CornerRadius="12"
+                                    Background="{DynamicResource TintedSurfaceBrush}" BorderBrush="{DynamicResource AccentBorderBrush}" BorderThickness="1">
+                                <StackPanel>
+                                    <DockPanel Margin="0,0,0,5">
+                                        <Button DockPanel.Dock="Right" Style="{StaticResource ButtonBase}" Foreground="{DynamicResource AccentBrush}"
+                                                Content="管理用量 ↗" Tag="plan" Padding="4,3" Click="OpenAiPlatform_Click" />
+                                        <TextBlock Text="额度来源" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                    </DockPanel>
+                                    <DockPanel>
+                                        <Button x:Name="SignInButton" DockPanel.Dock="Right" Style="{StaticResource AccentButton}"
+                                                Content="使用 ChatGPT 继续" Margin="8,0,0,0" Padding="12,7" Click="SignIn_Click" />
+                                        <ComboBox x:Name="BillingBox" AutomationProperties.Name="额度来源" SelectionChanged="Billing_Changed">
+                                            <ComboBoxItem Content="仅使用 API" />
+                                            <ComboBoxItem Content="API 优先，余额用完转会员" />
+                                            <ComboBoxItem Content="仅使用 ChatGPT 会员" />
+                                        </ComboBox>
+                                    </DockPanel>
+                                    <DockPanel x:Name="AccountRow" Margin="0,7,0,0" Visibility="Collapsed">
+                                        <Button DockPanel.Dock="Right" Content="添加账号" Style="{StaticResource ButtonBase}" Click="AddAccount_Click" Padding="8,4" />
+                                        <Button x:Name="SignOutButton" DockPanel.Dock="Right" Content="退出" Style="{StaticResource ButtonBase}"
+                                                Click="SignOut_Click" Padding="8,4" />
+                                        <ComboBox x:Name="AccountBox" DisplayMemberPath="Label" SelectedValuePath="Id" AutomationProperties.Name="ChatGPT 账号"
+                                                  SelectionChanged="Billing_Changed" />
+                                    </DockPanel>
+                                    <TextBlock x:Name="PlanHint" Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="1,7,0,0" FontSize="12" />
+                                </StackPanel>
+                            </Border>
 
                             <Grid>
                                 <Grid.ColumnDefinitions>
@@ -141,6 +179,9 @@
                             <DockPanel Margin="1,7,0,0" MinHeight="25">
                                 <Button x:Name="CatalogActionButton" DockPanel.Dock="Right" Style="{StaticResource ButtonBase}"
                                         Content="打开官网目录" Click="CatalogAction_Click" Foreground="{DynamicResource AccentBrush}" Padding="6,4" />
+                                <Button x:Name="AccountCatalogButton" DockPanel.Dock="Right" Style="{StaticResource ButtonBase}"
+                                        Content="查账号模型" Click="AccountCatalog_Click" Foreground="{DynamicResource AccentBrush}" Padding="6,4"
+                                        ToolTip="使用此连接的密钥向服务商查询实际可用模型" />
                                 <ProgressBar x:Name="CatalogProgress" DockPanel.Dock="Left" Width="36" Height="4" Margin="0,0,8,0"
                                              VerticalAlignment="Center" Foreground="{DynamicResource AccentBrush}" Visibility="Collapsed"
                                              AutomationProperties.Name="模型目录加载进度" />
@@ -149,12 +190,26 @@
                             </DockPanel>
                             <Border Background="{DynamicResource DividerBrush}" Height="1" Margin="0,10,0,0" />
 
-                            <TextBlock Text="API 密钥" Style="{StaticResource FieldLabel}" />
+                            <StackPanel x:Name="ApiKeySection">
+                            <DockPanel Margin="0,10,0,5">
+                                <StackPanel x:Name="OpenAiLinks" DockPanel.Dock="Right" Orientation="Horizontal" Visibility="Collapsed">
+                                    <Button Style="{StaticResource ButtonBase}" Foreground="{DynamicResource AccentBrush}" Padding="6,4"
+                                            Content="领取或查看赠金 ↗" Tag="billing" Click="OpenAiPlatform_Click" />
+                                    <Button Style="{StaticResource ButtonBase}" Foreground="{DynamicResource AccentBrush}" Padding="6,4"
+                                            Content="创建密钥 ↗" Tag="keys" Click="OpenAiPlatform_Click" />
+                                </StackPanel>
+                                <TextBlock Text="API 密钥" Style="{StaticResource FieldLabel}" Margin="0,4,0,4" VerticalAlignment="Center" />
+                            </DockPanel>
                             <PasswordBox x:Name="KeyBox" AutomationProperties.Name="API 密钥" MaxLength="4096"
                                          PasswordChanged="Key_Changed" />
                             <TextBlock x:Name="KeyHint" Style="{StaticResource MutedText}" FontSize="12" Margin="1,6,0,0" />
+                            <TextBlock x:Name="CreditHint" Style="{StaticResource MutedText}" FontSize="12" Margin="1,4,0,0" Visibility="Collapsed" />
                             <CheckBox x:Name="RememberKeyBox" Content="使用 Windows 加密并记住此密钥" Foreground="{DynamicResource TextBrush}"
                                       Margin="0,10,0,0" VerticalContentAlignment="Center" />
+                            </StackPanel>
+                            <CheckBox x:Name="StreamUsageBox" Content="请求网关返回流式 Token 用量" Foreground="{DynamicResource TextBrush}"
+                                      Margin="0,9,0,0" Visibility="Collapsed" VerticalContentAlignment="Center"
+                                      ToolTip="添加 stream_options.include_usage。若网关不支持此参数，请关闭本项。" />
                             <StackPanel x:Name="PerformanceOptions" Margin="0,13,0,0">
                                 <Border Background="{DynamicResource DividerBrush}" Height="1" />
                                 <Grid>
@@ -162,7 +217,7 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <StackPanel Margin="0,0,13,0">
+                                    <StackPanel x:Name="SpeedSection" Margin="0,0,13,0">
                                         <TextBlock Text="速度" Style="{StaticResource FieldLabel}" />
                                         <ComboBox x:Name="SpeedBox" SelectedIndex="0" AutomationProperties.Name="速度">
                                             <ComboBoxItem Content="网关默认" />
@@ -170,10 +225,12 @@
                                             <ComboBoxItem Content="快速" Tag="priority" />
                                         </ComboBox>
                                     </StackPanel>
-                                    <StackPanel Grid.Column="1">
+                                    <StackPanel x:Name="EffortSection" Grid.Column="1">
                                         <TextBlock Text="思考强度" Style="{StaticResource FieldLabel}" />
                                         <ComboBox x:Name="EffortBox" SelectedIndex="0" AutomationProperties.Name="思考强度">
                                             <ComboBoxItem Content="模型默认" />
+                                            <ComboBoxItem Content="开启思考" Tag="enabled" />
+                                            <ComboBoxItem Content="关闭思考" Tag="disabled" />
                                             <ComboBoxItem Content="low" Tag="low" />
                                             <ComboBoxItem Content="medium" Tag="medium" />
                                             <ComboBoxItem Content="high" Tag="high" />

@@ -65,8 +65,44 @@ public sealed class ChatMessage : ObservableModel
     private string _text = "";
     private string _notice = "";
     private ReplyState _state;
+    private bool _isOpenAiCreditIssue;
+    private bool _isPlanError;
     private WorkArtifact? _artifact;
     private CodeRunResult? _codeResult;
+    private OperationApproval? _pendingApproval;
+    private IReadOnlyList<ApiUsage> _usage = [];
+    private IReadOnlyList<WebCitation> _sources = [];
+    private IReadOnlyList<SandboxFile> _downloads = [];
+    private string? _picturePath;
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ChatTool Tool { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ToolBinding? SearchService { get; init; }
+    [JsonIgnore] public string ToolLabel => Tool.Label();
+
+    public IReadOnlyList<ApiUsage> Usage
+    {
+        get => _usage;
+        set
+        {
+            if (!Set(ref _usage, value?.Where(call => call != null).ToArray() ?? [])) return;
+            Notify(nameof(UsageLabel));
+            Notify(nameof(UsageDetail));
+        }
+    }
+    [JsonIgnore] public string UsageLabel => ApiUsage.Describe(Usage);
+    [JsonIgnore] public string UsageDetail => string.Join("\n", Usage.Select(call => call.Detail));
+    public IReadOnlyList<WebCitation> Sources { get => _sources; set => Set(ref _sources, value ?? []); }
+    public IReadOnlyList<SandboxFile> Downloads { get => _downloads; set => Set(ref _downloads, value ?? []); }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? PictureId { get; set; }
+    [JsonIgnore] public string? PicturePath
+    {
+        get => _picturePath;
+        internal set { if (Set(ref _picturePath, value)) Notify(nameof(HasPicture)); }
+    }
+    [JsonIgnore] public bool HasPicture => PicturePath != null;
 
     public bool IsUser { get; init; }
     public string ModelLabel { get; init; } = "";
@@ -96,7 +132,31 @@ public sealed class ChatMessage : ObservableModel
 
     public string Text { get => _text; set => Set(ref _text, value); }
     public string Notice { get => _notice; set => Set(ref _notice, value); }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsOpenAiCreditIssue { get => _isOpenAiCreditIssue; set => Set(ref _isOpenAiCreditIssue, value); }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsPlanError { get => _isPlanError; set => Set(ref _isPlanError, value); }
+
+    // Older saved replies only contain a localized notice, without a provider or error code.
+    [JsonIgnore]
+    public bool IsLegacyCreditNotice => !IsUser && State == ReplyState.Failed && Tool == ChatTool.None &&
+        Notice is LegacyCreditNotice or "HTTP 429 · " + LegacyCreditNotice;
+    private const string LegacyCreditNotice = "API 额度已用完。请在「用量与预算」打开官方账单，核对密钥所属组织和赠金有效期。";
     public WorkArtifact? Artifact { get => _artifact; set => Set(ref _artifact, value); }
+
+    [JsonIgnore]
+    public OperationApproval? PendingApproval
+    {
+        get => _pendingApproval;
+        internal set
+        {
+            if (Set(ref _pendingApproval, value))
+                Notify(nameof(IsAwaitingApproval));
+        }
+    }
+
+    [JsonIgnore]
+    public bool IsAwaitingApproval => PendingApproval != null;
 
     [JsonIgnore]
     public bool HasCodeChanges => _codeResult?.Proposal.Changes.Count > 0;
@@ -147,6 +207,10 @@ public sealed class Conversation : ObservableModel
     private string _title = "新对话";
     private string _draft = "";
     private WorkflowKind? _draftWorkflow;
+    private ChatTool _draftTool;
+
+    [JsonIgnore]
+    public ChatTool DraftTool { get => _draftTool; set => Set(ref _draftTool, value); }
     private bool _isSelected;
     private bool _isPinned;
 
@@ -181,7 +245,8 @@ public sealed class Conversation : ObservableModel
     public bool IsSelected { get => _isSelected; set => Set(ref _isSelected, value); }
 }
 
-public sealed record PendingScheduleDraft(string Prompt, string? Timing, WorkflowKind Workflow, IReadOnlyList<Guid> DocumentIds);
+public sealed record PendingScheduleDraft(string Prompt, string? Timing, WorkflowKind Workflow, IReadOnlyList<Guid> DocumentIds,
+    bool WebSearch = false);
 
 public sealed record TaskEntry(Conversation Conversation, ChatMessage Reply)
 {

@@ -188,9 +188,11 @@ public partial class CodeWorkspacePanel : UserControl
             OpenReview(result);
     }
 
-    internal void OpenReview(CodeRunResult result)
+    internal void OpenReview(CodeRunResult result, bool readOnly = false)
     {
         var window = new CodeReviewWindow(result.Project, result.Proposal, result.AppliedFiles) { Owner = Window.GetWindow(this) };
+        if (readOnly)
+            window.MakeReadOnly();
         window.ShowDialog();
         Refresh();
     }
