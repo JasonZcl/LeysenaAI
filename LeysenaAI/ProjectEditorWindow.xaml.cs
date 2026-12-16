@@ -60,7 +60,7 @@ public partial class ProjectEditorWindow : Window
 
     private void Remove_Click(object sender, RoutedEventArgs e)
     {
-        if (MessageBox.Show(this, $"移除「{_project.Name}」？项目对话会回到独立会话列表，资料仍可在资料库查看。",
+        if (MessageBox.Show(this, $"移除「{_project.Name}」？已有对话和手动分组会保留，其余对话将列为独立对话。资料仍可在资料库查看。",
                 "移除项目", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
             return;
         if (!_workspace.RemoveProject(_project))

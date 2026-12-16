@@ -19,7 +19,7 @@ internal sealed partial class WorkspaceSession
     public string NewChatLabel => HasActiveProject ? "新建项目对话" : "新建对话";
 
     public IReadOnlyList<Conversation> ProjectChats => ActiveProject is { } project
-        ? History.Where(chat => chat.ProjectId == project.Id).OrderByDescending(chat => chat.IsPinned).ToArray() : [];
+        ? SidebarProjects.FirstOrDefault(s => s.Project.Id == project.Id)?.Conversations ?? [] : [];
     public IReadOnlyList<LibraryDocument> ProjectSources => ActiveProject is { } project ? SourcesFor(project) : [];
     public IEnumerable<LibraryDocument> AvailableProjectSources => ActiveProject is { } project
         ? Library.Documents.Where(document => !project.SourceIds.Contains(document.Id)) : [];
@@ -43,6 +43,7 @@ internal sealed partial class WorkspaceSession
         if (FindProject(project.Id) == null)
             return;
         _overviewProjectId = project.Id;
+        ExpandProjectSection(project.Id);
         OpenPage(Page.Projects);
     }
 
@@ -141,6 +142,8 @@ internal sealed partial class WorkspaceSession
             return false;
         }
         _projects = projects;
+        SyncProjectSections();
+        RefreshSidebarConversations();
         Notify(nameof(Projects));
         NotifyProjectNavigation();
         return true;
@@ -181,8 +184,11 @@ internal sealed partial class WorkspaceSession
             conversation.ProjectId = previous;
             return false;
         }
+        RefreshSidebarConversations();
+        if (!ExpandProjectSection(projectId))
+            ExpandConversationGroup(GetConversationGroupId(conversation));
         NotifyProjectNavigation();
-        Notice = projectId.HasValue ? "会话已移入项目。" : "会话已移出项目。";
+        Notice = FindProject(projectId) is { } destination ? $"会话已移入「{destination.Name}」。" : "会话已移出项目。";
         return true;
     }
 
@@ -228,6 +234,13 @@ internal sealed partial class WorkspaceSession
 
     private void NotifyProjectNavigation()
     {
+        var active = ActiveProject?.Id;
+        foreach (var section in SidebarProjects)
+        {
+            if (section.IsActive || section.Project.Id == active)
+                section.RefreshPreview();
+            section.IsActive = section.Project.Id == active;
+        }
         Notify(nameof(ShowProjects));
         Notify(nameof(ActiveProject));
         Notify(nameof(HasActiveProject));
@@ -236,7 +249,6 @@ internal sealed partial class WorkspaceSession
         Notify(nameof(ProjectChats));
         Notify(nameof(ProjectSources));
         Notify(nameof(AvailableProjectSources));
-        NotifyVisibleHistory();
         Notify(nameof(PageTitle));
     }
 }

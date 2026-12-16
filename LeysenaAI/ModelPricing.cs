@@ -8,7 +8,11 @@ internal sealed record TokenRate(decimal Input, decimal Cached, decimal Output)
             ((input - cached + writePremium) * Input + cached * Cached + output * Output) / 1_000_000m;
 }
 
-internal sealed record ModelPrice(ToolBinding Target, TokenRate Rates);
+internal sealed record ModelPrice(ToolBinding Target, TokenRate Rates, bool Yuan = false)
+{
+    public TokenRate InDollars(decimal rate) => !Yuan ? Rates :
+        new(Rates.Input / rate, Rates.Cached / rate, Rates.Output / rate);
+}
 
 internal static class ProviderPricing
 {

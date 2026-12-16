@@ -5,6 +5,7 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -26,6 +27,7 @@ internal static partial class Checks
     public static int Main(string[] args)
     {
         if (args is ["--public-catalogs"]) return PublicCatalogChecks().GetAwaiter().GetResult();
+        if (args is ["--local-codex-quota"]) return LocalQuotaCheck().GetAwaiter().GetResult();
         var root = Directory.CreateTempSubdirectory("LeysenaAI-checks-").FullName;
         var startup = Path.Combine(root, "no-default-workspace");
         Environment.SetEnvironmentVariable("LEYSENAAI_DATA_DIR", startup);
@@ -44,6 +46,25 @@ internal static partial class Checks
             try
             {
                 Verify(!Directory.Exists(startup) && app.Windows.Count == 0, "no production window during test startup");
+                if (args is ["--web-quota-view"])
+                {
+                    await WebsiteQuotaViewCheck(root);
+                    exit = 0;
+                    return;
+                }
+                PlanQuotaParsingChecks();
+                ApiLimitChecks();
+                await ProviderBalanceChecks(root);
+                await CustomBalanceChecks(root);
+                UsageTrendChecks(root);
+                await UsageScopeChecks(root);
+                await LegacyUsageChecks(root);
+                await ChatQuotaChecks(root);
+                await QuotaResetChecks();
+                PlanResponseQuotaChecks();
+                WebsiteQuotaParserChecks();
+                WebsiteQuotaSourceChecks(root);
+                await PlanQuotaChecks();
                 await ProxyChecks(app, root);
                 await ReliabilityChecks(root);
                 await MeterChecks();
@@ -190,6 +211,46 @@ internal static partial class Checks
         png.Save(file);
     }
 
+    private static void CheckSettingsMenu(MainWindow window, string root, Appearance appearance)
+    {
+        var session = (WorkspaceSession)window.DataContext;
+        var settings = window.SettingsButton;
+        var footer = (Panel)settings.Parent;
+        Verify(footer.Children.OfType<Button>().Where(b => b.IsVisible).SequenceEqual([window.AppearanceButton, settings]),
+            "only appearance and settings remain in the sidebar footer");
+        settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        var menu = settings.ContextMenu;
+        menu.UpdateLayout();
+        var items = menu.Items.OfType<MenuItem>().ToArray();
+        Verify(menu.IsOpen && menu.PlacementTarget == settings && items.All(i => i.IsVisible && i.IsEnabled) &&
+            items.Select(i => i.Header).SequenceEqual(["用量与预算", "网络代理", "模型中心"]), "settings destinations");
+        Verify(AutomationProperties.GetHelpText(items[0]) == session.Usage.CurrentCost &&
+            AutomationProperties.GetHelpText(items[1]) == session.ProxyLabel &&
+            AutomationProperties.GetHelpText(items[2]) == $"{session.ConfiguredModels.Count} 个连接", "settings summary");
+        Capture(menu, Path.Combine(root, $"settings-{appearance}.png"));
+        menu.IsOpen = false;
+        if (appearance == Appearance.Standard)
+        {
+            CheckDialog<ProxySettingsWindow>(items[1]);
+            CheckDialog<ModelSettingsWindow>(items[2]);
+            items[0].RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            Verify(session.ShowUsage, "settings opens usage and budget");
+        }
+
+        void CheckDialog<T>(MenuItem item) where T : Window
+        {
+            // ShowDialog runs its own dispatcher loop until the owned window closes.
+            var check = window.Dispatcher.InvokeAsync(() =>
+            {
+                var dialog = window.OwnedWindows.OfType<Window>().FirstOrDefault(w => w.IsVisible);
+                dialog?.Close();
+                return dialog is T;
+            });
+            item.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            Verify(check.Task.IsCompletedSuccessfully && check.Result, $"settings opens {typeof(T).Name}");
+        }
+    }
+
     private static async Task WorkspaceChecks(App app, string root)
     {
         var builder = WebApplication.CreateBuilder();
@@ -255,10 +316,11 @@ internal static partial class Checks
         });
         await mock.StartAsync();
         await VoiceChecks(mock.Urls.Single());
-        var window = Open(root);
-        var session = (WorkspaceSession)window.DataContext;
         var profile = Official with { BaseUrl = mock.Urls.Single() + "/v1", PresetId = "custom" };
         var compatible = profile with { Id = Guid.NewGuid(), Provider = ModelProvider.Compatible };
+        await ProjectSidebarChecks(root, compatible);
+        var window = Open(root);
+        var session = (WorkspaceSession)window.DataContext;
         foreach (var enabled in new[] { false, true })
         {
             session.SaveModel(compatible with { RequestStreamUsage = enabled }, true);
@@ -338,12 +400,20 @@ internal static partial class Checks
         session.Usage.Record(new ApiUsage(DateTimeOffset.Now, "OpenAI", "gpt-6.2-sol", "聊天", 1200000, 560000, 0, true, true, 8.5m));
         Verify(session.Usage.HasAlert && session.Usage.BudgetPercent == 85, "80% alert");
         session.Usage.Record(new ApiUsage(DateTimeOffset.Now, "OpenAI", "gpt-6-luna", "聊天", 2000000, 1200000, 0, true, true, 2m));
-        Verify(session.Usage.BudgetPercent == 100, "100% alert");
-        session.OpenUsage();
+        Verify(session.Usage.BudgetPercent == 100 && session.Usage.BudgetLabel.Contains("已超出 $0.50"), "100% alert and budget overage");
+        app.ApplyAppearance(Appearance.Standard);
+        CheckSettingsMenu(window, root, Appearance.Standard);
         await Task.Delay(200);
         Capture((FrameworkElement)window.Content, Path.Combine(root, "usage.png"));
-        app.ApplyAppearance(Appearance.Dark);
+        window.AppearanceButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        var appearanceMenu = window.AppearanceButton.ContextMenu;
+        Verify(appearanceMenu.IsOpen, "appearance opens directly from the sidebar");
+        appearanceMenu.Items.OfType<MenuItem>().Single(i => i.Tag is Appearance.Dark)
+            .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        Verify(!appearanceMenu.IsOpen && session.Appearance == Appearance.Dark && window.AppearanceLabel.Text == "深色",
+            "changing appearance updates the sidebar label");
         await Task.Delay(100);
+        CheckSettingsMenu(window, root, Appearance.Dark);
         Capture((FrameworkElement)window.Content, Path.Combine(root, "usage-dark.png"));
         session.Usage.MoveMonth(-1);
         Verify(session.Usage.Empty && session.Usage.CanAdvance, "previous month");

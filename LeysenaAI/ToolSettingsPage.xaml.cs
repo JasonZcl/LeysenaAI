@@ -14,6 +14,13 @@ public partial class ToolSettingsPage : UserControl
 
     public ToolSettingsPage() => InitializeComponent();
 
+    internal void ShowPrice(Guid connectionId)
+    {
+        if (PriceConnection.Items.OfType<Option>().FirstOrDefault(row => row.Service?.Id == connectionId) is not { } row) return;
+        PriceConnection.SelectedItem = row;
+        Scroller.ScrollToEnd();
+    }
+
     internal sealed record Option(string Label, ModelSettings? Service, bool Missing = false)
     {
         public string Detail => Service == null ? Label : $"{Service.ConnectionLabel} · {Service.BaseUrl}";
@@ -158,6 +165,13 @@ public partial class ToolSettingsPage : UserControl
         ServiceStatus.Text = Session.ConfiguredModels.Count == 0 ? "请先在「管理连接」中添加服务。" :
             _rows.Any(row => row.Selected.Missing) ? "连接已移除或地址已变更，请重新选择。" : "只能选择协议兼容的连接，实际能力取决于模型和账号权限。";
         var options = Session.ConfiguredModels.Select(Option.For).ToList();
+        var duplicates = options.GroupBy(o => o.Label).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet();
+        for (var index = 0; index < options.Count; index++)
+        {
+            var option = options[index];
+            if (duplicates.Contains(option.Label) && option.Service is { } connection)
+                options[index] = option with { Label = $"{option.Label} · {connection.Id.ToString("N")[..8]}" };
+        }
         PriceConnection.ItemsSource = options;
         PriceConnection.SelectedItem = options.FirstOrDefault(x => x.Service?.Id == Session.Settings.Id) ?? options.FirstOrDefault();
         if (PriceConnection.SelectedItem == null) LoadPrice();
@@ -210,7 +224,9 @@ public partial class ToolSettingsPage : UserControl
     private void LoadPrice()
     {
         var target = PriceTarget;
-        var rate = target is { IsValid: true } ? Session.Usage.PriceFor(target) : null;
+        var entry = target is { IsValid: true } ? Session.Usage.PriceEntry(target) : null;
+        var rate = entry?.Rates;
+        PriceCurrency.SelectedIndex = (entry?.Yuan ?? Session.Usage.Yuan) ? 1 : 0;
         SavePrice.IsEnabled = target is { IsValid: true };
         ResetPrice.IsEnabled = rate != null;
         InputPrice.Text = rate?.Input.ToString(CultureInfo.InvariantCulture) ?? "";
@@ -239,10 +255,11 @@ public partial class ToolSettingsPage : UserControl
         if (PriceTarget is not { IsValid: true } model) return;
         try
         {
-            Session.Usage.SavePrice(model, price);
+            Session.Usage.SavePrice(model, price, PriceCurrency.SelectedIndex == 1);
             LoadPrice();
             PriceStatus.Text = price == null ? "已恢复默认计价。" : "已保存此连接和模型的单价。";
         }
+        catch (AssistantException error) { PriceStatus.Text = error.Message; }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         { PriceStatus.Text = "保存失败，请检查工作区写入权限。"; }
     }

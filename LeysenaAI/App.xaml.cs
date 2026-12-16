@@ -42,7 +42,7 @@ public partial class App : Application
         try
         {
             store = new WorkspaceStore(directory);
-            MainWindow = new MainWindow(store);
+            MainWindow = new MainWindow(store, token => PlanQuotaMonitor.ReadCodexAsync(store.Network.Settings, token));
             MainWindow.Show();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)

@@ -18,6 +18,7 @@
         <PackageReference Include="NAudio.WinMM" Version="2.2.1" />
         <PackageReference Include="Microsoft.IdentityModel.JsonWebTokens" Version="8.23.0" />
         <PackageReference Include="Microsoft.Bcl.Cryptography" Version="11.0.1" />
+        <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4314.35" />
     </ItemGroup>
 
 </Project>

@@ -4,6 +4,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media.Imaging;
 using Microsoft.Win32;
 
@@ -15,9 +16,92 @@ public partial class MainWindow
     private CancellationTokenSource? _voiceStop;
     private RealtimeVoice? _voice;
 
+    private void QuotaHint_Opening(object sender, ToolTipEventArgs e)
+    {
+        e.Handled = QuotaPopup.IsOpen;
+        if (!e.Handled) _workspace.UpdateVisibleQuota();
+    }
+
+    private void QuotaMenu_Click(object sender, RoutedEventArgs e)
+    {
+        if (PlanQuotaButton.ToolTip is ToolTip tip) tip.IsOpen = false;
+        ModelPickerPopup.IsOpen = false;
+        _workspace.UpdateVisibleQuota();
+        QuotaPopup.IsOpen = true;
+    }
+
+    private void QuotaPopup_Closed(object? sender, EventArgs e) => _workspace.Quota.CancelReset();
+
+    private void QuotaPanel_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Escape) return;
+        if (_workspace.Quota.IsConfirming) _workspace.Quota.CancelReset();
+        else { QuotaPopup.IsOpen = false; PlanQuotaButton.Focus(); }
+        e.Handled = true;
+    }
+
+    private async void QuickSync_Click(object sender, RoutedEventArgs e) => await _workspace.RefreshPlanAsync();
+
+    private void QuotaSource_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_workspace.ChatQuota.Membership) return;
+        try { _workspace.SelectQuotaSource(sender != WebsiteSource); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _workspace.Notice = "无法保存额度来源，请检查工作区权限。";
+        }
+    }
+
+    private void ImportQuota_Click(object sender, RoutedEventArgs e)
+    {
+        QuotaPopup.IsOpen = false;
+        QuotaSource_Click(WebsiteSource, e);
+        if (_workspace.ChatQuota.Membership && _workspace.Quota.UseWebsite)
+            new WebsiteQuotaWindow(_workspace) { Owner = this }.ShowDialog();
+    }
+
+    private void OpenQuotaSite_Click(object sender, RoutedEventArgs e)
+    {
+        QuotaPopup.IsOpen = false;
+        if (!OpenAiPlatform.TryOpen("plan")) _workspace.Notice = "无法打开官网用量页，请检查系统默认浏览器。";
+    }
+
+    private void ProviderSite_Click(object sender, RoutedEventArgs e)
+    {
+        QuotaPopup.IsOpen = false;
+        if (!ProviderDashboard.TryOpen(_workspace.ChatQuota.Dashboard))
+            _workspace.Notice = "无法打开服务商控制台，请检查默认浏览器。";
+    }
+
+    private void BalanceSettings_Click(object sender, RoutedEventArgs e)
+    {
+        QuotaPopup.IsOpen = false;
+        var settings = new ModelSettingsWindow(_workspace) { Owner = this };
+        settings.Loaded += (_, _) =>
+        {
+            settings.BalanceEnabled.BringIntoView();
+            settings.BalanceEnabled.Focus();
+        };
+        settings.ShowDialog();
+        ComposerModelPicker.ResetCatalog();
+    }
+
+    private void ResetQuota_Click(object sender, RoutedEventArgs e)
+    {
+        _workspace.RefreshQuotaAccount();
+        if (_workspace.ChatQuota.Membership) _workspace.Quota.BeginReset();
+    }
+
+    private void CancelQuotaReset_Click(object sender, RoutedEventArgs e) => _workspace.Quota.CancelReset();
+
+    private async void ConfirmQuotaReset_Click(object sender, RoutedEventArgs e) => await _workspace.ConfirmQuotaResetAsync();
+
     private void Usage_Click(object sender, RoutedEventArgs e)
     {
-        _workspace.OpenUsage();
+        QuotaPopup.IsOpen = false;
+        if (sender is MenuItem item && ItemsControl.ItemsControlFromItemContainer(item) is ContextMenu menu)
+            menu.IsOpen = false;
+        _workspace.OpenUsage(sender == BudgetAlert ? _workspace.Usage.AlertKey : null, fromChat: sender == UsageAnalysis);
     }
 
     private void OpenAiPlatform_Click(object sender, RoutedEventArgs e)
@@ -29,10 +113,10 @@ public partial class MainWindow
     private void Toolbar_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         var width = e.NewSize.Width;
-        PermissionLabel.Visibility = width < 600 ? Visibility.Collapsed : Visibility.Visible;
-        ToolsLabel.Visibility = width < 545 ? Visibility.Collapsed : Visibility.Visible;
-        ComposerModes.Tag = width < 500 ? "compact" : null;
-        ScheduleShortcut.Visibility = width < 440 ? Visibility.Collapsed : Visibility.Visible;
+        PermissionLabel.Visibility = width < 640 ? Visibility.Collapsed : Visibility.Visible;
+        ToolsLabel.Visibility = width < 585 ? Visibility.Collapsed : Visibility.Visible;
+        ComposerModes.Tag = width < 540 ? "compact" : null;
+        ScheduleShortcut.Visibility = width < 480 ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void ClearTool_Click(object sender, RoutedEventArgs e)

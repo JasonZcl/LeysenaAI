@@ -86,6 +86,22 @@ internal sealed partial class WorkspaceStore : IDisposable
     public void SaveAppearance(Appearance appearance) => WriteText(Path.Combine(_root, "appearance.json"),
         JsonSerializer.Serialize(appearance == Appearance.Dark ? "dark" : "standard", JsonOptions));
 
+    private string QuotaSourcePath => Path.Combine(_root, "quota-source.json");
+    internal bool UseLocalCodex()
+    {
+        try { return File.Exists(QuotaSourcePath) && ReadJson<string>(QuotaSourcePath) == "codex"; }
+        catch (Exception error) when (IsReadError(error)) { return false; }
+    }
+    internal void SaveQuotaSource(bool useCodex) => WriteText(QuotaSourcePath, JsonSerializer.Serialize(useCodex ? "codex" : "website"));
+
+    // Browser profiles must not be shared across workspaces or linked accounts.
+    internal string UsageBrowserFolder(Guid account)
+    {
+        var partition = SHA256.HashData(Encoding.UTF8.GetBytes(_root.ToUpperInvariant() + "|" + account.ToString("N")));
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "LeysenaAI", "UsageBrowser", Convert.ToHexString(partition)[..24]);
+    }
+
     internal string UsagePath(DateTime month) => Path.Combine(_root, $"usage-{month:yyyy-MM}.jsonl");
     internal ToolPreferences LoadToolServices()
     {
@@ -254,7 +270,7 @@ internal sealed partial class WorkspaceStore : IDisposable
                 }
             }
 
-            profiles.Add(profile);
+            profiles.Add(ValidateBalanceSettings(profile));
         }
 
         return new ModelProfiles(saved.DefaultId, profiles, saved.DefaultSelection);
@@ -263,9 +279,13 @@ internal sealed partial class WorkspaceStore : IDisposable
     public void SaveModelProfiles(ModelProfiles profiles)
     {
         var saved = new StoredProfiles(profiles.DefaultId,
-            profiles.Items.Select(profile => new StoredModel(profile, ProtectKey(profile))).ToArray(), profiles.DefaultSelection);
+            profiles.Items.Select(profile => new StoredModel(ValidateBalanceSettings(profile), ProtectKey(profile))).ToArray(), profiles.DefaultSelection);
         WriteText(Path.Combine(_root, "models.json"), JsonSerializer.Serialize(saved, JsonOptions));
     }
+
+    // A malformed or stale optional mapping must never disable the model connection or be written back.
+    private static ModelSettings ValidateBalanceSettings(ModelSettings profile) =>
+        profile.CustomBalance == null || CustomBalanceReader.Supports(profile) ? profile : profile with { CustomBalance = null };
 
     private ModelProfiles LoadLegacyModel()
     {

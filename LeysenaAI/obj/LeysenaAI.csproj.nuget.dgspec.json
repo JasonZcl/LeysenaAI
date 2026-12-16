@@ -65,6 +65,10 @@
               "target": "Package",
               "version": "[8.23.0, )"
             },
+            "Microsoft.Web.WebView2": {
+              "target": "Package",
+              "version": "[1.0.4314.35, )"
+            },
             "NAudio.WinMM": {
               "target": "Package",
               "version": "[2.2.1, )"

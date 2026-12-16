@@ -40,12 +40,17 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
     private TaskEntry? _selectedArtifact;
     private ModelProfiles _profiles = ModelProfiles.Empty;
 
-    public WorkspaceSession(WorkspaceStore store)
+    public WorkspaceSession(WorkspaceStore store, Func<CancellationToken, Task<PlanQuotaSnapshot>>? quotaReader = null)
     {
         _store = store;
         ChatGpt = new ChatGptAccounts(store);
         _model = new ModelClient(store.Network, ChatGpt);
         Usage = new UsageLedger(store);
+        Quota = new PlanQuotaMonitor(quotaReader, _store.UseLocalCodex());
+        ChatQuota = new ChatQuota(store, Quota);
+        _model.LimitsReceived += OnApiLimits;
+        Usage.PlanUsed += Quota.UsageChanged;
+        Usage.CurrencyChanged += UpdateUsageLabels;
         try { ToolServices = store.LoadToolServices(); }
         catch (Exception e) when (WorkspaceStore.IsReadError(e))
         {
@@ -63,6 +68,7 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             History.Add(conversation);
             foreach (var reply in conversation.Messages.Where(message => !message.IsUser))
             {
+                if (reply.Usage.Count != 0) reply.FormatUsage(Usage.Money);
                 if (reply.PictureId is { } id && File.Exists(store.ImagePath(id)))
                     reply.PicturePath = store.ImagePath(id);
                 if (reply.State == ReplyState.Running)
@@ -96,8 +102,11 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             Notice = "模型配置无法读取，请在模型中心检查连接。";
         }
 
+        Usage.SetConnections(ConfiguredModels);
+        RefreshQuotaAccount();
         Library = new KnowledgeLibrary(store);
         LoadProjects();
+        LoadProjectSidebar();
         LoadConversationGroups();
         Automation = new ScheduledTasks(store, ExecuteScheduledAsync, RecoverScheduledRun, BindScheduleTargets);
         if (Proxy.Mode == ProxyMode.Unavailable)
@@ -110,12 +119,129 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
     public KnowledgeLibrary Library { get; }
     public ScheduledTasks Automation { get; }
     public UsageLedger Usage { get; }
+    private void UpdateUsageLabels()
+    {
+        foreach (var reply in History.Append(Current).Distinct().SelectMany(c => c.Messages).Where(m => m.Usage.Count > 0))
+            reply.FormatUsage(Usage.Money);
+    }
+    public PlanQuotaMonitor Quota { get; }
+    public ChatQuota ChatQuota { get; }
+    private void OnApiLimits(ModelSettings settings, PlanQuotaWindow[] windows, DateTimeOffset at)
+    {
+        var saved = _profiles.Get(settings.Id);
+        if (saved.IsConnectionValid && saved.Provider == settings.Provider && saved.BaseUrl == settings.BaseUrl &&
+            saved.ResolveKey() == settings.ResolveKey() && !saved.HasChatGptPlan)
+            ChatQuota.Observe(settings, windows, at);
+    }
+    private readonly CancellationTokenSource _quotaStop = new();
+    internal string UsageBrowserFolder => _store.UsageBrowserFolder(Quota.AccountId);
+
+    internal void SelectQuotaSource(bool useCodex)
+    {
+        if (useCodex == Quota.UseCodex) return;
+        _store.SaveQuotaSource(useCodex);
+        Quota.SelectSource(useCodex);
+        UpdateVisibleQuota();
+    }
+
+    internal void RefreshQuotaAccount()
+    {
+        var active = Settings;
+        ChatQuota.Select(active);
+        var id = active.HasChatGptPlan ? active.ChatGptAccountId : Guid.Empty;
+        if (!active.IsConnectionValid)
+        {
+            var linked = ConfiguredModels.Where(m => m.HasChatGptPlan).Select(m => m.ChatGptAccountId).Distinct().Take(2).ToArray();
+            if (linked.Length == 1) id = linked[0];
+            else if (linked.Length == 0 && ChatGpt.All.Where(a => a.Granted).Take(2).ToArray() is [var only]) id = only.Id;
+        }
+        Quota.SetAccount(id, ChatGpt.Find(id));
+        if (Quota.UseWebsite && ChatGpt.Reading(id) is { } reading)
+            Quota.ApplyAccountReading(id, reading.Snapshot, reading.Website);
+    }
+
+    internal void UpdateVisibleQuota()
+    {
+        if (!IsWorkbench || _quotaStop.IsCancellationRequested) return;
+        RefreshQuotaAccount();
+        if (!ChatQuota.Membership)
+        {
+            ChatQuota.Tick();
+            return;
+        }
+        Quota.Tick();
+        if (Quota.UseWebsite && !Quota.IsBusy && ChatGpt.NeedsQuotaCheck(Quota.AccountId))
+            _ = UpdateAccountQuotaAsync(Quota.AccountId);
+    }
+
+    private async Task UpdateAccountQuotaAsync(Guid id)
+    {
+        await ChatGpt.CheckQuotaAsync(id, _quotaStop.Token);
+        if (!_quotaStop.IsCancellationRequested && Quota.AccountId == id) RefreshQuotaAccount();
+    }
+
+    internal async Task RefreshPlanAsync()
+    {
+        RefreshQuotaAccount();
+        if (!ChatQuota.Membership) await ChatQuota.RefreshAsync();
+        else if (Quota.UseWebsite) await SyncUsagePageAsync();
+        else await Quota.RefreshAsync();
+    }
+
+    internal async Task ConfirmQuotaResetAsync()
+    {
+        RefreshQuotaAccount();
+        if (!ChatQuota.Membership || !Quota.IsConfirming) return;
+        await Quota.ConfirmResetAsync((expected, email, request, token) =>
+            CodexQuotaReader.ResetAsync(expected, email, request, token, Proxy));
+    }
+
+    internal async Task SyncUsagePageAsync(ChatGptAccount? afterLogin = null)
+    {
+        RefreshQuotaAccount();
+        if (!Quota.UseWebsite || _quotaStop.IsCancellationRequested) return;
+        var account = afterLogin ?? ChatGpt.Find(Quota.AccountId);
+        async Task<PlanQuotaSnapshot?> ReadAsync(CancellationToken token)
+        {
+            if (afterLogin == null && account != null && ChatGpt.CatalogHasQuota(account.Id))
+            {
+                var previous = ChatGpt.Reading(account.Id)?.Snapshot;
+                await ChatGpt.CheckQuotaAsync(account.Id, token, manual: true);
+                token.ThrowIfCancellationRequested();
+                RefreshQuotaAccount();
+                if (ChatGpt.Reading(account.Id)?.Snapshot == previous)
+                    throw new AssistantException("账号暂未返回最新额度，可在额度卡片中查看官网。");
+                return null;
+            }
+            if (afterLogin == null && !OpenAiPlatform.TryOpen("plan"))
+                throw new AssistantException("无法打开系统浏览器，请在「更多」中导入官网额度。");
+            var snapshot = await SystemUsagePageReader.ReadAsync(account?.Email ?? "", token);
+            if (snapshot != null && account?.Granted == true && !token.IsCancellationRequested)
+            {
+                if (ChatGpt.Find(account.Id)?.SessionId != account.SessionId) return null;
+                ChatGpt.RememberWebsite(account, snapshot);
+            }
+            return snapshot;
+        }
+        if (afterLogin != null && afterLogin.Id != Quota.AccountId)
+        {
+            // A newly authorized account may not be the active connection until the editor is saved.
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(_quotaStop.Token);
+            stop.CancelAfter(TimeSpan.FromSeconds(25));
+            try { await ReadAsync(stop.Token).WaitAsync(stop.Token); }
+            catch (OperationCanceledException) { }
+            return;
+        }
+        await Quota.SyncWebsiteAsync(ReadAsync);
+    }
     public bool ShowUsage => _page == Page.Usage;
-    public void OpenUsage()
+    public void OpenUsage(string? scope = null, bool fromChat = false)
     {
         Usage.RefreshDate();
         Usage.MoveMonth(0);
+        Usage.SelectScope(fromChat ? Usage.ChatScope(Settings.Id) : scope);
         OpenPage(Page.Usage);
+        UpdateVisibleQuota();
     }
     public Appearance Appearance { get; private set; }
 
@@ -171,28 +297,24 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         }
     }
     public bool IsSearchingHistory => !string.IsNullOrWhiteSpace(HistoryQuery);
-    public string HistoryHeading => IsSearchingHistory ? "搜索结果"
-        : ConversationGroups.Count > 0 ? HasActiveProject ? "项目未分组对话" : "未分组"
-        : HasActiveProject ? "项目对话" : "会话";
+    public string HistoryHeading => IsSearchingHistory ? "搜索结果" : ConversationGroups.Count > 0 ? "未分组" : "独立对话";
     public IEnumerable<Conversation> VisibleHistory
     {
         get
         {
             var query = HistoryQuery.Trim();
-            var active = ActiveProject?.Id;
             var filtered = query.Length == 0
-                ? History.Where(item => !_groupByConversation.ContainsKey(item.Id) &&
-                    (active.HasValue ? item.ProjectId == active : FindProject(item.ProjectId) == null))
+                ? History.Where(item => !_groupByConversation.ContainsKey(item.Id) && FindProject(item.ProjectId) == null)
                 : History.Where(item =>
                 item.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                item.SidebarLocation.Contains(query, StringComparison.OrdinalIgnoreCase) ||
                 item.Messages.Any(message => message.Text.Contains(query, StringComparison.OrdinalIgnoreCase)));
             return filtered.OrderByDescending(item => item.IsPinned);
         }
     }
     public bool HasVisibleHistory => VisibleHistory.Any();
     public string HistoryEmptyText => IsSearchingHistory ? "没有匹配的会话"
-        : ConversationGroups.Count > 0 ? "暂无未分组会话"
-        : HasActiveProject ? "项目还没有对话" : "还没有独立对话";
+        : ConversationGroups.Count > 0 ? "暂无未分组会话" : "还没有独立对话";
 
     private void NotifyVisibleHistory()
     {
@@ -231,9 +353,7 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         conversation.IsPinned = !conversation.IsPinned;
         if (!Save(conversation))
             conversation.IsPinned = !conversation.IsPinned;
-        NotifyVisibleHistory();
-        RefreshGroupedConversations(ConversationGroups);
-        Notify(nameof(ProjectChats));
+        RefreshSidebarConversations();
     }
 
     public ReplyState? TaskFilter
@@ -306,7 +426,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         }
 
         _current.IsSelected = History.Contains(_current);
-        ExpandConversationGroup(GetConversationGroupId(_current));
+        if (!ExpandProjectSection(_current.ProjectId))
+            ExpandConversationGroup(GetConversationGroupId(_current));
         Notice = "";
         RefreshNavigation();
         RefreshModel();
@@ -675,7 +796,10 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
     private void UpdateModels(ModelProfiles updated)
     {
         _store.SaveModelProfiles(updated);
+        foreach (var profile in _profiles.Items)
+            if (profile != updated.Get(profile.Id)) ChatQuota.ForgetConnection(profile.Id);
         _profiles = updated;
+        Usage.SetConnections(ConfiguredModels);
         Notify(nameof(ConfiguredModels));
         RefreshModel();
     }
@@ -1146,9 +1270,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             History.Move(index, 0);
 
         Notify(nameof(HasHistory));
-        NotifyVisibleHistory();
-        RefreshGroupedConversations(ConversationGroups);
-        Notify(nameof(ProjectChats));
+        RefreshSidebarConversations();
+        if (conversation.IsSelected) ExpandProjectSection(conversation.ProjectId);
     }
 
     private void TaskReply_Changed(object? sender, PropertyChangedEventArgs e)
@@ -1245,6 +1368,7 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
 
     private void RefreshModel()
     {
+        RefreshQuotaAccount();
         Notify(nameof(Settings));
         Notify(nameof(ActiveToolLabel));
         Notify(nameof(NeedsModel));
@@ -1252,7 +1376,15 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
 
     public void Dispose()
     {
+        _quotaStop.Cancel();
+        _quotaStop.Dispose();
+        Usage.PlanUsed -= Quota.UsageChanged;
+        Usage.CurrencyChanged -= UpdateUsageLabels;
+        _model.LimitsReceived -= OnApiLimits;
+        ChatQuota.Dispose();
+        Quota.Dispose();
         Library.Documents.CollectionChanged -= ProjectLibrary_Changed;
+        SaveProjectSidebar();
         foreach (var conversation in _unsaved.ToArray())
             Save(conversation);
         _store.Dispose();

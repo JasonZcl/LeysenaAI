@@ -1,6 +1,12 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <SolidColorBrush x:Key="CanvasBrush" Color="#F8F7FC" />
+    <SolidColorBrush x:Key="UsageCanvasBrush" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="LimitCardBrush" Color="#F7F7F8" />
+    <SolidColorBrush x:Key="LimitPillBrush" Color="#EFEFF1" />
+    <SolidColorBrush x:Key="LimitTrackBrush" Color="#DFDFE3" />
+    <SolidColorBrush x:Key="LimitLineBrush" Color="#E7E7E9" />
+    <SolidColorBrush x:Key="LimitCaptionBrush" Color="#62626B" />
     <SolidColorBrush x:Key="ChatCanvasBrush" Color="#FCFBFE" />
     <SolidColorBrush x:Key="ChatBubbleBrush" Color="#F0EDF7" />
     <SolidColorBrush x:Key="SurfaceBrush" Color="#FFFFFF" />

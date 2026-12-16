@@ -15,10 +15,63 @@ public partial class MainWindow
             _workspace.OpenProject(project);
     }
 
+    private WorkspaceProject? SidebarProjectFrom(object sender)
+    {
+        if (sender is not FrameworkElement { DataContext: ProjectSidebarSection section }) return null;
+        if (sender is MenuItem item && ItemsControl.ItemsControlFromItemContainer(item) is ContextMenu menu)
+            menu.IsOpen = false;
+        return _workspace.FindProject(section.Project.Id);
+    }
+
+    private void ToggleProject_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: ProjectSidebarSection section })
+            section.IsExpanded = !section.IsExpanded;
+    }
+
+    private void ToggleAllProjectChats_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: ProjectSidebarSection section })
+            section.ToggleAll();
+    }
+
     private void OpenProject_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { DataContext: WorkspaceProject project })
+        if (SidebarProjectFrom(sender) is { } project)
             _workspace.OpenProject(project);
+    }
+
+    private void NewProjectChat_Click(object sender, RoutedEventArgs e)
+    {
+        if (SidebarProjectFrom(sender) is { } project)
+            StartChatInProject(project);
+    }
+
+    private void SidebarProjectSettings_Click(object sender, RoutedEventArgs e)
+    {
+        if (SidebarProjectFrom(sender) is { } project)
+            ShowProjectSettings(project);
+    }
+
+    internal void ShowProjectSettings(WorkspaceProject project)
+    {
+        var viewingDetails = _workspace.ShowProjects && _workspace.ActiveProject?.Id == project.Id;
+        var editor = new ProjectEditorWindow(_workspace, project) { Owner = this };
+        if (editor.ShowDialog() != true) return;
+        if (editor.Removed || !string.Equals(editor.SavedProject?.CodeFolder, project.CodeFolder, StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var chat in _workspace.History.Append(_workspace.Current).Distinct().Where(c => c.ProjectId == project.Id))
+                ResetConversationCode(chat);
+        }
+        if (editor.Removed && viewingDetails)
+            _workspace.OpenProjects();
+    }
+
+    private void ResetConversationCode(Conversation conversation)
+    {
+        if (ReferenceEquals(conversation, _workspace.Current))
+            SetCodePanelVisibility(false);
+        CodePanel.ResetProject(conversation.Id);
     }
 
     private void ActiveProject_Click(object sender, RoutedEventArgs e)
@@ -63,11 +116,8 @@ public partial class MainWindow
             var destination = new MenuItem { Header = name, IsEnabled = _workspace.IsIdle };
             destination.Click += (_, _) =>
             {
-                if (_workspace.MoveConversation(conversation, id) && ReferenceEquals(conversation, _workspace.Current))
-                {
-                    SetCodePanelVisibility(false);
-                    CodePanel.ResetProject(conversation.Id);
-                }
+                if (_workspace.MoveConversation(conversation, id))
+                    ResetConversationCode(conversation);
             };
             menu.Items.Add(destination);
         }

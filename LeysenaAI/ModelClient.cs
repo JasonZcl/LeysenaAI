@@ -20,6 +20,7 @@ internal sealed partial class ModelClient
     };
     internal WorkspaceNetwork Network { get; }
     internal ChatGptAccounts? ChatGpt { get; }
+    internal event Action<ModelSettings, PlanQuotaWindow[], DateTimeOffset>? LimitsReceived;
     internal ModelClient(WorkspaceNetwork network, ChatGptAccounts? chatGpt = null)
     {
         Network = network;
@@ -96,6 +97,13 @@ internal sealed partial class ModelClient
                 message.Content.Headers.ContentLength = json.Length;
                 using var lease = Network.Open();
                 using var response = await lease.Http.Models.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, token);
+                if (plan) ChatGpt!.ObserveQuota(settings.ChatGptAccountId, key, response);
+                else if (!settings.HasChatGptPlan && LimitsReceived is { } receive)
+                {
+                    var now = DateTimeOffset.UtcNow;
+                    var limits = ApiLimitReader.Parse(response, now);
+                    if (limits.Length > 0) receive(settings, limits, now);
+                }
                 try
                 {
                     if (!response.IsSuccessStatusCode)
@@ -412,7 +420,7 @@ internal sealed partial class ModelClient
         return request;
     }
 
-    private static void AddAuthentication(HttpRequestMessage request, ModelProvider provider, string key)
+    internal static void AddAuthentication(HttpRequestMessage request, ModelProvider provider, string key)
     {
         if (provider == ModelProvider.Claude)
             request.Headers.Add("anthropic-version", "2023-06-01");

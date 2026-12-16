@@ -11,17 +11,14 @@ internal sealed record ConversationGroup(Guid Id, string Name, IReadOnlyList<Gui
         name.Length <= MaxNameLength && !name.Any(char.IsControl);
 }
 
-internal sealed class ConversationGroupSection(ConversationGroup group) : ObservableModel
+internal abstract class SidebarSection : ObservableModel
 {
-    private ConversationGroup _group = group;
     private IReadOnlyList<Conversation> _conversations = [];
     private bool _isExpanded;
 
-    public ConversationGroup Group { get => _group; set => Set(ref _group, value); }
     public IReadOnlyList<Conversation> Conversations => _conversations;
     public bool HasConversations => _conversations.Count > 0;
     public bool IsExpanded { get => _isExpanded; set => Set(ref _isExpanded, value); }
-    internal Conversation? Draft { get; set; }
 
     internal void UpdateConversations(IReadOnlyList<Conversation> conversations)
     {
@@ -31,6 +28,13 @@ internal sealed class ConversationGroupSection(ConversationGroup group) : Observ
         Notify(nameof(Conversations));
         Notify(nameof(HasConversations));
     }
+}
+
+internal sealed class ConversationGroupSection(ConversationGroup group) : SidebarSection
+{
+    private ConversationGroup _group = group;
+    public ConversationGroup Group { get => _group; set => Set(ref _group, value); }
+    internal Conversation? Draft { get; set; }
 }
 
 internal sealed partial class WorkspaceSession
@@ -74,6 +78,7 @@ internal sealed partial class WorkspaceSession
         {
             _canSaveConversationGroups = false;
             ConversationGroupError = "无法读取分组配置，请检查工作区后重启应用。";
+            RefreshSidebarConversations();
         }
     }
 
@@ -168,25 +173,13 @@ internal sealed partial class WorkspaceSession
         }).ToArray();
         _groupByConversation = groups.SelectMany(group => group.ConversationIds.Select(id => (ConversationId: id, GroupId: group.Id)))
             .ToDictionary(membership => membership.ConversationId, membership => membership.GroupId);
-        RefreshGroupedConversations(sections);
         if (!ConversationGroups.SequenceEqual(sections))
         {
             ConversationGroups = sections;
             Notify(nameof(ConversationGroups));
         }
-        NotifyVisibleHistory();
+        RefreshSidebarConversations();
         Notify(nameof(PageTitle));
-    }
-
-    private void RefreshGroupedConversations(IReadOnlyList<ConversationGroupSection> sections)
-    {
-        if (sections.Count == 0)
-            return;
-        var grouped = History.Where(conversation => _groupByConversation.ContainsKey(conversation.Id))
-            .OrderByDescending(conversation => conversation.IsPinned)
-            .ToLookup(conversation => _groupByConversation[conversation.Id]);
-        foreach (var section in sections)
-            section.UpdateConversations(grouped[section.Group.Id].ToArray());
     }
 
     private void ExpandConversationGroup(Guid? groupId)

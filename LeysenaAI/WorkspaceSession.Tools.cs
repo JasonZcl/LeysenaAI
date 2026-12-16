@@ -31,6 +31,7 @@ internal sealed partial class WorkspaceSession
     private ModelExchange Track(ModelSettings settings, ChatMessage reply, string activity, ChatTool tool = ChatTool.None) =>
         new(UsageSettings(settings, tool), activity, call =>
         {
+            if (reply.Usage.Count == 0) reply.FormatUsage(Usage.Money);
             reply.Usage = [.. reply.Usage, call];
             Usage.Record(call);
         }, status => reply.Notice = status, Usage.PriceFor(settings));

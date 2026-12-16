@@ -91,8 +91,15 @@ public sealed class ChatMessage : ObservableModel
             Notify(nameof(UsageDetail));
         }
     }
-    [JsonIgnore] public string UsageLabel => ApiUsage.Describe(Usage);
-    [JsonIgnore] public string UsageDetail => string.Join("\n", Usage.Select(call => call.Detail));
+    private Func<decimal, string> _formatCost = ApiUsage.Money;
+    internal void FormatUsage(Func<decimal, string> format)
+    {
+        _formatCost = format;
+        Notify(nameof(UsageLabel));
+        Notify(nameof(UsageDetail));
+    }
+    [JsonIgnore] public string UsageLabel => ApiUsage.Describe(Usage, _formatCost);
+    [JsonIgnore] public string UsageDetail => string.Join("\n", Usage.Select(call => call.DescribeDetail(_formatCost)));
     public IReadOnlyList<WebCitation> Sources { get => _sources; set => Set(ref _sources, value ?? []); }
     public IReadOnlyList<SandboxFile> Downloads { get => _downloads; set => Set(ref _downloads, value ?? []); }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -213,6 +220,7 @@ public sealed class Conversation : ObservableModel
     public ChatTool DraftTool { get => _draftTool; set => Set(ref _draftTool, value); }
     private bool _isSelected;
     private bool _isPinned;
+    private string _sidebarLocation = "";
 
     public Guid Id { get; init; } = Guid.NewGuid();
     public string Title { get => _title; set => Set(ref _title, value); }
@@ -221,6 +229,7 @@ public sealed class Conversation : ObservableModel
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.Now;
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? ProjectId { get; set; }
+    [JsonIgnore] public string SidebarLocation { get => _sidebarLocation; internal set => Set(ref _sidebarLocation, value); }
     public Guid? ModelId { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ModelSelection? ModelSelection { get; set; }

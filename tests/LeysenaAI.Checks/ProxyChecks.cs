@@ -78,7 +78,7 @@ internal static partial class Checks
         editor.Show();
         editor.UpdateLayout();
         void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        Verify(editor.FollowSystem.IsChecked == true && window.ProxyButton.IsVisible, "default and sidebar access");
+        Verify(editor.FollowSystem.IsChecked == true, "default to the system proxy");
         Capture((FrameworkElement)editor.Content, Path.Combine(root, "proxy-system.png"));
         Click(editor.SocksExample);
         Verify(editor.Custom.IsChecked == true && editor.AddressBox.Text == "socks5://127.0.0.1:1080", "SOCKS example selects manual mode");

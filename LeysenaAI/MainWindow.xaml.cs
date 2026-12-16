@@ -17,9 +17,9 @@ public partial class MainWindow : Window
     private bool _closeWhenIdle;
     private bool _isExporting;
 
-    internal MainWindow(WorkspaceStore store)
+    internal MainWindow(WorkspaceStore store, Func<CancellationToken, Task<PlanQuotaSnapshot>>? quotaReader = null)
     {
-        _workspace = new WorkspaceSession(store);
+        _workspace = new WorkspaceSession(store, quotaReader);
         if (Application.Current is App app)
             app.ApplyAppearance(_workspace.Appearance);
         InitializeComponent();
@@ -40,7 +40,11 @@ public partial class MainWindow : Window
         CommandManager.AddPreviewCanExecuteHandler(DraftBox, Draft_PreviewCanExecute);
         CommandManager.AddPreviewExecutedHandler(DraftBox, Draft_PreviewExecuted);
         _scheduleTimer.Tick += ScheduleTimer_Tick;
-        Loaded += (_, _) => _scheduleTimer.Start();
+        Loaded += (_, _) =>
+        {
+            _scheduleTimer.Start();
+            if (IsActive) _workspace.UpdateVisibleQuota();
+        };
         Deactivated += (_, _) => CloseComposerMenu();
     }
 
@@ -72,6 +76,11 @@ public partial class MainWindow : Window
 
     private void Workspace_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName == nameof(WorkspaceSession.Settings))
+        {
+            QuotaPopup.IsOpen = false;
+            if (IsActive) _workspace.UpdateVisibleQuota();
+        }
         if (e.PropertyName == nameof(WorkspaceSession.ProxyLabel))
             ComposerModelPicker.ResetCatalog();
         if (e.PropertyName == nameof(WorkspaceSession.IsIdle))
@@ -82,8 +91,11 @@ public partial class MainWindow : Window
             ComposerModelPicker.ResetCatalog();
         else if (e.PropertyName == nameof(WorkspaceSession.IsSearchingHistory))
             SidebarConversationsScroll.ScrollToTop();
+        else if (e.PropertyName == nameof(WorkspaceSession.ActiveProject) && _workspace.HasActiveProject && !_workspace.IsSearchingHistory)
+            RevealSidebarSelection();
         else if (e.PropertyName is nameof(WorkspaceSession.IsWorkbench) or nameof(WorkspaceSession.Current))
         {
+            QuotaPopup.IsOpen = false;
             if (!_workspace.IsWorkbench || e.PropertyName == nameof(WorkspaceSession.Current))
                 CloseVoicePanel();
             if (e.PropertyName == nameof(WorkspaceSession.Current))
@@ -147,6 +159,8 @@ public partial class MainWindow : Window
     private async void ScheduleTimer_Tick(object? sender, EventArgs e)
     {
         _workspace.Usage.RefreshDate();
+        if (!_closeWhenIdle && IsActive && WindowState != WindowState.Minimized)
+            _workspace.UpdateVisibleQuota();
         if (!_closeWhenIdle && _workspace.IsIdle)
             await _workspace.Automation.TickAsync(DateTimeOffset.UtcNow);
     }
@@ -223,7 +237,12 @@ public partial class MainWindow : Window
     private void Conversation_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button { DataContext: Conversation conversation })
+        {
+            var fromSearch = _workspace.IsSearchingHistory;
+            if (fromSearch) _workspace.HistoryQuery = "";
             OpenProjectConversation(conversation);
+            if (fromSearch && !_workspace.HasActiveProject) RevealSidebarSelection();
+        }
     }
 
     private void Task_Click(object sender, RoutedEventArgs e)
@@ -314,7 +333,9 @@ public partial class MainWindow : Window
 
     private void Settings_Click(object sender, RoutedEventArgs e) => OpenModelSettings(add: false);
 
-    private void PlanSetup_Click(object sender, RoutedEventArgs e)
+    private void PlanSetup_Click(object sender, RoutedEventArgs e) => OpenPlanSetup();
+
+    internal void OpenPlanSetup()
     {
         ModelPickerPopup.IsOpen = false;
         var window = new ModelSettingsWindow(_workspace) { Owner = this };
@@ -416,6 +437,12 @@ public partial class MainWindow : Window
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (e.Key == Key.Escape && HistorySearchBox.IsKeyboardFocusWithin && HistorySearchBox.Text.Length > 0)
+        {
+            e.Handled = true;
+            ClearHistorySearch_Click(sender, e);
+            return;
+        }
         if (VoicePanel.IsVisible && e.Key == Key.Escape)
         {
             e.Handled = true;
