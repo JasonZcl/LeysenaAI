@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 
 namespace LeysenaAI;
 
@@ -13,6 +14,12 @@ public partial class ScheduleEditorWindow : Window
     private readonly Guid? _projectId;
     private readonly bool _missingProject;
     private ToolBinding? _search;
+    private sealed record DeliveryOption(Guid? Id, string Title, string Detail)
+    {
+        public string FullLabel => $"{Title} · {Detail}";
+    }
+    private readonly List<DeliveryOption> _destinations = [];
+    private DeliveryOption _destination;
 
     private void UpdateSearch()
     {
@@ -49,6 +56,21 @@ public partial class ScheduleEditorWindow : Window
         FrequencyBox.SelectedIndex = (int)(job?.Frequency ?? ScheduleFrequency.Once);
         WorkflowBox.SelectedIndex = (int)(job?.Workflow ?? WorkflowKind.Document);
         PromptBox.Text = job?.Prompt ?? "";
+        var targetId = job?.DeliveryConversationId;
+        _destinations.Add(new(null, "默认位置", "每次新建对话，行情播报沿用原会话或专用会话"));
+        var seen = new HashSet<(string Title, string Detail)>();
+        foreach (var chat in workspace.History)
+        {
+            var location = chat.SidebarLocation.ReplaceLineEndings(" · ");
+            var detail = $"{location} · {chat.UpdatedAt.ToLocalTime():yyyy-MM-dd HH:mm}";
+            var title = seen.Add((chat.Title, detail)) ? chat.Title : $"{chat.Title} · {chat.Id.ToString("N")[..6]}";
+            _destinations.Add(new(chat.Id, title, detail));
+        }
+        // Never silently redirect a task when a previously bound chat could not be loaded.
+        _destination = _destinations.FirstOrDefault(item => item.Id == targetId)
+            ?? new(targetId, "原会话不可用", "保留原绑定，或选择其他会话");
+        if (!_destinations.Contains(_destination)) _destinations.Insert(1, _destination);
+        ShowDestination(_destination);
         EnabledBox.IsChecked = job?.Enabled ?? true;
         WebSearchBox.IsChecked = job?.WebSearch == true;
 
@@ -86,6 +108,69 @@ public partial class ScheduleEditorWindow : Window
             DocumentsHint.Text = "有引用资料已移除，可为计划选择新的资料。";
         DocumentsBox.SelectionChanged += (_, _) => UpdateSearch();
         UpdateSearch();
+    }
+
+    private void ShowDestination(DeliveryOption option)
+    {
+        _destination = option;
+        DeliveryLabel.Text = option.Id == null ? "默认位置" : option.FullLabel;
+        DeliveryButton.ToolTip = option.FullLabel;
+    }
+
+    private void Delivery_Click(object sender, RoutedEventArgs e) => DeliveryPopup.IsOpen = true;
+
+    private void Delivery_Opened(object sender, EventArgs e)
+    {
+        DeliveryButton.IsHitTestVisible = false;
+        DeliveryFilter.Clear();
+        DeliveryList.ItemsSource = _destinations;
+        DeliveryList.SelectedItem = _destination;
+        DeliveryList.ScrollIntoView(_destination);
+        DeliveryFilter.Focus();
+    }
+
+    private void Delivery_Closed(object sender, EventArgs e) => DeliveryButton.IsHitTestVisible = true;
+
+    private void DeliveryFilter_Changed(object sender, TextChangedEventArgs e)
+    {
+        var query = DeliveryFilter.Text.Trim();
+        DeliveryPlaceholder.Visibility = DeliveryFilter.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        DeliveryList.ItemsSource = query.Length == 0 ? _destinations :
+            _destinations.Where(item => item.FullLabel.Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
+        DeliveryList.SelectedItem = query.Length == 0 ? _destination : DeliveryList.Items.OfType<DeliveryOption>().FirstOrDefault();
+        if (DeliveryList.SelectedItem != null) DeliveryList.ScrollIntoView(DeliveryList.SelectedItem);
+        DeliveryEmpty.Visibility = DeliveryList.HasItems ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void DeliveryList_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (e.OriginalSource is DependencyObject source &&
+            ItemsControl.ContainerFromElement(DeliveryList, source) is ListBoxItem { DataContext: DeliveryOption option })
+        {
+            ShowDestination(option);
+            DeliveryPopup.IsOpen = false;
+            DeliveryButton.Focus();
+        }
+    }
+
+    private void Delivery_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Down && DeliveryFilter.IsKeyboardFocusWithin && DeliveryList.HasItems)
+        {
+            DeliveryList.Focus();
+            e.Handled = true;
+        }
+        else if (e.Key is Key.Enter or Key.Escape)
+        {
+            e.Handled = true;
+            if (e.Key == Key.Enter)
+            {
+                if (DeliveryList.SelectedItem is not DeliveryOption option) return;
+                ShowDestination(option);
+            }
+            DeliveryPopup.IsOpen = false;
+            DeliveryButton.Focus();
+        }
     }
 
     private void Frequency_Changed(object sender, SelectionChangedEventArgs e)
@@ -162,6 +247,7 @@ public partial class ScheduleEditorWindow : Window
             WebSearch = WebSearchBox.IsChecked == true, SearchService = _search,
             ModelId = model?.Id ?? Guid.Empty,
             ProjectId = _projectId,
+            DeliveryConversationId = _destination.Id,
             ModelSelection = model != null && ReferenceEquals(model, _selectedVariant) ? _selection : null,
             Workflow = workflow,
             Frequency = frequency,

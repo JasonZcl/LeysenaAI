@@ -14,6 +14,9 @@ public sealed record ScheduledJob
     public Guid ModelId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? ProjectId { get; init; }
+    // Delivery is independent from the task's model, project and execution permissions.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? DeliveryConversationId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ModelSelection? ModelSelection { get; init; }
     public WorkflowKind Workflow { get; init; }
@@ -227,19 +230,37 @@ internal sealed class ScheduledTasks : ObservableModel
 
     public HashSet<Guid> JobIdsFor(Conversation conversation)
     {
-        var ids = conversation.Messages.Where(message => message.ScheduledJobId.HasValue)
-            .Select(message => message.ScheduledJobId!.Value).ToHashSet();
-        var runIds = conversation.Messages.Where(message => message.ScheduledRunId.HasValue)
-            .Select(message => message.ScheduledRunId!.Value).ToHashSet();
-        foreach (var run in _data.Runs.Where(run => run.ConversationId == conversation.Id || runIds.Contains(run.Id)))
-            ids.Add(run.JobId);
-        return ids;
+        // Only original creation cards provide a default owner. Receipts, previous
+        // deliveries and archived runs are historical facts, not live bindings.
+        var createdHere = conversation.Messages
+            .Where(m => m.IsScheduleConfirmation && !m.IsScheduleNote && m.ScheduledJobId.HasValue)
+            .Select(m => m.ScheduledJobId!.Value).ToHashSet();
+        return Jobs.Where(job => job.DeliveryConversationId is { } destination
+                ? destination == conversation.Id
+                : createdHere.Contains(job.Id) || job.Id == conversation.Id && StockBriefing.Matches(job.Prompt))
+            .Select(job => job.Id).ToHashSet();
     }
 
     public IReadOnlyList<ScheduledRun> RunsFor(HashSet<Guid> jobs) =>
         _data.Runs.Where(run => jobs.Contains(run.JobId)).Take(60).ToArray();
     public string Notice { get => _notice; set => Set(ref _notice, value); }
     public bool IsExecuting { get => _isExecuting; private set => Set(ref _isExecuting, value); }
+
+    internal bool BindDelivery(IReadOnlySet<Guid> ids, Guid conversationId)
+    {
+        if (IsExecuting || ids.Count == 0 || conversationId == Guid.Empty || Jobs.Count(job => ids.Contains(job.Id)) != ids.Count)
+        {
+            Notice = IsExecuting ? "任务正在执行，请稍后再绑定。" : "任务列表已变化，请重新选择。";
+            return false;
+        }
+        if (Jobs.Any(job => ids.Contains(job.Id) && job.DeliveryConversationId != conversationId))
+        {
+            var jobs = Jobs.Select(job => ids.Contains(job.Id) ? job with { DeliveryConversationId = conversationId } : job).ToArray();
+            if (!Commit(_data with { Jobs = jobs })) return false;
+        }
+        Notice = "已将后续运行结果绑定到该会话。";
+        return true;
+    }
 
     public bool SaveJob(ScheduledJob job)
     {

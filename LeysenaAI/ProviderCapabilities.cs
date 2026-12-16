@@ -67,7 +67,7 @@ internal static class ProviderCapabilities
     {
         "glm" when count > 0 => "智谱 GLM-Image 支持文生图，请移除参考图或选择其他编辑服务。",
         "siliconflow" when count > 3 => "硅基流动图片编辑最多传入 3 张图片。",
-        "siliconflow" when count > 0 && service.Model == "Qwen/Qwen-Image" =>
+        "siliconflow" when count > 0 && ModelAvailability.IdComparer.Equals(service.Model, "Qwen/Qwen-Image") =>
             "请在「工具与计价」选择硅基流动图片编辑模型，例如 Qwen/Qwen-Image-Edit-2509。",
         "grok" when count > 1 => "请仅保留一张 Grok 编辑参考图。",
         _ => null

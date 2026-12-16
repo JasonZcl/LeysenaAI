@@ -128,7 +128,9 @@ internal static partial class Checks
             {
                 Verify(plan, "account-specific model catalog");
                 CatalogReads++;
-                return WithQuota(Json(new { models = new[] { new { slug = "gpt-6.3-astra", display_name = "Astra", visibility = "list" },
+                return WithQuota(Json(new { models = new object[] { new { slug = "gpt-6.3-astra", display_name = "Astra", visibility = "LIST" },
+                    new { slug = " GPT-6.3-ASTRA ", display_name = "Duplicate", visibility = "list" },
+                    new { slug = "old-model", display_name = "Gone", visibility = "list", status = "Retired" },
                     new { slug = "private-test", display_name = "Hidden", visibility = "hide" } } }), 7);
             }
             Sent.Add(plan ? "plan" : "api");

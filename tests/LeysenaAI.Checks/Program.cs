@@ -59,6 +59,10 @@ internal static partial class Checks
                 UsageTrendChecks(root);
                 await UsageScopeChecks(root);
                 await LegacyUsageChecks(root);
+                ScheduleRemovalRequestChecks();
+                await ModelCatalogChecks();
+                await ModelCatalogUiChecks(root);
+                await ChatScheduleRemovalChecks(root);
                 await ChatQuotaChecks(root);
                 await QuotaResetChecks();
                 PlanResponseQuotaChecks();
@@ -259,9 +263,11 @@ internal static partial class Checks
         await using var mock = builder.Build();
         mock.UseWebSockets();
         mock.MapGet("/realtime", MockVoice);
+        var deliveryRequests = new ConcurrentQueue<string>();
         mock.MapPost("/v1/chat/completions", async context =>
         {
             using var body = await JsonDocument.ParseAsync(context.Request.Body);
+            deliveryRequests.Enqueue(body.RootElement.GetRawText());
             var enabled = body.RootElement.TryGetProperty("stream_options", out var options) && options.GetProperty("include_usage").GetBoolean();
             context.Response.ContentType = "text/event-stream";
             await context.Response.WriteAsync("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n");
@@ -319,6 +325,8 @@ internal static partial class Checks
         var profile = Official with { BaseUrl = mock.Urls.Single() + "/v1", PresetId = "custom" };
         var compatible = profile with { Id = Guid.NewGuid(), Provider = ModelProvider.Compatible };
         await ProjectSidebarChecks(root, compatible);
+        deliveryRequests.Clear();
+        await ScheduleDeliveryChecks(root, compatible, deliveryRequests);
         var window = Open(root);
         var session = (WorkspaceSession)window.DataContext;
         foreach (var enabled in new[] { false, true })

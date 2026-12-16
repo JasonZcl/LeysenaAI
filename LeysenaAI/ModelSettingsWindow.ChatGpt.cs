@@ -133,15 +133,15 @@ public partial class ModelSettingsWindow
         ShowCatalogStatus("正在获取会员可用模型…");
         try
         {
-            var models = await _workspace.ChatGpt.ModelsAsync(account.Id, cancel.Token);
+            var catalog = await _workspace.ChatGpt.CatalogAsync(account.Id, cancel.Token);
             if (_catalogLoad != load) return;
-            var ids = models.Select(m => m.Id).ToArray();
-            var current = ModelBox.Text;
-            var matched = ids.Contains(current, StringComparer.Ordinal);
+            var ids = catalog.Models;
+            var current = ModelBox.Text.Trim();
+            var matched = ids.Contains(current, ModelAvailability.IdComparer);
             SetModelOptions(ids, current.Length == 0 ? ids.FirstOrDefault() ?? "" : current);
             _hasAccountModelOptions = true;
-            ShowCatalogStatus(ids.Length == 0 ? "该账号没有返回可选的会员模型。" :
-                !matched && current.Length > 0 ? "当前型号不在会员目录中，请选择可用模型。" : $"已获取 {ids.Length} 个会员可用模型。");
+            ShowCatalogStatus(ids.Count == 0 ? "该账号没有返回可选的会员模型。" :
+                !matched && current.Length > 0 ? "当前型号不在会员目录中，请选择可用模型。" : $"已获取 {ids.Count} 个会员可用模型。");
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
         catch (AssistantException ex) { if (_catalogLoad == load) ShowCatalogStatus(ex.Message, true); }

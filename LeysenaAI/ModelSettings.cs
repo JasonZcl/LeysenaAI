@@ -118,7 +118,7 @@ public sealed record ModelSettings
 
     internal bool IsValid => IsConnectionValid && IsModelName(Model);
 
-    internal static bool IsModelName(string? name) =>
+    internal static bool IsModelName([NotNullWhen(true)] string? name) =>
         !string.IsNullOrWhiteSpace(name) && name.Length <= 200 && !name.Any(char.IsWhiteSpace);
 }
 
@@ -129,7 +129,7 @@ public sealed record ModelSelection(string Model, string? ServiceTier, string? R
             ? connection with
             {
                 Model = Model,
-                Name = Model == connection.Model ? connection.Name : "",
+                Name = ModelAvailability.IdComparer.Equals(Model, connection.Model) ? connection.Name : "",
                 ServiceTier = ServiceTier,
                 ReasoningEffort = ReasoningEffort
             }

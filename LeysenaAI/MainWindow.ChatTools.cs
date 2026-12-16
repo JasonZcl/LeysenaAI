@@ -335,9 +335,7 @@ public partial class MainWindow
         if (_chatRunJobId is { } selectedId && !ids.Contains(selectedId))
             _chatRunJobId = null;
         var shown = _chatRunJobId is { } id ? new HashSet<Guid> { id } : ids;
-        var job = _workspace.Automation.Jobs.FirstOrDefault(item => shown.Count == 1 && shown.Contains(item.Id));
-        ChatRunPlan.DataContext = job;
-        ChatRunPlan.Visibility = job == null ? Visibility.Collapsed : Visibility.Visible;
+        ChatRunPlans.ItemsSource = _workspace.ChatPlans.Where(card => shown.Contains(card.Job.Id)).ToArray();
         var runs = _workspace.Automation.RunsFor(shown);
         ChatRunList.ItemsSource = runs;
         ChatRunsEmpty.Visibility = runs.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -345,8 +343,11 @@ public partial class MainWindow
 
     private void ChatRuns_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { DataContext: ChatMessage { ScheduledJobId: { } jobId } })
-            _chatRunJobId = jobId;
+        if (sender is Button { DataContext: ChatScheduleCard card })
+        {
+            if (!_workspace.CanManageSchedule(card)) return;
+            _chatRunJobId = card.Job.Id;
+        }
         else if (ChatRunsPanel.Visibility == Visibility.Visible)
         {
             CloseChatRuns();
@@ -363,20 +364,39 @@ public partial class MainWindow
 
     private void CloseChatRuns()
     {
+        if (_workspace.ChatPlans.Any(card => card.Confirming))
+            _workspace.CancelScheduleRemoval();
         ChatRunsPanel.Visibility = Visibility.Collapsed;
+        ChatRunPlans.ItemsSource = null;
+        ChatRunList.ItemsSource = null;
         _chatRunJobId = null;
     }
 
     private void ToggleChatPlan_Click(object sender, RoutedEventArgs e)
     {
-        if (ChatRunPlan.DataContext is ScheduledJob job)
-            _workspace.Automation.Toggle(job);
+        if (sender is Button { DataContext: ChatScheduleCard card } && _workspace.CanManageSchedule(card))
+            _workspace.Automation.Toggle(card.Job);
     }
 
     private async void RunChatPlan_Click(object sender, RoutedEventArgs e)
     {
-        if (_workspace.IsIdle && ChatRunPlan.DataContext is ScheduledJob job)
-            await _workspace.Automation.RunNowAsync(job);
+        if (_workspace.IsIdle && sender is Button { DataContext: ChatScheduleCard card } && _workspace.CanManageSchedule(card))
+            await _workspace.Automation.RunNowAsync(card.Job);
+    }
+
+    private void RequestChatRemoval_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: ChatScheduleCard card })
+            _workspace.RequestScheduleRemoval(card);
+    }
+
+    private void CancelChatRemoval_Click(object sender, RoutedEventArgs e) => _workspace.CancelScheduleRemoval();
+
+    private void ConfirmChatRemoval_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { DataContext: ChatScheduleCard card }) return;
+        _workspace.ConfirmScheduleRemoval(card);
+        ShowLastMessage();
     }
 
     private void OpenChatRun_Click(object sender, RoutedEventArgs e)

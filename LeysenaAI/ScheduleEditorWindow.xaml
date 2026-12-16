@@ -25,8 +25,62 @@
                     </DockPanel>
                 </Border>
 
-                <TextBlock Text="任务名称" Style="{StaticResource FieldLabel}" />
-                <TextBox x:Name="NameBox" Style="{StaticResource TextField}" AutomationProperties.Name="任务名称" MaxLength="80" />
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Margin="0,0,10,0">
+                        <TextBlock Text="任务名称" Style="{StaticResource FieldLabel}" />
+                        <TextBox x:Name="NameBox" Style="{StaticResource TextField}" AutomationProperties.Name="任务名称" MaxLength="80" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1">
+                        <TextBlock Text="结果发送到" Style="{StaticResource FieldLabel}" />
+                        <Button x:Name="DeliveryButton" Style="{StaticResource ButtonBase}" Height="41" Padding="11,0,10,0"
+                                HorizontalContentAlignment="Stretch" Background="{DynamicResource FieldBrush}" BorderBrush="{DynamicResource FieldBorderBrush}"
+                                Click="Delivery_Click" AutomationProperties.Name="结果发送到" AutomationProperties.HelpText="{Binding Text, ElementName=DeliveryLabel}">
+                            <DockPanel>
+                                <ContentControl DockPanel.Dock="Right" Style="{StaticResource Icon}" Content="{StaticResource IconDown}"
+                                                Foreground="{DynamicResource AccentBrush}" Width="16" Height="16" Margin="6,0,0,0" />
+                                <TextBlock x:Name="DeliveryLabel" TextTrimming="CharacterEllipsis" FontSize="14" />
+                            </DockPanel>
+                        </Button>
+                        <Popup x:Name="DeliveryPopup" PlacementTarget="{Binding ElementName=DeliveryButton}" Placement="Bottom"
+                               AllowsTransparency="True" StaysOpen="False" VerticalOffset="3" Opened="Delivery_Opened" Closed="Delivery_Closed">
+                            <Border Width="{Binding ActualWidth, ElementName=DeliveryButton}" Background="{DynamicResource SurfaceBrush}"
+                                    BorderBrush="{DynamicResource FieldBorderBrush}" BorderThickness="1" CornerRadius="9" Padding="5"
+                                    PreviewKeyDown="Delivery_KeyDown" KeyboardNavigation.TabNavigation="Cycle">
+                                <DockPanel>
+                                    <Grid DockPanel.Dock="Top" Margin="0,0,0,4">
+                                        <TextBox x:Name="DeliveryFilter" Style="{StaticResource TextField}" MinHeight="32"
+                                                 FontSize="13" Padding="8,5" MaxLength="100" TextChanged="DeliveryFilter_Changed"
+                                                 AutomationProperties.Name="搜索会话、项目或分组" />
+                                        <TextBlock x:Name="DeliveryPlaceholder" VerticalAlignment="Center" Margin="9,0,0,0" FontSize="12"
+                                                   Foreground="{DynamicResource MutedBrush}" IsHitTestVisible="False" Text="搜索会话、项目或分组" />
+                                    </Grid>
+                                    <TextBlock DockPanel.Dock="Bottom" Text="仅更改接收位置，不改变任务的项目或模型。" Style="{StaticResource MutedText}"
+                                               Margin="7,6" FontSize="12" />
+                                    <Grid>
+                                        <ListBox x:Name="DeliveryList" Background="Transparent" BorderThickness="0" MaxHeight="228" SelectedValuePath="Id"
+                                                 ItemContainerStyle="{StaticResource SelectableRow}" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                                 AutomationProperties.Name="接收会话" PreviewMouseLeftButtonUp="DeliveryList_Click">
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel ToolTip="{Binding FullLabel}">
+                                                        <TextBlock Text="{Binding Title}" Foreground="{DynamicResource TextBrush}" TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Text="{Binding Detail}" Foreground="{DynamicResource MutedBrush}" FontSize="11"
+                                                                   Margin="0,3,0,0" TextTrimming="CharacterEllipsis" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+                                        <TextBlock x:Name="DeliveryEmpty" Visibility="Collapsed" Text="没有匹配的会话" Style="{StaticResource MutedText}" Margin="10" />
+                                    </Grid>
+                                </DockPanel>
+                            </Border>
+                        </Popup>
+                    </StackPanel>
+                </Grid>
 
                 <Grid>
                     <Grid.ColumnDefinitions>

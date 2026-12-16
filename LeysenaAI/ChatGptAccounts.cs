@@ -325,8 +325,14 @@ internal sealed class ChatGptAccounts
         return doc;
     }
 
-    internal Task<IReadOnlyList<ChatGptModel>> ModelsAsync(Guid id, CancellationToken token) =>
-        ProtectedAsync<IReadOnlyList<ChatGptModel>>(async (http, ct) =>
+    internal async Task<IReadOnlyList<ChatGptModel>> ModelsAsync(Guid id, CancellationToken token)
+    {
+        var catalog = await CatalogAsync(id, token);
+        return catalog.Models.Select(model => new ChatGptModel(model, catalog.PlanNames![model])).ToArray();
+    }
+
+    internal Task<ModelDirectory> CatalogAsync(Guid id, CancellationToken token) =>
+        ProtectedAsync<ModelDirectory>(async (http, ct) =>
         {
             var access = await AccessAsync(id, ct);
             using var request = new HttpRequestMessage(HttpMethod.Get, ModelSettings.OpenAiBase + "/models");
@@ -338,13 +344,20 @@ internal sealed class ChatGptAccounts
             using var doc = JsonDocument.Parse(await ModelClient.ReadBoundedAsync(response, 2 * 1024 * 1024, ct));
             var list = Property(doc.RootElement, "models");
             if (list.ValueKind != JsonValueKind.Array) throw new AssistantException("未取得 ChatGPT 会员模型目录。");
-            var models = new List<ChatGptModel>();
+            var names = new Dictionary<string, string>(ModelAvailability.IdComparer);
+            var excluded = new HashSet<string>(ModelAvailability.IdComparer);
+            var now = DateTimeOffset.UtcNow;
             foreach (var item in list.EnumerateArray())
             {
-                var slug = Text(item, "slug");
-                if (Text(item, "visibility") == "list" && ModelSettings.IsModelName(slug))
-                    models.Add(new ChatGptModel(slug!, Text(item, "display_name") ?? slug!));
+                var slug = Text(item, "slug")?.Trim();
+                if (!ModelSettings.IsModelName(slug)) continue;
+                if (!string.Equals(Text(item, "visibility"), "list", StringComparison.OrdinalIgnoreCase) ||
+                    ModelAvailability.IsUnavailable(item, now))
+                    excluded.Add(slug);
+                else
+                    names.TryAdd(slug, Text(item, "display_name") ?? slug);
             }
-            return models.DistinctBy(m => m.Id).ToArray();
+            foreach (var slug in excluded) names.Remove(slug);
+            return new ModelDirectory(names.Keys.ToArray(), Excluded: excluded, PlanNames: names);
         }, token);
 }

@@ -109,6 +109,7 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         LoadProjectSidebar();
         LoadConversationGroups();
         Automation = new ScheduledTasks(store, ExecuteScheduledAsync, RecoverScheduledRun, BindScheduleTargets);
+        Automation.PropertyChanged += ScheduleOwnershipChanged;
         if (Proxy.Mode == ProxyMode.Unavailable)
             Notice = "代理设置无法读取，已暂停联网。请打开「网络代理」重新设置。";
     }
@@ -467,6 +468,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
     {
         var conversation = Current;
         var input = (source?.Text ?? conversation.Draft).Trim();
+        if (TryManageScheduleDelivery(input, source))
+            return true;
         var explicitIntent = ScheduleRequest.IsCreationRequest(input);
         var create = requested || explicitIntent;
         var isTimingReply = ScheduleRequest.IsTimingReply(input);
@@ -583,7 +586,7 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         return true;
     }
 
-    private void RecordScheduleMessage(ChatMessage? submitted, ChatMessage reply, string title, Guid? modelId = null,
+    private bool RecordScheduleMessage(ChatMessage? submitted, ChatMessage reply, string title, Guid? modelId = null,
         ModelSelection? selection = null)
     {
         var conversation = Current;
@@ -606,7 +609,7 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         UpdateHistory(conversation);
         RefreshNavigation();
         Notice = "";
-        Save(conversation);
+        return Save(conversation);
     }
 
     public void OpenArtifacts()
@@ -812,6 +815,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         var current = Settings;
         var selection = current.Id == connectionId && current.Model == model
             ? CurrentModelSelection
+            : current.Id == connectionId && ModelAvailability.IdComparer.Equals(current.Model, model)
+                ? new ModelSelection(model, current.ServiceTier, current.ReasoningEffort)
             : model == profile.Model ? null : new ModelSelection(model, null, null);
         return UseModel(profile, selection, remember: true);
     }
@@ -861,6 +866,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             return;
         }
         if (!CanSend)
+            return;
+        if (TryManageScheduleDelivery(Current.Draft.Trim(), null))
             return;
 
         var request = new ChatMessage
@@ -969,21 +976,24 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
 
     private async Task<ScheduledRun> ExecuteScheduledAsync(ScheduledJob job, ScheduledRun run)
     {
+        var target = job.DeliveryConversationId is { } id ? History.FirstOrDefault(c => c.Id == id) : null;
+        if (job.DeliveryConversationId.HasValue && target == null)
+            return run with { State = ReplyState.Failed, Notice = "绑定的会话不存在或无法读取，请重新绑定或在任务设置中更改结果去向。" };
         if (StockBriefing.Matches(job.Prompt))
-            return await ExecuteStockBriefingAsync(job, run);
+            return await ExecuteStockBriefingAsync(job, run, target);
 
         var settings = ResolveModel(job.ModelId, job.ModelSelection);
         if (!settings.IsValid || job.ExecutionEndpoint != ToolBinding.Fingerprint(settings) ||
             !ModelSettings.IsModelName(job.ModelSelection?.Model) || job.WebSearch && job.SearchService == null)
-            return run with { State = ReplyState.Failed, Notice = "任务执行连接已移除或地址已更改，请编辑任务并核对执行模型。" };
+            return ScheduleFailure(target, run, "任务执行连接已移除或地址已更改，请编辑任务并核对执行模型。");
         if (job.ProjectId.HasValue && FindProject(job.ProjectId) == null)
-            return run with { State = ReplyState.Failed, Notice = "关联项目已移除或无法读取，请检查项目设置。" };
+            return ScheduleFailure(target, run, "关联项目已移除或无法读取，请检查项目设置。");
         var references = new List<TextAttachment>();
         foreach (var documentId in job.DocumentIds)
         {
             var document = Library.Find(documentId);
             if (document == null)
-                return run with { State = ReplyState.Failed, Notice = "计划引用的资料已移除，请编辑定时任务。" };
+                return ScheduleFailure(target, run, "计划引用的资料已移除，请编辑定时任务。");
             references.Add(document.ToAttachment());
         }
 
@@ -994,17 +1004,18 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             SearchService = job.WebSearch ? job.SearchService : null };
         var issue = RequestIssue(request, settings, job.ProjectId);
         if (issue != null)
-            return run with { State = ReplyState.Failed, Notice = issue };
+            return ScheduleFailure(target, run, issue);
 
-        var conversation = new Conversation
+        var conversation = target ?? new Conversation
         {
             Id = run.Id, ProjectId = job.ProjectId, ModelId = settings.Id, ModelSelection = job.ModelSelection
         };
-        var reply = await RunAsync(conversation, request, settings, run);
-        return run with { State = reply.State, Notice = reply.Notice, ConversationId = conversation.Id };
+        var reply = await RunAsync(conversation, request, settings, run, deliveryJob: target == null ? null : job);
+        var completed = run with { State = reply.State, Notice = reply.Notice, ConversationId = conversation.Id };
+        return target == null ? completed : ReportScheduledDelivery(target, completed);
     }
 
-    private async Task<ScheduledRun> ExecuteStockBriefingAsync(ScheduledJob job, ScheduledRun run)
+    private async Task<ScheduledRun> ExecuteStockBriefingAsync(ScheduledJob job, ScheduledRun run, Conversation? target)
     {
         var output = await StockBriefing.RunAsync(job.Prompt, run.StartedAt, _store,
             allowNetwork: run.Manual || !RequiresApproval(reason: null));
@@ -1012,25 +1023,19 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         if (output.State == ReplyState.Skipped)
             return completed;
 
-        var conversation = History.FirstOrDefault(item => item.Messages.Any(message =>
-                message.IsScheduleConfirmation && message.ScheduledJobId == job.Id))
+        var conversation = target ?? History.FirstOrDefault(item => item.Messages.Any(message =>
+                message.IsScheduleConfirmation && !message.IsScheduleNote && message.ScheduledJobId == job.Id))
             ?? History.FirstOrDefault(item => item.Id == job.Id)
             ?? new Conversation { Id = job.Id, Title = job.Name, ProjectId = job.ProjectId, ModelId = job.ModelId };
-        conversation.Messages.Add(new ChatMessage
+        return AppendScheduledNote(conversation, completed, new ChatMessage
         {
-            ModelLabel = "定时播报",
+            ModelLabel = target == null ? "定时播报" : $"定时播报 · {job.Name}",
             ScheduledRunId = run.Id,
             IsScheduleNote = true,
             Text = output.Text,
             Notice = output.State == ReplyState.Failed ? "" : output.Notice,
             State = output.State
         });
-        UpdateHistory(conversation);
-        if (ReferenceEquals(Current, conversation))
-            RefreshNavigation();
-        Save(conversation);
-        ScheduledMessageAdded?.Invoke(conversation);
-        return completed with { ConversationId = conversation.Id };
     }
 
     private ScheduledRun RecoverScheduledRun(ScheduledRun run)
@@ -1044,16 +1049,20 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
     }
 
     private async Task<ChatMessage> RunAsync(Conversation conversation, ChatMessage request, ModelSettings settings,
-        ScheduledRun? schedule = null, int? historyEnd = null, CodeTurn? code = null)
+        ScheduledRun? schedule = null, int? historyEnd = null, CodeTurn? code = null, ScheduledJob? deliveryJob = null)
     {
         var plan = PlanTools(settings, request.Tool, request.SearchService, request.Images.Count > 0);
         using var cancellation = new CancellationTokenSource();
         _runningConversation = conversation;
         _runCancellation = cancellation;
-        if (ReferenceEquals(conversation, Current) && !HasSelectedConnection)
-            conversation.ModelSelection = CurrentModelSelection;
-        conversation.ModelId = settings.Id;
-        var history = conversation.Messages.Take(historyEnd ?? conversation.Messages.Count)
+        if (deliveryJob == null)
+        {
+            if (ReferenceEquals(conversation, Current) && !HasSelectedConnection)
+                conversation.ModelSelection = CurrentModelSelection;
+            conversation.ModelId = settings.Id;
+        }
+        // A destination is an inbox only. Never include its transcript or change the chosen model.
+        var history = schedule != null ? [] : conversation.Messages.Take(historyEnd ?? conversation.Messages.Count)
             .Where(message => !message.IsScheduleNote && message.ScheduledJobId == null).ToArray();
         if (code != null)
             history = history.Select(message => new ChatMessage
@@ -1063,7 +1072,9 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         var workflow = request.Workflow is { } kind ? OfficeWorkflows.Get(kind) : null;
         var reply = new ChatMessage
         {
-            ModelLabel = request.Tool == ChatTool.Image ? plan.Steps[0].Service.Model : settings.Model,
+            ModelLabel = deliveryJob != null ? $"定时任务 · {deliveryJob.Name} · {settings.Model}" :
+                request.Tool == ChatTool.Image ? plan.Steps[0].Service.Model : settings.Model,
+            IsScheduleNote = deliveryJob != null,
             Tool = request.Tool,
             IsCodeSuggestion = code != null,
             CodeMode = code?.Mode ?? CodeRequestMode.Chat,
@@ -1081,7 +1092,7 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             RetireFirstMessageDraft(conversation);
         }
 
-        conversation.Messages.Add(request);
+        if (deliveryJob == null) conversation.Messages.Add(request);
         conversation.Messages.Add(reply);
         conversation.IsSelected = IsWorkbench && ReferenceEquals(conversation, Current);
         UpdateHistory(conversation);
@@ -1146,7 +1157,8 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
             var activity = schedule != null ? "定时任务" : code != null ? "项目代码" :
                 request.Tool != ChatTool.None ? request.Tool.Label() : workflow != null ? "生成文档" : "聊天";
             var (text, toolStatus) = await RunWithToolsAsync(settings, history, modelRequest, reply, plan, AddDelta,
-                schedule?.StartedAt, code == null ? null : codeInstructions, ProjectContextFor(conversation, request),
+                schedule?.StartedAt, code == null ? null : codeInstructions,
+                ProjectContextFor(deliveryJob == null ? conversation.ProjectId : deliveryJob.ProjectId, conversation.Id, request),
                 pages.Length > 0, activity, cancellation.Token);
             cancellation.Token.ThrowIfCancellationRequested();
             if (code is { Mode: not CodeRequestMode.Inspect } && input != null)
@@ -1354,6 +1366,7 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
 
     private void RefreshNavigation()
     {
+        RefreshScheduleCards();
         Notify(nameof(ShowTasks));
         Notify(nameof(ShowUsage));
         Notify(nameof(ShowToolSettings));
@@ -1384,6 +1397,7 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         ChatQuota.Dispose();
         Quota.Dispose();
         Library.Documents.CollectionChanged -= ProjectLibrary_Changed;
+        Automation.PropertyChanged -= ScheduleOwnershipChanged;
         SaveProjectSidebar();
         foreach (var conversation in _unsaved.ToArray())
             Save(conversation);
