@@ -103,7 +103,7 @@ internal sealed partial class WorkspaceSession
             var binding = tool == ChatTool.Search ? scheduledSearch ?? ToolServices.Search : ToolServices.Get(tool);
             var service = ToolRouting.Resolve(main, tool, binding, ConfiguredModels);
             if (tool == ChatTool.Image && editImage && service.Service() == "siliconflow" &&
-                binding == null && service.Model == "Qwen/Qwen-Image")
+                binding == null && ModelAvailability.IdComparer.Equals(service.Model, "Qwen/Qwen-Image"))
                 service = service with { Model = "Qwen/Qwen-Image-Edit-2509" };
             return new ToolPlan(tool, [new(tool, service)]);
         }

@@ -116,6 +116,33 @@ public sealed class ChatMessage : ObservableModel
     public Guid? ScheduledRunId { get; init; }
     public Guid? ScheduledJobId { get; init; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid[]? ScheduleBatchIds { get; init; }
+    private IReadOnlyList<ChatScheduleCard> _scheduleCards = [];
+    private string? _scheduleDisplayText;
+    [JsonIgnore] public IReadOnlyList<ChatScheduleCard> ScheduleCards
+    {
+        get => _scheduleCards;
+        internal set => Set(ref _scheduleCards, value);
+    }
+    [JsonIgnore] public string ScheduleDisplayText
+    {
+        get => _scheduleDisplayText ?? Text;
+        internal set => Set(ref _scheduleDisplayText, value);
+    }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ScheduleBindingChoice[]? ScheduleChoices { get; init; }
+    [JsonIgnore] public bool HasScheduleChoices => ScheduleChoices is { Length: > 0 };
+    private bool _scheduleChoicesExpired;
+    [JsonIgnore] public bool ScheduleChoicesExpired
+    {
+        get => _scheduleChoicesExpired;
+        internal set => Set(ref _scheduleChoicesExpired, value);
+    }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AwaitingScheduleChoice { get; init; }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool IsScheduleNote { get; init; }
 
@@ -126,11 +153,13 @@ public sealed class ChatMessage : ObservableModel
     internal CodeRequestMode CodeMode { get; init; }
 
     [JsonIgnore]
-    public bool CanCreateSchedule => IsUser && !IsScheduleNote && ScheduledJobId == null &&
-        (Text.Contains("定时", StringComparison.Ordinal) || ScheduleRequest.IsCreationRequest(Text));
+    public bool CanCreateSchedule => IsUser && !IsScheduleNote && ScheduledJobId == null && !ScheduleRemovalRequest.TryParse(Text, out _) &&
+        (Text.Contains("定时", StringComparison.Ordinal) || ScheduleRequest.IsCreationRequest(Text) || ScheduleBindingRequest.IsRequest(Text));
+    [JsonIgnore] public string ScheduleActionLabel => ScheduleBindingRequest.IsRequest(Text) ? "绑定已有任务" :
+        ScheduleBindingRequest.IsListRequest(Text) ? "查看定时任务" : "设为定时任务";
 
     [JsonIgnore]
-    public bool IsScheduleConfirmation => !IsUser && ScheduledJobId.HasValue;
+    public bool IsScheduleConfirmation => !IsUser && (ScheduledJobId.HasValue || ScheduleBatchIds is { Length: > 0 });
     public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.Now;
     public WorkflowKind? Workflow { get; init; }
     public IReadOnlyList<TextAttachment> Attachments { get; init; } = [];

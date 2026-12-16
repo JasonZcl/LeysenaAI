@@ -100,6 +100,7 @@ public partial class MainWindow : Window
                 CloseVoicePanel();
             if (e.PropertyName == nameof(WorkspaceSession.Current))
             {
+                CloseChatRuns();
                 ChatAssetsPanel.Visibility = Visibility.Collapsed;
                 SetCodePanelVisibility(false);
                 CodePanel.ShowConversation(_workspace.Current.Id);
@@ -532,15 +533,25 @@ public partial class MainWindow : Window
         }
     }
 
+    private void RefreshOfferedSchedules_Click(object sender, RoutedEventArgs e)
+    {
+        _workspace.RefreshOfferedSchedules();
+        ShowLastMessage();
+        FocusDraft(atEnd: true);
+    }
+
+    private void BindScheduleChoice_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { DataContext: ScheduleBindingChoice choice }) return;
+        _workspace.ChooseDelivery(choice);
+        ShowLastMessage();
+        FocusDraft(atEnd: true);
+    }
+
     private void EditScheduledMessage_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { DataContext: ChatMessage message })
-            return;
-        var job = _workspace.Automation.Jobs.FirstOrDefault(item => item.Id == message.ScheduledJobId);
-        if (job != null)
-            new ScheduleEditorWindow(_workspace, job) { Owner = this }.ShowDialog();
-        else
-            _workspace.Notice = "这条定时任务已移除。";
+        if (sender is Button { DataContext: ChatScheduleCard card } && _workspace.CanManageSchedule(card))
+            new ScheduleEditorWindow(_workspace, card.Job) { Owner = this }.ShowDialog();
     }
 
     private async void Retry_Click(object sender, RoutedEventArgs e)

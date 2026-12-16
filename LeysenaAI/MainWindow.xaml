@@ -445,7 +445,7 @@
                     </ItemsControl>
                     <TextBox Style="{StaticResource UserMessageText}" Text="{Binding Text, Mode=OneWay}" />
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,3,-7,-6">
-                        <Button Style="{StaticResource PlainAction}" Click="ScheduleFromMessage_Click" Content="设为定时任务"
+                        <Button Style="{StaticResource PlainAction}" Click="ScheduleFromMessage_Click" Content="{Binding ScheduleActionLabel}"
                                 Visibility="{Binding CanCreateSchedule, Converter={StaticResource VisibilityOf}}" />
                         <Button Style="{StaticResource MessageCopyAction}" Click="Copy_Click" />
                     </StackPanel>
@@ -453,6 +453,58 @@
             </Border>
         </DataTemplate>
 
+        <DataTemplate x:Key="ChatScheduleControls" DataType="{x:Type local:ChatScheduleCard}">
+            <StackPanel Margin="0,3,0,0">
+                <StackPanel Visibility="{Binding ShowHeading, Converter={StaticResource VisibilityOf}}" Margin="0,4,0,1">
+                    <TextBlock Text="{Binding Job.Name}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                    <TextBlock Text="{Binding ScheduleLabel}" FontSize="12" Foreground="{DynamicResource MutedBrush}"
+                               TextWrapping="Wrap" Margin="0,3,0,0" />
+                </StackPanel>
+                <WrapPanel x:Name="Actions" Margin="-7,1,0,0">
+                    <Button x:Name="Edit" Style="{StaticResource PlainAction}" Click="EditScheduledMessage_Click" Content="编辑计划"
+                            Foreground="{DynamicResource AccentBrush}" />
+                    <Button x:Name="Records" Style="{StaticResource PlainAction}" Click="ChatRuns_Click" Content="运行记录"
+                            Foreground="{DynamicResource AccentBrush}" />
+                    <Button x:Name="Run" Content="立即运行" Style="{StaticResource PlainAction}" Click="RunChatPlan_Click"
+                            Visibility="Collapsed" IsEnabled="{Binding DataContext.IsIdle, RelativeSource={RelativeSource AncestorType=Window}}" />
+                    <Button x:Name="Toggle" Click="ToggleChatPlan_Click" Visibility="Collapsed">
+                        <Button.Style>
+                            <Style TargetType="Button" BasedOn="{StaticResource PlainAction}">
+                                <Setter Property="Content" Value="启用计划" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Job.Enabled}" Value="True">
+                                        <Setter Property="Content" Value="暂停计划" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Button.Style>
+                    </Button>
+                    <Button Style="{StaticResource PlainAction}" Click="RequestChatRemoval_Click" Content="删除任务"
+                            AutomationProperties.Name="删除任务" Foreground="{DynamicResource ErrorBrush}" />
+                </WrapPanel>
+                <StackPanel x:Name="Confirmation" Visibility="Collapsed" Margin="0,4,0,2" MaxWidth="390" HorizontalAlignment="Left">
+                    <TextBlock Text="{Binding DeleteQuestion}" FontSize="13" TextWrapping="Wrap"
+                               Foreground="{DynamicResource MutedBrush}" AutomationProperties.LiveSetting="Polite" />
+                    <WrapPanel Margin="0,8,0,0">
+                        <Button Style="{StaticResource ButtonBase}" Content="确认删除" Click="ConfirmChatRemoval_Click"
+                                Padding="12,5" Background="{DynamicResource ErrorSurfaceBrush}" Foreground="{DynamicResource ErrorBrush}" />
+                        <Button Style="{StaticResource PlainAction}" Content="取消" Click="CancelChatRemoval_Click" Margin="5,0,0,0" />
+                    </WrapPanel>
+                </StackPanel>
+            </StackPanel>
+            <DataTemplate.Triggers>
+                <DataTrigger Binding="{Binding InPanel}" Value="True">
+                    <Setter TargetName="Edit" Property="Visibility" Value="Collapsed" />
+                    <Setter TargetName="Records" Property="Visibility" Value="Collapsed" />
+                    <Setter TargetName="Run" Property="Visibility" Value="Visible" />
+                    <Setter TargetName="Toggle" Property="Visibility" Value="Visible" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Confirming}" Value="True">
+                    <Setter TargetName="Actions" Property="Visibility" Value="Collapsed" />
+                    <Setter TargetName="Confirmation" Property="Visibility" Value="Visible" />
+                </DataTrigger>
+            </DataTemplate.Triggers>
+        </DataTemplate>
         <DataTemplate x:Key="ScheduleMessage" DataType="{x:Type local:ChatMessage}">
             <Border HorizontalAlignment="Left" Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}"
                     BorderThickness="1" CornerRadius="12" Margin="0,0,0,22" Padding="13,11">
@@ -463,16 +515,58 @@
                                         Foreground="{DynamicResource AccentBrush}" Width="19" Height="19" />
                     </Border>
                     <StackPanel>
-                        <local:MessageText ContentText="{Binding Text}" FontSize="14" />
-                        <WrapPanel Margin="-7,3,0,0">
-                            <Button Style="{StaticResource PlainAction}" Click="EditScheduledMessage_Click" Content="编辑计划"
-                                    Foreground="{DynamicResource AccentBrush}" />
-                            <Button Style="{StaticResource PlainAction}" Click="ChatRuns_Click" Content="运行记录"
-                                    Foreground="{DynamicResource AccentBrush}" />
-                        </WrapPanel>
+                        <local:MessageText ContentText="{Binding ScheduleDisplayText}" FontSize="14" />
+                        <ItemsControl ItemsSource="{Binding ScheduleCards}" ItemTemplate="{StaticResource ChatScheduleControls}" />
                     </StackPanel>
                 </DockPanel>
             </Border>
+        </DataTemplate>
+        <DataTemplate x:Key="ScheduleChoicesMessage" DataType="{x:Type local:ChatMessage}">
+            <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}"
+                    BorderThickness="1" CornerRadius="12" Padding="15,13" Margin="0,0,0,20" MaxWidth="570" HorizontalAlignment="Left">
+                <StackPanel>
+                    <DockPanel Margin="0,0,0,6">
+                        <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconSchedule}"
+                                        Foreground="{DynamicResource AccentBrush}" Width="18" Height="18" Margin="0,0,7,0" />
+                        <TextBlock Text="定时任务" FontWeight="SemiBold" FontSize="15" />
+                    </DockPanel>
+                    <TextBlock x:Name="ChoicePrompt" Text="{Binding Text}" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,5" />
+                    <Button x:Name="ReloadChoices" Visibility="Collapsed" HorizontalAlignment="Left" Padding="0,4"
+                            Style="{StaticResource PlainAction}" Foreground="{DynamicResource AccentBrush}"
+                            Content="查看最新任务列表" Click="RefreshOfferedSchedules_Click" />
+                    <ItemsControl x:Name="ChoiceList" ItemsSource="{Binding ScheduleChoices}" AutomationProperties.Name="可绑定的定时任务">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Button Style="{StaticResource ButtonBase}" Click="BindScheduleChoice_Click"
+                                        Padding="11,9" Margin="0,6,0,0" HorizontalContentAlignment="Stretch"
+                                        Background="{DynamicResource TintedSurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}"
+                                        IsEnabled="{Binding DataContext.IsIdle, RelativeSource={RelativeSource AncestorType=Window}}"
+                                        AutomationProperties.Name="{Binding Name}" ToolTip="仅更改后续结果的接收会话，保留原计划和运行记录">
+                                    <DockPanel>
+                                        <TextBlock DockPanel.Dock="Right" Text="绑定到这里" Foreground="{DynamicResource AccentBrush}"
+                                                   FontSize="12" Margin="18,0,0,0" VerticalAlignment="Center" />
+                                        <TextBlock DockPanel.Dock="Left" Text="{Binding Number}" Margin="0,0,11,0" VerticalAlignment="Center"
+                                                   Foreground="{DynamicResource MutedBrush}" />
+                                        <StackPanel>
+                                            <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
+                                            <TextBlock Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="0,3,0,0" TextTrimming="CharacterEllipsis">
+                                                <Run Text="{Binding Timing, Mode=OneWay}" /><Run Text=" · " /><Run Text="{Binding Status, Mode=OneWay}" /><Run Text=" · " /><Run Text="{Binding Destination, Mode=OneWay}" />
+                                            </TextBlock>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Button>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
+            </Border>
+            <DataTemplate.Triggers>
+                <DataTrigger Binding="{Binding ScheduleChoicesExpired}" Value="True">
+                    <Setter TargetName="ChoicePrompt" Property="Text" Value="任务或接收会话已有变化，此列表已过期。" />
+                    <Setter TargetName="ChoiceList" Property="Visibility" Value="Collapsed" />
+                    <Setter TargetName="ReloadChoices" Property="Visibility" Value="Visible" />
+                </DataTrigger>
+            </DataTemplate.Triggers>
         </DataTemplate>
         <DataTemplate x:Key="AssistantMessage" DataType="{x:Type local:ChatMessage}">
             <Grid Margin="0,0,0,27">
@@ -1013,6 +1107,9 @@
                                             <DataTrigger Binding="{Binding IsScheduleConfirmation}" Value="True">
                                                 <Setter Property="ContentTemplate" Value="{StaticResource ScheduleMessage}" />
                                             </DataTrigger>
+                                            <DataTrigger Binding="{Binding HasScheduleChoices}" Value="True">
+                                                <Setter Property="ContentTemplate" Value="{StaticResource ScheduleChoicesMessage}" />
+                                            </DataTrigger>
                                         </Style.Triggers>
                                     </Style>
                                 </ContentControl.Style>
@@ -1288,29 +1385,18 @@
                         </DockPanel>
                         <TextBlock Text="{Binding Automation.Notice}" Style="{StaticResource HideEmptyText}" TextWrapping="Wrap"
                                    Foreground="{DynamicResource MutedBrush}" Margin="3,0,3,8" FontSize="12" />
-                        <Border x:Name="ChatRunPlan" Background="{DynamicResource TintedSurfaceBrush}"
-                                BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" CornerRadius="10" Padding="10" Margin="0,0,0,9">
-                            <StackPanel>
-                                <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                <TextBlock Text="{Binding NextLabel}" FontSize="12" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" Margin="0,4,0,4" />
-                                <WrapPanel>
-                                    <Button Content="立即运行" Style="{StaticResource PlainAction}" Click="RunChatPlan_Click"
-                                            IsEnabled="{Binding DataContext.IsIdle, RelativeSource={RelativeSource AncestorType=Window}}" />
-                                    <Button Click="ToggleChatPlan_Click">
-                                        <Button.Style>
-                                            <Style TargetType="Button" BasedOn="{StaticResource PlainAction}">
-                                                <Setter Property="Content" Value="启用计划" />
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Enabled}" Value="True">
-                                                        <Setter Property="Content" Value="暂停计划" />
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </Button.Style>
-                                    </Button>
-                                </WrapPanel>
-                            </StackPanel>
-                        </Border>
+                        <ScrollViewer MaxHeight="245" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <ItemsControl x:Name="ChatRunPlans" AutomationProperties.Name="本会话定时任务">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="{DynamicResource TintedSurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}"
+                                                BorderThickness="1" CornerRadius="10" Padding="9,3,9,7" Margin="0,0,0,9">
+                                            <ContentControl Content="{Binding}" ContentTemplate="{StaticResource ChatScheduleControls}" />
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
                     </StackPanel>
                     <Grid>
                         <TextBlock x:Name="ChatRunsEmpty" Text="计划还没有运行记录。" Foreground="{DynamicResource MutedBrush}" Margin="3,8,0,0" />

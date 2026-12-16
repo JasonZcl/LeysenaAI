@@ -9,7 +9,7 @@ public partial class ToolSettingsPage : UserControl
 {
     private WorkspaceSession Session => (WorkspaceSession)DataContext;
     private ToolRow[] _rows = [];
-    private readonly Dictionary<Guid, IReadOnlyList<string>> _catalogs = [];
+    private readonly Dictionary<Guid, ModelDirectory> _catalogs = [];
     private CancellationTokenSource? _listing;
 
     public ToolSettingsPage() => InitializeComponent();
@@ -119,7 +119,9 @@ public partial class ToolSettingsPage : UserControl
         try
         {
             // Clear the previous provider's list before awaiting the network. Keep any hand-typed ID.
-            var imageOptions = row?.Tool == ChatTool.Image && service != null ? service.ImageSuggestions() : [];
+            var vendor = service == null ? "" : ModelAvailability.Service(service);
+            var imageOptions = row?.Tool == ChatTool.Image && service != null ? service.ImageSuggestions()
+                .Where(id => !ModelAvailability.IsRetired(id, vendor, DateTimeOffset.UtcNow)).ToArray() : [];
             SetChoices(imageOptions);
             if (service == null || !service.CanBrowseCatalog || !ModelSettings.TryGetAddress(service.BaseUrl, out var address))
             {
@@ -127,15 +129,18 @@ public partial class ToolSettingsPage : UserControl
                 return;
             }
             picker.Tag = "正在读取模型目录…";
-            if (!_catalogs.TryGetValue(service.Id, out var models))
+            if (!_catalogs.TryGetValue(service.Id, out var catalog) || catalog.NeedsRefresh)
             {
                 var list = await OfficialModelCatalog.ForConnectionAsync(Session.Client, service, address, cancel.Token);
                 if (cancel.IsCancellationRequested || service != Connection()) return;
-                models = _catalogs[service.Id] = list.Models;
+                catalog = _catalogs[service.Id] = list;
             }
+            var models = catalog.Models;
             picker.Tag = "没有可用目录，可手动输入模型 ID。";
             if (imageOptions.Length != 0)
-                models = imageOptions.Concat(models.Where(ProviderCapabilities.MayGenerateImages)).Distinct(StringComparer.Ordinal).ToArray();
+                models = models.Where(ProviderCapabilities.MayGenerateImages)
+                    .Concat(imageOptions.Where(id => !catalog.IsExcluded(id)))
+                    .Distinct(ModelAvailability.IdComparer).ToArray();
             SetChoices(models);
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
@@ -147,7 +152,7 @@ public partial class ToolSettingsPage : UserControl
 
         void SetChoices(IReadOnlyList<string> models)
         {
-            var entered = picker.Text;
+            var entered = ModelAvailability.ResolveSpelling(models, picker.Text);
             picker.ItemsSource = models;
             picker.SetCurrentValue(ComboBox.TextProperty, entered);
         }

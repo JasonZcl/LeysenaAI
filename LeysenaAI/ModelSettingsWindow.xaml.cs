@@ -165,9 +165,11 @@ public partial class ModelSettingsWindow : Window
     private void ResetModelOptions(string entered)
     {
         _hasAccountModelOptions = false;
+        var service = ModelSettings.TryGetAddress(EditorAddress(), out var endpoint) ? ModelAvailability.Service(endpoint) : Preset.Id;
         var suggestions = new[] { entered, Preset.SuggestedModel }
-            .Where(ModelSettings.IsModelName)
-            .Distinct(StringComparer.Ordinal)
+            .Where(id => ModelSettings.IsModelName(id) && (SelectedBilling == ChatGptBilling.PlanOnly ||
+                !ModelAvailability.IsRetired(id, service, DateTimeOffset.UtcNow)))
+            .Distinct(ModelAvailability.IdComparer)
             .ToArray();
         SetModelOptions(suggestions, entered);
     }
@@ -197,6 +199,7 @@ public partial class ModelSettingsWindow : Window
 
     private void SetModelOptions(IReadOnlyList<string> models, string entered)
     {
+        entered = ModelAvailability.ResolveSpelling(models, entered);
         ModelBox.ItemsSource = models;
         ModelBox.SelectedItem = models.Contains(entered, StringComparer.Ordinal) ? entered : null;
         ModelBox.Text = entered;
@@ -305,7 +308,7 @@ public partial class ModelSettingsWindow : Window
             return Invalid("请输入 HTTPS 基础地址。本机服务也可使用 localhost 的 HTTP 地址。", AddressBox);
 
         address = endpoint.AbsoluteUri.TrimEnd('/');
-        var name = ModelBox.Text.Trim();
+        var name = ModelAvailability.ResolveSpelling(ModelBox.Items.OfType<string>(), ModelBox.Text.Trim());
         if ((needModel || name.Length > 0) && !ModelSettings.IsModelName(name))
             return Invalid("请填写或选择一个有效的模型 ID。", ModelBox);
 
@@ -406,26 +409,32 @@ public partial class ModelSettingsWindow : Window
             var gateway = source == null
                 ? await _client.ListGatewayModelsAsync(provider, address!, key, cancellation.Token)
                 : null;
-            var models = gateway?.Models ?? await OfficialModelCatalog.FetchAsync(_client, source!, cancellation.Token);
+            var catalog = gateway?.Catalog ?? await OfficialModelCatalog.FetchDirectoryAsync(_client, source!, cancellation.Token);
+            var models = catalog.Models;
 
             if (_catalogLoad != load)
                 return;
 
+            var openOptions = IsActive && ModelBox.IsEnabled && FetchModelsButton.IsKeyboardFocusWithin;
+            var entered = ModelBox.Text.Trim();
+            SetModelOptions(models, entered.Length == 0 ? models.FirstOrDefault() ?? "" : entered);
+            _hasAccountModelOptions = useAccountKey;
             if (models.Count == 0)
             {
-                ShowCatalogStatus(useAccountKey ? "网关没有为此账号返回模型。" + ManualModelHint :
+                ShowCatalogStatus(catalog.HasExclusions ? "已过滤停用或不可用的型号，当前目录没有可选模型。" :
+                    useAccountKey ? "网关没有为此账号返回模型。" + ManualModelHint :
                     source == null ? "网关未返回公开型号。可点「查账号模型」，或手动填写模型 ID。" :
                     "官网未返回可读取的型号，可以打开官网目录查看。");
                 return;
             }
 
-            var openOptions = IsActive && ModelBox.IsEnabled && FetchModelsButton.IsKeyboardFocusWithin;
-            var entered = ModelBox.Text;
-            SetModelOptions(models, entered.Length == 0 ? models[0] : entered);
-            _hasAccountModelOptions = useAccountKey;
             var kind = useAccountKey ? "账号模型" : "公开模型";
-            ShowCatalogStatus(gateway == null ? $"已从官网获取 {models.Count} 个公开型号。" :
-                $"已从 {gateway.Address.AbsolutePath} 获取 {models.Count} 个{kind}。");
+            var message = gateway == null ? $"已从官网获取 {models.Count} 个公开型号。" :
+                $"已从 {gateway.Address.AbsolutePath} 获取 {models.Count} 个{kind}。";
+            var retired = catalog.IsExcluded(entered) || ModelAvailability.IsRetired(entered,
+                gateway == null ? Preset.Id : ModelAvailability.Service(gateway.Address), DateTimeOffset.UtcNow);
+            ShowCatalogStatus(retired ? "当前型号已停用或不可用，请重新选择。" :
+                message + (catalog.HasExclusions ? $" 已过滤 {catalog.Excluded!.Count} 个不可用型号。" : ""));
             if (openOptions)
                 ModelBox.IsDropDownOpen = true;
         }

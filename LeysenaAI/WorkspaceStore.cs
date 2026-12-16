@@ -218,6 +218,8 @@ internal sealed partial class WorkspaceStore : IDisposable
                     conversation.Messages.Any(message => message == null || message.Text == null ||
                         message.Workflow is { } kind && !Enum.IsDefined(kind) ||
                         message.Steps == null || message.Steps.Any(step => step?.Label == null) ||
+                        message.ScheduleChoices?.Any(choice => choice == null || choice.JobId == Guid.Empty ||
+                            choice.Number < 1 || choice.Name == null || choice.Timing == null) == true ||
                         message.Attachments == null || message.Attachments.Any(file => file?.Name == null || file.Text == null) ||
                         message.Images == null ||
                         message.Images.Count > ImageAttachment.MaxPerTurn ||

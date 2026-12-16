@@ -195,13 +195,13 @@ internal sealed partial class WorkspaceSession
     private IReadOnlyList<LibraryDocument> SourcesFor(WorkspaceProject project) =>
         project.SourceIds.Select(Library.Find).OfType<LibraryDocument>().ToArray();
 
-    private ProjectPrompt? ProjectContextFor(Conversation conversation, ChatMessage request)
+    private ProjectPrompt? ProjectContextFor(Guid? projectId, Guid conversationId, ChatMessage request)
     {
-        if (FindProject(conversation.ProjectId) is not { } project)
+        if (FindProject(projectId) is not { } project)
             return null;
         var attached = request.Attachments.ToHashSet();
         var sources = SourcesFor(project).Where(document => !attached.Contains(document.ToAttachment())).ToArray();
-        var recent = project.UseRecentChats ? RecentProjectExcerpts(project.Id, conversation.Id).Take(4).ToArray() : [];
+        var recent = project.UseRecentChats ? RecentProjectExcerpts(project.Id, conversationId).Take(4).ToArray() : [];
         return new ProjectPrompt(project.Instructions, sources, recent);
     }
 

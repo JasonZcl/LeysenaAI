@@ -9,7 +9,10 @@ using System.Text.Json;
 
 namespace LeysenaAI;
 
-internal sealed record GatewayModelList(Uri Address, IReadOnlyList<string> Models);
+internal sealed record GatewayModelList(Uri Address, ModelDirectory Catalog)
+{
+    public IReadOnlyList<string> Models => Catalog.Models;
+}
 
 internal sealed partial class ModelClient
 {
@@ -124,7 +127,10 @@ internal sealed partial class ModelClient
             }
         });
 
-    public Task<IReadOnlyList<string>> ListPublicModelsAsync(ModelProvider provider, Uri address, CancellationToken cancellationToken) =>
+    public async Task<IReadOnlyList<string>> ListPublicModelsAsync(ModelProvider provider, Uri address, CancellationToken cancellationToken) =>
+        (await ListPublicDirectoryAsync(provider, address, cancellationToken).ConfigureAwait(false)).Models;
+
+    internal Task<ModelDirectory> ListPublicDirectoryAsync(ModelProvider provider, Uri address, CancellationToken cancellationToken) =>
         WithDeadlineAsync(TimeSpan.FromSeconds(25), cancellationToken,
             token => ReadModelListAsync(new ModelListTarget(WithModelsPath(address), provider), "", token));
 
@@ -137,9 +143,9 @@ internal sealed partial class ModelClient
             {
                 try
                 {
-                    var models = await ReadModelListAsync(target, key, token).ConfigureAwait(false);
-                    var result = new GatewayModelList(target.Address, models);
-                    if (models.Count > 0)
+                    var catalog = await ReadModelListAsync(target, key, token).ConfigureAwait(false);
+                    var result = new GatewayModelList(target.Address, catalog);
+                    if (catalog.Models.Count > 0 || catalog.HasExclusions)
                         return result;
                     emptyList ??= result;
                 }
@@ -207,10 +213,13 @@ internal sealed partial class ModelClient
         _ => -1
     };
 
-    private async Task<IReadOnlyList<string>> ReadModelListAsync(ModelListTarget target, string key, CancellationToken token)
+    private async Task<ModelDirectory> ReadModelListAsync(ModelListTarget target, string key, CancellationToken token)
     {
         using var lease = Network.Open();
-        var names = new HashSet<string>(StringComparer.Ordinal);
+        var names = new HashSet<string>(ModelAvailability.IdComparer);
+        var excluded = new HashSet<string>(ModelAvailability.IdComparer);
+        var service = ModelAvailability.Service(target.Address);
+        var now = DateTimeOffset.UtcNow;
         var visitedQueries = new HashSet<string>(StringComparer.Ordinal);
         string? query = null;
         for (var page = 0; page < 20; page++)
@@ -236,7 +245,7 @@ internal sealed partial class ModelClient
             try
             {
                 using var document = await response.Content.ReadFromJsonAsync<JsonDocument>(cancellationToken: token).ConfigureAwait(false);
-                if (document == null || !TryReadModelList(document.RootElement, names, out query))
+                if (document == null || !TryReadModelList(document.RootElement, names, excluded, service, target.Protocol, now, out query))
                     throw new AssistantException(invalidList, status);
             }
             catch (Exception error) when (error is JsonException or InvalidOperationException)
@@ -247,7 +256,8 @@ internal sealed partial class ModelClient
             if (query == null || !visitedQueries.Add(query))
                 break;
         }
-        return names.Order(StringComparer.OrdinalIgnoreCase).ToArray();
+        names.ExceptWith(excluded);
+        return new ModelDirectory(names.Order(ModelAvailability.IdComparer).ToArray(), Excluded: excluded);
     }
 
     private static string ResponseRoute(ModelSettings settings) => settings.Provider switch
@@ -307,7 +317,7 @@ internal sealed partial class ModelClient
                 var tools = new List<object>();
                 var native = settings.Service();
                 if (tool is ChatTool.Search or ChatTool.Auto)
-                    tools.Add(new { type = native == "deepseek" && settings.Model != "deepseek-v4-pro" ? "deepseek_web_search" : "web_search" });
+                    tools.Add(new { type = native == "deepseek" && !ModelAvailability.IdComparer.Equals(settings.Model, "deepseek-v4-pro") ? "deepseek_web_search" : "web_search" });
                 if (!plan && tool is ChatTool.Analyze or ChatTool.Auto)
                     tools.Add(native == "openai"
                         ? new { type = "code_interpreter", container = new { type = "auto", memory_limit = "1g" } }
@@ -363,12 +373,31 @@ internal sealed partial class ModelClient
         return parts;
     }
 
-    private static bool TryReadModelList(JsonElement root, HashSet<string> names, out string? nextQuery)
+    // Some compatible gateways serialize ID / ModelId / Name with PascalCase.
+    // Do not change the case of the value, pagination tokens or request payload.
+    private static JsonElement CatalogField(JsonElement element, string name)
+    {
+        if (element.ValueKind != JsonValueKind.Object) return default;
+        if (element.TryGetProperty(name, out var exact)) return exact;
+        foreach (var field in element.EnumerateObject())
+            if (string.Equals(field.Name, name, StringComparison.OrdinalIgnoreCase)) return field.Value;
+        return default;
+    }
+
+    private static string? CatalogText(JsonElement element, string name)
+    {
+        var value = CatalogField(element, name);
+        var text = value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        return string.IsNullOrWhiteSpace(text) ? null : text;
+    }
+
+    private static bool TryReadModelList(JsonElement root, HashSet<string> names, HashSet<string> excluded,
+        string service, ModelProvider protocol, DateTimeOffset now, out string? nextQuery)
     {
         nextQuery = null;
-        var models = ModelStream.Property(root, "data");
+        var models = CatalogField(root, "data");
         if (models.ValueKind != JsonValueKind.Array)
-            models = ModelStream.Property(root, "models");
+            models = CatalogField(root, "models");
         if (models.ValueKind != JsonValueKind.Array)
             models = root;
         if (models.ValueKind != JsonValueKind.Array)
@@ -376,35 +405,43 @@ internal sealed partial class ModelClient
 
         foreach (var entry in models.EnumerateArray())
         {
+            var name = entry.ValueKind == JsonValueKind.String ? entry.GetString() :
+                CatalogText(entry, "id") ?? CatalogText(entry, "modelId") ?? CatalogText(entry, "model_id") ??
+                CatalogText(entry, "model") ?? CatalogText(entry, "slug");
+            var useResourceName = string.IsNullOrWhiteSpace(name);
+            if (useResourceName) name = CatalogText(entry, "name");
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            name = name.Trim();
+            if (useResourceName || protocol == ModelProvider.Gemini) name = GeminiModelName(name);
+            if (!ModelSettings.IsModelName(name)) continue;
+            if (ModelAvailability.IsUnavailable(entry, now) || ModelAvailability.IsRetired(name, service, now))
+            {
+                excluded.Add(name);
+                continue;
+            }
+
             var architecture = ModelStream.Property(entry, "architecture");
             var outputModalities = ModelStream.Property(architecture, "output_modalities");
             if (outputModalities.ValueKind == JsonValueKind.Array &&
-                !outputModalities.EnumerateArray().Any(modality => modality.ValueKind == JsonValueKind.String && modality.GetString() == "text"))
+                !outputModalities.EnumerateArray().Any(modality => modality.ValueKind == JsonValueKind.String && ModelAvailability.IdComparer.Equals(modality.GetString(), "text")))
                 continue;
 
             var methods = ModelStream.Property(entry, "supportedGenerationMethods");
             if (methods.ValueKind == JsonValueKind.Array &&
-                !methods.EnumerateArray().Any(method => method.ValueKind == JsonValueKind.String && method.GetString() == "generateContent"))
+                !methods.EnumerateArray().Any(method => method.ValueKind == JsonValueKind.String && ModelAvailability.IdComparer.Equals(method.GetString(), "generateContent")))
                 continue;
-
-            var name = entry.ValueKind == JsonValueKind.String ? entry.GetString() :
-                ModelStream.Text(entry, "id") ?? ModelStream.Text(entry, "model");
-            if (name == null && ModelStream.Text(entry, "name") is { } resourceName)
-                name = GeminiModelName(resourceName);
-
-            if (name != null && ModelSettings.IsModelName(name))
-                names.Add(name);
+            names.Add(name);
         }
 
-        if (ModelStream.Text(root, "nextPageToken") is { Length: > 0 } pageToken)
+        if (CatalogText(root, "nextPageToken") is { Length: > 0 } pageToken)
             nextQuery = "pageToken=" + Uri.EscapeDataString(pageToken);
-        else if (ModelStream.Property(root, "has_more").ValueKind == JsonValueKind.True &&
-            ModelStream.Text(root, "last_id") is { Length: > 0 } lastId)
+        else if (CatalogField(root, "has_more").ValueKind == JsonValueKind.True &&
+            CatalogText(root, "last_id") is { Length: > 0 } lastId)
             nextQuery = "after_id=" + Uri.EscapeDataString(lastId);
         return true;
     }
 
-    private static string GeminiModelName(string name) => name.StartsWith("models/", StringComparison.Ordinal)
+    private static string GeminiModelName(string name) => name.StartsWith("models/", StringComparison.OrdinalIgnoreCase)
         ? name["models/".Length..] : name;
 
     private static HttpRequestMessage CreateRequest(ModelSettings settings, string route, string key)

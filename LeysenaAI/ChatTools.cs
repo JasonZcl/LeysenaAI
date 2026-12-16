@@ -153,7 +153,7 @@ internal sealed partial class ModelClient
             case "glm":
                 break;
             case "siliconflow":
-                body["image_size"] = settings.Model == "Qwen/Qwen-Image" ? "1328x1328" : "1024x1024";
+                body["image_size"] = ModelAvailability.IdComparer.Equals(settings.Model, "Qwen/Qwen-Image") ? "1328x1328" : "1024x1024";
                 for (var i = 0; i < images.Length; i++) body[i == 0 ? "image" : $"image{i + 1}"] = images[i];
                 break;
             case "minimax":

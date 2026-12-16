@@ -27,13 +27,13 @@ public partial class ModelPicker : UserControl
     private static PerformanceOption[] Efforts(ModelSettings model) =>
         [new("模型默认", null), .. model.Efforts().Select(value => new PerformanceOption(ProviderCapabilities.EffortLabel(value), value))];
 
-    private readonly Dictionary<Guid, (IReadOnlyList<string> Models, bool IsPublic)> _catalogs = [];
-    private readonly Dictionary<Guid, Dictionary<string, string>> _planNames = [];
+    private readonly Dictionary<Guid, ModelDirectory> _catalogs = [];
     private WorkspaceSession? _workspace;
     private Connection[] _connections = [];
     private Connection? _connection;
     private CancellationTokenSource? _loading;
     private string? _catalogError;
+    private bool _blockedQuery;
     private Action<Row>? _acceptOption;
 
     internal event Action? Dismiss;
@@ -59,7 +59,6 @@ public partial class ModelPicker : UserControl
     internal void ResetCatalog()
     {
         _catalogs.Clear();
-        _planNames.Clear();
         _loading?.Cancel();
         _loading = null;
         _connection = null;
@@ -75,7 +74,8 @@ public partial class ModelPicker : UserControl
         }
         _connection = connection;
         UpdateBrowser();
-        if (connection?.Profile.CanBrowseCatalog == true && !_catalogs.ContainsKey(connection.Profile.Id))
+        if (connection?.Profile.CanBrowseCatalog == true &&
+            (!_catalogs.TryGetValue(connection.Profile.Id, out var catalog) || catalog.NeedsRefresh))
             _ = LoadCatalogAsync(connection.Profile);
     }
 
@@ -90,26 +90,24 @@ public partial class ModelPicker : UserControl
         UpdateBrowser();
         try
         {
+            ModelDirectory? plan = null;
             if (profile.HasChatGptPlan)
             {
                 try
                 {
-                    var list = await _workspace.ChatGpt.ModelsAsync(profile.ChatGptAccountId, cancellation.Token);
+                    plan = await _workspace.ChatGpt.CatalogAsync(profile.ChatGptAccountId, cancellation.Token);
                     if (!ReferenceEquals(_loading, cancellation)) return;
-                    _planNames[profile.Id] = list.ToDictionary(m => m.Id, m => m.Name);
-                    _catalogs[profile.Id] = (list.Select(m => m.Id).ToArray(), false);
+                    _catalogs[profile.Id] = plan;
                     if (profile.UsePlanFirst) return;
                 }
                 catch (AssistantException) when (!profile.UsePlanFirst && ReferenceEquals(_loading, cancellation))
                 {
                     // A signed-out fallback account must not hide the primary API catalog.
-                    _planNames.Remove(profile.Id);
                 }
             }
             var catalog = await OfficialModelCatalog.ForConnectionAsync(_workspace.Client, profile, address, cancellation.Token);
             if (ReferenceEquals(_loading, cancellation))
-                _catalogs[profile.Id] = _planNames.TryGetValue(profile.Id, out var names)
-                    ? (names.Keys.Concat(catalog.Models).Distinct(StringComparer.Ordinal).ToArray(), false) : catalog;
+                _catalogs[profile.Id] = plan == null ? catalog : catalog.MergePlan(plan);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
         catch (AssistantException error)
@@ -151,21 +149,38 @@ public partial class ModelPicker : UserControl
         EffortValue.Text = PerformanceLabel(Efforts(current), current.EffectiveEffort());
 
         var rows = new List<Row>();
-        IReadOnlyList<string> discovered = [];
+        var directory = profile == null ? null : _catalogs.GetValueOrDefault(profile.Id);
+        _blockedQuery = false;
         if (_connection != null && profile!.CanBrowseCatalog)
         {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var seen = new HashSet<string>(ModelAvailability.IdComparer);
+            var planOnly = profile.UsePlanFirst;
+            var service = planOnly ? "chatgpt" : ModelAvailability.Service(profile);
+            var now = DateTimeOffset.UtcNow;
+            bool Blocked(string id) => directory?.IsExcluded(id) == true ||
+                (directory?.PlanNames?.ContainsKey(id) != true && ModelAvailability.IsRetired(id, service, now));
+            _blockedQuery = query.Length > 0 && Blocked(query);
             if (_connection.Contains(current.Id) && current.IsAvailable)
-                AddModel(current.Model, current.Label, current.Id);
+                AddSaved(current);
             foreach (var saved in _connection.Profiles.Where(item => item.IsAvailable))
-                AddModel(saved.Model, saved.Label, saved.Id);
+                AddSaved(saved);
 
-            if (_catalogs.TryGetValue(profile.Id, out var models))
+            if (directory != null)
             {
-                discovered = models.Models;
                 var connectionId = _connection.Contains(current.Id) ? current.Id : profile.Id;
-                foreach (var model in discovered)
+                foreach (var model in directory.Models)
+                {
+                    if (Blocked(model)) continue;
                     AddModel(model, model, connectionId);
+                }
+            }
+
+            void AddSaved(ModelSettings saved)
+            {
+                if (Blocked(saved.Model) || (planOnly && directory != null && directory.PlanNames?.ContainsKey(saved.Model) != true))
+                    return;
+                var model = directory == null ? saved.Model : ModelAvailability.ResolveSpelling(directory.Models, saved.Model);
+                AddModel(model, string.IsNullOrWhiteSpace(saved.Name) ? model : saved.Name, saved.Id);
             }
 
             void AddModel(string model, string label, Guid id)
@@ -174,8 +189,8 @@ public partial class ModelPicker : UserControl
                     !label.Contains(query, StringComparison.OrdinalIgnoreCase)) || !seen.Add(model))
                     return;
 
-                var active = current.Id == id && current.Model == model;
-                var planModel = _planNames.GetValueOrDefault(profile.Id)?.GetValueOrDefault(model);
+                var active = current.Id == id && ModelAvailability.IdComparer.Equals(current.Model, model);
+                var planModel = directory?.PlanNames?.GetValueOrDefault(model);
                 if (planModel != null && label == model) label = planModel;
                 rows.Add(new Row(label, planModel != null ? model + " · 会员可用" : model == label ? profile.ConnectionLabel : model,
                     Icon("IconModel"), active, model, id));
@@ -183,24 +198,27 @@ public partial class ModelPicker : UserControl
         }
 
         ModelsList.ItemsSource = query.Length == 0 ? rows : rows.OrderBy(row =>
-            !string.Equals(row.Value, query, StringComparison.Ordinal)).ToArray();
+            !ModelAvailability.IdComparer.Equals(row.Value, query)).ToArray();
         ModelsList.Visibility = Visible(rows.Count > 0);
-        var canEnterModel = profile?.CanBrowseCatalog == true && ModelSettings.IsModelName(query) &&
-            rows.All(row => !string.Equals(row.Value, query, StringComparison.Ordinal));
+        var canEnterModel = profile?.CanBrowseCatalog == true && !_blockedQuery && ModelSettings.IsModelName(query) &&
+            !(profile.UsePlanFirst && directory != null) && rows.All(row => !ModelAvailability.IdComparer.Equals(row.Value, query));
         ManualButton.Visibility = Visible(canEnterModel);
         ManualText.Text = $"使用模型 ID  {query}";
-        SetCatalogStatus(profile, discovered.Count, rows.Count);
+        SetCatalogStatus(profile, directory, rows.Count);
     }
 
-    private void SetCatalogStatus(ModelSettings? profile, int discovered, int matches)
+    private void SetCatalogStatus(ModelSettings? profile, ModelDirectory? directory, int matches)
     {
         CatalogStatus.Text = profile == null ? "保存 API 连接后，可在这里搜索和选择模型。"
             : !profile.CanBrowseCatalog ? "请到「管理连接」补充 API 密钥。"
             : _loading != null ? "正在读取模型列表…"
+            : _blockedQuery ? "该型号已停用或不可用，请选择其他模型。"
             : _catalogError != null ? (matches > 0 ? "暂时无法刷新模型列表。" : "无法读取模型列表，可直接输入模型 ID。")
-            : discovered == 0 ? "此连接未返回模型列表，可直接输入模型 ID。"
+            : directory is { Models.Count: 0, HasExclusions: true } ? "已过滤不可用型号，当前目录没有可选模型。"
+            : directory is { Models.Count: 0 } && profile.UsePlanFirst ? "此账号没有可选的会员模型。"
+            : directory == null || directory.Models.Count == 0 ? "此连接未返回模型列表，可直接输入模型 ID。"
             : matches == 0 ? "没有匹配的模型。"
-            : _catalogs.TryGetValue(profile.Id, out var catalog) && catalog.IsPublic ? "官网公开型号，实际权限以账号为准。"
+            : directory.IsPublic ? "官网公开型号，实际权限以账号为准。"
             : "";
         CatalogStatus.Visibility = Visible(CatalogStatus.Text.Length > 0);
         CatalogStatus.ToolTip = _catalogError;
@@ -342,6 +360,11 @@ public partial class ModelPicker : UserControl
         {
             e.Handled = true;
             _acceptOption?.Invoke(option);
+        }
+        else if (e.Key == Key.Enter && QueryBox.IsKeyboardFocused && _blockedQuery)
+        {
+            // An exact retired ID can also be a prefix of a different, active model.
+            e.Handled = true;
         }
         else if (e.Key == Key.Enter && (QueryBox.IsKeyboardFocused || ModelsList.IsKeyboardFocusWithin) &&
             (ModelsList.SelectedItem as Row ?? ModelsList.Items.OfType<Row>().FirstOrDefault()) is { Value: { } model } row)
