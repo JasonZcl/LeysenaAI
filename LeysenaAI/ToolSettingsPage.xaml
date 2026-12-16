@@ -99,7 +99,26 @@
             </DockPanel>
             <Border Style="{StaticResource Card}">
                 <StackPanel>
-                    <TextBlock Style="{StaticResource Hint}" Text="按连接和模型 ID 设置单价，单位为美元 / 百万 tokens。只影响后续调用，不含额外工具费用。" />
+                    <DockPanel>
+                        <ComboBox x:Name="PriceCurrency" DockPanel.Dock="Right" Style="{StaticResource SelectField}" Width="124"
+                                  Height="35" Margin="12,0,0,0" AutomationProperties.Name="单价币种" SelectedIndex="0">
+                            <ComboBoxItem Content="美元 USD" />
+                            <ComboBoxItem Content="人民币 CNY" />
+                        </ComboBox>
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource Hint}" Text="按每百万 Token 填写单价。仅用于后续调用，不含额外工具费用。" />
+                            <TextBlock Text="{Binding Usage.RateLabel, StringFormat=人民币单价在调用时折算为美元记账。{0}}" ToolTip="{Binding Usage.RateDescription}">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock" BasedOn="{StaticResource Hint}">
+                                        <Setter Property="Visibility" Value="Collapsed" />
+                                        <Style.Triggers><DataTrigger Binding="{Binding SelectedIndex, ElementName=PriceCurrency}" Value="1">
+                                            <Setter Property="Visibility" Value="Visible" />
+                                        </DataTrigger></Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                        </StackPanel>
+                    </DockPanel>
                     <Grid Margin="0,13,0,12">
                         <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition Width="12" /><ColumnDefinition /></Grid.ColumnDefinitions>
                         <StackPanel>

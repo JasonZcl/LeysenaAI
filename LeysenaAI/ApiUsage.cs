@@ -10,12 +10,13 @@ public sealed record ApiUsage(DateTimeOffset At, string Provider, string Model, 
     long Cached, bool Reported, bool Official, decimal? Cost, int Searches = 0, int Containers = 0)
 {
     [JsonIgnore] public long Total => Input + Output;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public Guid ConnectionId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool ChatGptPlan { get; init; }
 
     internal static string Money(decimal value) => value is > 0 and < 0.000001m
         ? "< $0.000001" : "$" + value.ToString("0.00####", CultureInfo.InvariantCulture);
 
-    internal static string Describe(IReadOnlyList<ApiUsage> calls)
+    internal static string Describe(IReadOnlyList<ApiUsage> calls, Func<decimal, string>? money = null)
     {
         if (calls.Count == 0) return "";
         var reported = calls.Where(call => call.Reported).ToArray();
@@ -23,19 +24,20 @@ public sealed record ApiUsage(DateTimeOffset At, string Provider, string Model, 
         if (reported.Length == 0) return source + "用量未返回";
         var label = source + $"{reported.Sum(call => call.Total):N0} tokens";
         if (calls.Any(call => call.Cost.HasValue))
-            label += "  ·  约 " + Money(calls.Sum(call => call.Cost ?? 0));
+            label += "  ·  约 " + (money ?? Money)(calls.Sum(call => call.Cost ?? 0));
         if (reported.Length < calls.Count) label += "  ·  部分用量缺失";
         if (calls.Any(c => c.Cost.HasValue) && calls.Any(c => !c.ChatGptPlan && !c.Cost.HasValue)) label += "  ·  部分未估价";
         return label;
     }
 
     [JsonIgnore]
-    public string Detail => $"{Activity} · {Provider} / {Model}\n" + (Reported
+    public string Detail => DescribeDetail(Money);
+    internal string DescribeDetail(Func<decimal, string> money) => $"{Activity} · {Provider} / {Model}\n" + (Reported
         ? $"输入 {Input:N0}（缓存 {Cached:N0}） · 输出 {Output:N0}"
         : "服务未返回完整用量") +
         (Searches > 0 ? $" · 搜索 {Searches} 次" : "") +
         (Containers > 0 ? $" · 沙箱 {Containers} 个" : "") +
-        (ChatGptPlan ? " · 计入会员用量" : Cost.HasValue ? $" · 约 {Money(Cost.Value)}" : Official ? " · 未估价" : " · 以服务商账单为准");
+        (ChatGptPlan ? " · 计入会员用量" : Cost.HasValue ? $" · 约 {money(Cost.Value)}" : Official ? " · 未估价" : " · 以服务商账单为准");
 }
 
 internal static class ApiPricing
@@ -245,6 +247,6 @@ internal sealed partial class ModelExchange(ModelSettings settings, string activ
         var ok = _input is >= 0 && _output is >= 0 && _cached <= _input;
         record(new ApiUsage(DateTimeOffset.Now, _plan ? "ChatGPT 会员" : settings.ConnectionLabel, settings.Model, activity,
             ok ? _input!.Value : 0, ok ? _output!.Value : 0, ok ? _cached : 0, ok, settings.IsOfficialOpenAI,
-            ok && !_plan ? _cost : null, SearchCount, _containers.Count) { ChatGptPlan = _plan });
+            ok && !_plan ? _cost : null, SearchCount, _containers.Count) { ChatGptPlan = _plan, ConnectionId = settings.Id });
     }
 }

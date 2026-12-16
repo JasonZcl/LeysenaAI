@@ -46,6 +46,7 @@ public partial class ModelSettingsWindow
     private void UpdatePlanOptions(bool official)
     {
         PlanPanel.Visibility = official ? Visibility.Visible : Visibility.Collapsed;
+        SyncAfterLogin.Visibility = _workspace.Quota.UseWebsite ? Visibility.Visible : Visibility.Collapsed;
         var plan = official && SelectedBilling != ChatGptBilling.ApiOnly;
         var only = plan && SelectedBilling == ChatGptBilling.PlanOnly;
         ApiKeySection.Visibility = only ? Visibility.Collapsed : Visibility.Visible;
@@ -96,13 +97,15 @@ public partial class ModelSettingsWindow
             }
             else
             {
-                var account = await _workspace.ChatGpt.SignInAsync(selected?.Id, cancel.Token);
+                var sync = _workspace.Quota.UseWebsite && SyncAfterLogin.IsChecked == true;
+                var account = await _workspace.ChatGpt.SignInAsync(selected?.Id, cancel.Token, showUsage: sync);
                 if (cancel.IsCancellationRequested) return;
                 BindAccounts(account.Id);
                 if (account.Granted && SelectedBilling == ChatGptBilling.ApiOnly)
                     BillingBox.SelectedIndex = (int)ChatGptBilling.ApiThenPlan;
-                ShowStatus(account.Granted ? "已获准使用 ChatGPT 会员额度。请核对额度来源并保存连接，可在「管理用量」查看和限制用量。" :
+                ShowStatus(account.Granted ? "会员已连接。选好模型并保存后即可使用。" :
                     "已登录，但没有获得会员额度权限。请重新授权或使用 API。", !account.Granted);
+                if (sync && account.Granted) _ = _workspace.SyncUsagePageAsync(account);
                 loadModels = account.Granted;
             }
             ResetModelOptions(ModelBox.Text);
@@ -111,7 +114,7 @@ public partial class ModelSettingsWindow
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
         catch (AssistantException ex) { ShowStatus(ex.Message, true); }
-        finally { _accountRequest = null; SetEditingEnabled(true); }
+        finally { _workspace.RefreshQuotaAccount(); _accountRequest = null; SetEditingEnabled(true); }
         if (loadModels && IsVisible) await LoadPlanModelsAsync();
     }
 

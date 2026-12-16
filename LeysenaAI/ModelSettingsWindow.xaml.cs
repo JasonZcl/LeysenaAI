@@ -69,6 +69,7 @@ public partial class ModelSettingsWindow : Window
         KeyBox.Clear();
         RememberKeyBox.IsChecked = profile?.RememberKey ?? false;
         StreamUsageBox.IsChecked = profile?.RequestStreamUsage ?? false;
+        LoadBalanceOptions(profile);
         SelectPerformanceOption(SpeedBox, profile?.ServiceTier);
         SelectPerformanceOption(EffortBox, profile?.ReasoningEffort);
         _refreshing = false;
@@ -88,6 +89,7 @@ public partial class ModelSettingsWindow : Window
     private void Proxy_Click(object sender, RoutedEventArgs e)
     {
         if (CancelCatalogLoad()) RefreshCatalogHint();
+        CancelBalancePreview();
         new ProxySettingsWindow(_workspace) { Owner = this }.ShowDialog();
     }
 
@@ -124,6 +126,7 @@ public partial class ModelSettingsWindow : Window
         KeyBox.Clear();
         RememberKeyBox.IsChecked = _editing?.RememberKey == true && CanReuseKey(preset.BaseUrl);
         StreamUsageBox.IsChecked = false;
+        LoadBalanceOptions(null);
         SpeedBox.SelectedIndex = 0;
         EffortBox.SelectedIndex = 0;
         _refreshing = false;
@@ -138,6 +141,7 @@ public partial class ModelSettingsWindow : Window
             return;
 
         var address = EditorAddress();
+        CheckBalanceScope(address);
         if (_enteredKeyScope is { } scope && scope != (Provider, address))
         {
             KeyBox.Clear();
@@ -174,6 +178,7 @@ public partial class ModelSettingsWindow : Window
         if (_refreshing)
             return;
 
+        CancelBalancePreview();
         using var password = KeyBox.SecurePassword;
         if (password.Length > 0)
             _enteredKeyScope = (Provider, EditorAddress());
@@ -216,6 +221,8 @@ public partial class ModelSettingsWindow : Window
         var isOfficial = service.IsOfficialOpenAI;
         OpenAiLinks.Visibility = isOfficial ? Visibility.Visible : Visibility.Collapsed;
         StreamUsageBox.Visibility = Provider == ModelProvider.Compatible && !isOfficial ? Visibility.Visible : Visibility.Collapsed;
+        BalanceSection.Visibility = CustomBalanceReader.CanConfigure(service) ? Visibility.Visible : Visibility.Collapsed;
+        BalanceEnabled.IsEnabled = service.IsConnectionValid;
         CreditHint.Visibility = isOfficial || Preset.Id is "custom" or "openai" ? Visibility.Visible : Visibility.Collapsed;
         CreditHint.Text = isOfficial ? "ChatGPT 对话额度与 API 余额分开计算。领取赠金后，请使用接收赠金的组织下的项目密钥。"
             : "第三方连接独立计费。请使用该服务商的密钥，勿填入 OpenAI 官方密钥。";
@@ -531,6 +538,7 @@ public partial class ModelSettingsWindow : Window
 
     private void SetEditingEnabled(bool enabled)
     {
+        if (!enabled) CancelBalancePreview();
         Editor.IsEnabled = enabled;
         ProfilesBox.IsEnabled = enabled;
         SaveButton.IsEnabled = enabled;
@@ -543,7 +551,8 @@ public partial class ModelSettingsWindow : Window
 
     private void SaveProfile(bool use)
     {
-        if (ReadEditor(needKey: use, needModel: use) is not { } settings)
+        if (ReadEditor(needKey: use, needModel: use) is not { } profile ||
+            ReadBalanceOptions(profile) is not { } settings)
             return;
 
         if (!WriteProfiles(() => _workspace.SaveModel(settings, use)))
@@ -591,6 +600,7 @@ public partial class ModelSettingsWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         CancelCatalogLoad();
+        CancelBalancePreview();
         _connectionTest?.Cancel();
         _accountRequest?.Cancel();
         base.OnClosed(e);

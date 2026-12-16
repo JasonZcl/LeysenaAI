@@ -27,6 +27,45 @@ public partial class MainWindow
         HistorySearchBox.SelectAll();
     }
 
+    private void ClearHistorySearch_Click(object sender, RoutedEventArgs e)
+    {
+        _workspace.HistoryQuery = "";
+        HistorySearchBox.Focus();
+    }
+
+    private void RevealSidebarSelection()
+    {
+        // Wait for any newly expanded folder to create its conversation rows.
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            if (!SidebarPanel.IsVisible || _workspace.IsSearchingHistory) return;
+            var current = _workspace.Current;
+            if (_workspace.SidebarProjects.FirstOrDefault(s => s.IsActive) is { } project)
+                RevealFolder(SidebarProjectList, project, "ProjectConversationList");
+            else if (_workspace.IsWorkbench)
+            {
+                var groupId = _workspace.GetConversationGroupId(current);
+                if (_workspace.ConversationGroups.FirstOrDefault(g => g.Group.Id == groupId) is { } group)
+                    RevealFolder(SidebarConversationGroupList, group, "GroupConversationList");
+                else if (SidebarHistoryList.ItemContainerGenerator.ContainerFromItem(current) is FrameworkElement row)
+                    row.BringIntoView();
+            }
+
+            void RevealFolder(ItemsControl list, SidebarSection section, string rowsName)
+            {
+                if (list.ItemContainerGenerator.ContainerFromItem(section) is not ContentPresenter presenter ||
+                    presenter.ContentTemplate != list.ItemTemplate) return;
+                presenter.ApplyTemplate();
+                if (_workspace.IsWorkbench && section.IsExpanded &&
+                    list.ItemTemplate.FindName(rowsName, presenter) is ItemsControl rows &&
+                    rows.ItemContainerGenerator.ContainerFromItem(current) is FrameworkElement row)
+                    row.BringIntoView();
+                else
+                    presenter.BringIntoView(new Rect(0, 0, presenter.ActualWidth, 33));
+            }
+        });
+    }
+
     private void SidebarMenu_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button { ContextMenu: { } menu } button)

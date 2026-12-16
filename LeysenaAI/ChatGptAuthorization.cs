@@ -27,7 +27,7 @@ internal sealed class ChatGptAuthorization
     private static string RandomValue() => Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(32));
 
     internal async Task<(string Client, FormUrlEncodedContent Form)> AuthorizeAsync(
-        string hostId, ChatGptAccount? existing, CancellationToken token, Action<Uri>? openBrowser)
+        string hostId, ChatGptAccount? existing, CancellationToken token, Action<Uri>? openBrowser, bool showUsage = false)
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start(5);
@@ -64,7 +64,11 @@ internal sealed class ChatGptAuthorization
                     ? "授权结果已送达，请返回 LeysenaAI 查看登录状态。现在可以关闭此页面。"
                     : "该请求与当前登录不匹配，请返回 LeysenaAI。";
                 var html = "<!DOCTYPE html><meta charset=utf-8><title>LeysenaAI</title><h2>LeysenaAI</h2><p>" + text + "</p>";
-                var status = values == null ? "400 Bad Request" : "200 OK";
+                // Keep the existing system-browser session. The fixed destination receives no
+                // authorization code, token, user identifier, query string or callback referrer.
+                var forward = showUsage && values != null && values["error"] == null && !string.IsNullOrWhiteSpace(values["code"]);
+                var status = values == null ? "400 Bad Request" :
+                    forward ? "303 See Other\r\nLocation: " + OpenAiPlatform.Url("plan") : "200 OK";
                 var response = $"HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n" +
                     "Referrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\n\r\n" + html;
                 await stream.WriteAsync(Encoding.UTF8.GetBytes(response), deadline.Token);

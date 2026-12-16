@@ -44,7 +44,7 @@
                     <Border.RenderTransform><RotateTransform Angle="-12" /></Border.RenderTransform>
                     <Border.Effect><DropShadowEffect Color="#523498" Opacity="0.22" BlurRadius="24" ShadowDepth="8" /></Border.Effect>
                     <StackPanel>
-                        <Image Source="/LeysenaAI;component/Assets/LeysenaAI.png" Width="35" Height="35" HorizontalAlignment="Left" />
+                        <Image Style="{DynamicResource BrandLogo}" Width="35" Height="35" HorizontalAlignment="Left" />
                         <Rectangle Fill="#9E82EE" RadiusX="3" RadiusY="3" Width="71" Height="6" HorizontalAlignment="Left" Margin="0,13,0,0" />
                         <Rectangle Fill="#D3C3F7" RadiusX="3" RadiusY="3" Width="79" Height="5" HorizontalAlignment="Left" Margin="0,8,0,0" />
                         <Rectangle Fill="#D3C3F7" RadiusX="3" RadiusY="3" Width="54" Height="5" HorizontalAlignment="Left" Margin="0,7,0,0" />

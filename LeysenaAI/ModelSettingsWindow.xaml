@@ -26,7 +26,7 @@
             <DockPanel LastChildFill="True">
                 <StackPanel DockPanel.Dock="Top">
                     <StackPanel Orientation="Horizontal">
-                        <Image Source="/LeysenaAI;component/Assets/LeysenaAI.png" Width="44" Height="44" Margin="0,0,9,0" />
+                        <Image Style="{StaticResource BrandLogo}" Width="44" Height="44" Margin="0,0,9,0" />
                         <TextBlock Text="模型中心" Foreground="{DynamicResource TextBrush}" FontWeight="Bold" FontSize="21" VerticalAlignment="Center" />
                     </StackPanel>
                     <Button Style="{StaticResource AccentButton}" Content="+  添加连接" Click="Add_Click" Height="37" Margin="0,22,0,16" />
@@ -153,6 +153,9 @@
                                                   SelectionChanged="Billing_Changed" />
                                     </DockPanel>
                                     <TextBlock x:Name="PlanHint" Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="1,7,0,0" FontSize="12" />
+                                    <CheckBox x:Name="SyncAfterLogin" Content="登录后在原浏览器同步官网额度" IsChecked="True"
+                                              FontSize="12" Foreground="{DynamicResource MutedBrush}" Margin="1,7,0,1"
+                                              ToolTip="授权完成后自动进入 ChatGPT 用量页，仅读取当前页显示的额度信息。" />
                                 </StackPanel>
                             </Border>
 
@@ -210,6 +213,57 @@
                             <CheckBox x:Name="StreamUsageBox" Content="请求网关返回流式 Token 用量" Foreground="{DynamicResource TextBrush}"
                                       Margin="0,9,0,0" Visibility="Collapsed" VerticalContentAlignment="Center"
                                       ToolTip="添加 stream_options.include_usage。若网关不支持此参数，请关闭本项。" />
+                            <StackPanel x:Name="BalanceSection" Visibility="Collapsed" Margin="0,9,0,0">
+                                <CheckBox x:Name="BalanceEnabled" Content="自定义余额查询" VerticalContentAlignment="Center"
+                                          Foreground="{DynamicResource TextBrush}" Checked="BalanceToggled" Unchecked="BalanceToggled"
+                                          ToolTip="保存后，聊天框将使用此连接的密钥自动查询网关余额。取消勾选并保存可移除配置。" />
+                                <TextBlock x:Name="BalanceNotice" Style="{StaticResource MutedText}" FontSize="12"
+                                           Visibility="Collapsed" Margin="1,5,0,0" AutomationProperties.LiveSetting="Polite" />
+                                <Border x:Name="BalanceEditor" Visibility="Collapsed" CornerRadius="12" Padding="12,10"
+                                        Margin="0,8,0,0" Background="{DynamicResource TintedSurfaceBrush}"
+                                        BorderBrush="{DynamicResource AccentBorderBrush}" BorderThickness="1">
+                                    <StackPanel>
+                                        <TextBlock x:Name="BalanceOrigin" Style="{StaticResource MutedText}" FontSize="12" />
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="12" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel>
+                                                <TextBlock Text="接口路径" Style="{StaticResource FieldLabel}" Margin="0,10,0,5" />
+                                                <TextBox x:Name="BalancePathBox" AutomationProperties.Name="余额接口路径" MaxLength="256"
+                                                         MinHeight="34" Padding="8,6" FontSize="13" TextChanged="BalanceInputChanged" />
+                                                <TextBlock Text="例如 /api/user/self" Style="{StaticResource MutedText}" FontSize="12" Margin="1,4,0,0" />
+                                                <TextBlock Text="余额单位" Style="{StaticResource FieldLabel}" Margin="0,10,0,5" />
+                                                <ComboBox x:Name="BalanceCurrencyBox" AutomationProperties.Name="余额单位" SelectedValuePath="Tag"
+                                                          Height="34" FontSize="13" SelectionChanged="BalanceInputChanged">
+                                                    <ComboBoxItem Content="人民币 (¥)" Tag="CNY" />
+                                                    <ComboBoxItem Content="美元 ($)" Tag="USD" />
+                                                    <ComboBoxItem Content="积分" Tag="credits" />
+                                                </ComboBox>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="2">
+                                                <TextBlock Text="JSON 余额字段" Style="{StaticResource FieldLabel}" Margin="0,10,0,5" />
+                                                <TextBox x:Name="BalanceFieldBox" AutomationProperties.Name="JSON 余额字段" MaxLength="128"
+                                                         MinHeight="34" Padding="8,6" FontSize="13" TextChanged="BalanceInputChanged" />
+                                                <TextBlock Text="例如 data.balance" Style="{StaticResource MutedText}" FontSize="12" Margin="1,4,0,0" />
+                                                <TextBlock Text="换算乘数" Style="{StaticResource FieldLabel}" Margin="0,10,0,5" />
+                                                <TextBox x:Name="BalanceMultiplierBox" AutomationProperties.Name="余额换算乘数" MaxLength="30"
+                                                         MinHeight="34" Padding="8,6" FontSize="13" TextChanged="BalanceInputChanged" />
+                                            </StackPanel>
+                                        </Grid>
+                                        <TextBlock Text="显示余额 = 字段值 × 乘数。若接口返回分，换算为元请填 0.01。"
+                                                   Style="{StaticResource MutedText}" FontSize="12" Margin="1,6,0,0" />
+                                        <DockPanel Margin="0,9,0,0">
+                                            <Button x:Name="BalancePreviewButton" DockPanel.Dock="Right" Content="测试查询"
+                                                    Style="{StaticResource OutlinedAction}" Click="BalancePreview_Click" Padding="10,6" Margin="8,0,0,0" />
+                                            <TextBlock x:Name="BalanceResult" Style="{StaticResource MutedText}" FontSize="12"
+                                                       VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
+                                        </DockPanel>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
                             <StackPanel x:Name="PerformanceOptions" Margin="0,13,0,0">
                                 <Border Background="{DynamicResource DividerBrush}" Height="1" />
                                 <Grid>

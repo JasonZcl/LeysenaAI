@@ -1,35 +1,43 @@
-using System.Globalization;
 using System.IO;
 using System.Text.Json;
 
 namespace LeysenaAI;
 
-internal sealed class UsageLedger : ObservableModel
+internal sealed partial class UsageLedger : ObservableModel
 {
+    internal event Action? PlanUsed;
     private readonly WorkspaceStore _store;
-    private List<ApiUsage> _current = [];
-    private List<ApiUsage> _display = [];
-    private DateTime _today = DateTime.Today;
+    private List<ApiUsage> _current = [], _monthRecords = [], _display = [];
+    private DateTime _today;
     private DateTime _displayMonth;
-    private decimal _budget;
-    private string _warning = "";
-    private string _draft = "";
-    private string _feedback = "";
+    private string _warning = "", _draft = "", _feedback = "";
+    private bool _visible;
+    private DateTime _historyMonth;
+    private List<ApiUsage> _history = [];
+    private int _historyVersion;
+    public UsageTrend Trend { get; } = new();
 
     private ModelPrice[] _prices = [];
 
-    internal TokenRate? PriceFor(ModelSettings model)
+    internal ModelPrice? PriceEntry(ModelSettings model)
     {
         var target = ToolBinding.For(model);
-        return _prices.FirstOrDefault(p => p.Target == target)?.Rates;
+        return _prices.FirstOrDefault(p => p.Target == target);
     }
 
-    internal void SavePrice(ModelSettings model, TokenRate? rate)
+    internal TokenRate? PriceFor(ModelSettings model) => PriceEntry(model)?.InDollars(_preferences.Rate);
+
+    internal void SavePrice(ModelSettings model, TokenRate? rate, bool yuan = false)
     {
         if (!model.IsValid || rate is { Valid: false }) throw new AssistantException("请检查模型 ID 和单价。");
         var target = ToolBinding.For(model);
         var prices = _prices.Where(item => item.Target != target).ToList();
-        if (rate != null) prices.Add(new ModelPrice(target, rate));
+        if (rate != null)
+        {
+            var item = new ModelPrice(target, rate, yuan);
+            if (!item.InDollars(_preferences.Rate).Valid) throw new AssistantException("换算后单价过高，请检查输入金额和参考汇率。");
+            prices.Add(item);
+        }
         _store.SavePrices(prices.ToArray());
         _prices = prices.ToArray();
     }
@@ -37,19 +45,25 @@ internal sealed class UsageLedger : ObservableModel
     public UsageLedger(WorkspaceStore store)
     {
         _store = store;
+        _today = DateTime.Today;
         try { _prices = store.LoadPrices().Where(p => p is { Target: not null, Rates.Valid: true }).ToArray(); }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
         {
             Warning = "无法读取自定义单价，请检查工具与计价设置。";
         }
-        try { _budget = Math.Clamp(store.LoadBudget(), 0m, 1_000_000m); }
-        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
+        try { _preferences = store.LoadUsagePreferences(); }
+        catch (Exception e) when (WorkspaceStore.IsReadError(e))
         {
-            Warning = "预算设置无法读取，请重新设置。";
+            Warning = "预算或币种设置无法读取，保存新设置时会备份原文件。";
         }
-        _draft = _budget == 0 ? "" : _budget.ToString(CultureInfo.InvariantCulture);
+        _rateDraft = RateValue;
         _displayMonth = CurrentMonth;
-        _display = _current = Load(CurrentMonth);
+        _display = _monthRecords = _current = Load(CurrentMonth, out var warning);
+        if (warning != null) Warning = warning;
+        foreach (var item in _current) Tally(item);
+        RebuildChoices();
+        ResetBudgetDraft();
+        UpdateBudgets();
     }
 
     private DateTime CurrentMonth => new(_today.Year, _today.Month, 1);
@@ -59,114 +73,183 @@ internal sealed class UsageLedger : ObservableModel
     public string Warning { get => _warning; internal set => Set(ref _warning, value); }
     public string BudgetText { get => _draft; set { if (Set(ref _draft, value)) Feedback = ""; } }
     public string Feedback { get => _feedback; private set => Set(ref _feedback, value); }
-    private static string EstimateLabel(List<ApiUsage> entries) =>
+    private string EstimateLabel(List<ApiUsage> entries) =>
         entries.Count > 0 && entries.All(x => x.ChatGptPlan) ? "会员额度" :
-        entries.Count > 0 && entries.All(x => !x.Cost.HasValue) ? "未估价" : ApiUsage.Money(entries.Sum(x => x.Cost ?? 0));
-    public string MonthlyCost => EstimateLabel(_display);
+        entries.Count > 0 && entries.All(x => !x.Cost.HasValue) ? "未估价" : Money(entries.Sum(x => x.Cost ?? 0));
+    public string MonthlyCost => EstimateLabel(_display.Where(x => !x.ChatGptPlan).ToList());
     public string CurrentCost => EstimateLabel(_current);
-    private decimal Spent => _current.Sum(x => x.Cost ?? 0);
-    public string Tokens => $"{_display.Sum(x => x.Total):N0}";
-    public string Breakdown => $"输入 {_display.Sum(x => x.Input):N0}  ·  输出 {_display.Sum(x => x.Output):N0}";
-    public string Calls => $"{_display.Count:N0}";
-    public string ScheduledCalls => $"定时任务 {_display.Count(x => x.Activity == "定时任务"):N0} 次";
-    public string Coverage => _display.Count == 0 ? "还没有调用记录" :
-        $"已估价 {_display.Count(x => x.Cost.HasValue)} 次  ·  未估价 {_display.Count(x => !x.ChatGptPlan && !x.Cost.HasValue)} 次" +
-        (_display.Any(x => x.ChatGptPlan) ? $"  ·  会员 {_display.Count(x => x.ChatGptPlan)} 次" : "");
-    public string BudgetLabel => _budget == 0 ? "尚未设置月预算" : $"{CurrentCost} / {ApiUsage.Money(_budget)}";
-    public double BudgetPercent => _budget == 0 ? 0 : (double)Math.Min(100, Spent * 100 / _budget);
-    public string Alert => BudgetPercent >= 100 ? "本月预估费用已达预算" :
-        BudgetPercent >= 80 ? "本月预估费用已达预算的 80%" : "";
-    public bool HasAlert => Alert.Length > 0;
-    public bool Empty => _display.Count == 0;
 
-    public IEnumerable<object> Models => _display.GroupBy(x => (x.Provider, x.Model, x.Official, x.ChatGptPlan))
+    private bool NoReportedTokens => _display.Count > 0 && !_display.Any(x => x.Reported);
+    public string TokenLabel => _display.Any(x => !x.Reported)
+        ? $"已上报 Token（{_display.Count(x => x.Reported)}/{_display.Count} 次）" : "全部 Token";
+    public string Tokens => NoReportedTokens ? "—" : $"{_display.Where(x => x.Reported).Sum(x => x.Total):N0}";
+    public string Breakdown => NoReportedTokens ? "服务商未返回用量" :
+        $"输入 {_display.Where(x => x.Reported).Sum(x => x.Input):N0}  ·  输出 {_display.Where(x => x.Reported).Sum(x => x.Output):N0}";
+    public string Calls => $"{_display.Count:N0}";
+    public string CallBreakdown => Empty ? "暂无调用记录" : string.Join("  ·  ", _display
+        .GroupBy(x => x.Activity).OrderBy(g => g.Key == "聊天" ? 0 : g.Key == "测试连接" ? 1 : 2)
+        .ThenByDescending(g => g.Count()).Select(g => $"{g.Key} {g.Count():N0} 次"));
+    public string Coverage => !_display.Any(x => !x.ChatGptPlan) ? "暂无 API 调用" :
+        $"已估价 {_display.Count(x => !x.ChatGptPlan && x.Cost.HasValue)} 次  ·  未估价 {_display.Count(x => !x.ChatGptPlan && !x.Cost.HasValue)} 次";
+    public string PlanCalls => $"{_display.Count(x => x.ChatGptPlan):N0}";
+    private bool ShowPlanStats => AllProviders || _provider.Key == "p:OpenAI" || _display.Any(x => x.ChatGptPlan);
+    public string ServiceMetric => ShowPlanStats ? "会员调用" : "已上报用量";
+    public string ServiceValue => ShowPlanStats ? PlanCalls : $"{_display.Count(x => x.Reported):N0}";
+    public string ServiceDetail => ShowPlanStats ? PlanTokens :
+        $"未返回用量 {_display.Count(x => !x.Reported):N0} 次";
+    public string ServiceHint => ShowPlanStats ? "仅统计本机发起的会员请求，不折算为剩余次数" :
+        "已返回输入和输出 Token 数的请求，单价缺失时仍显示为未估价";
+    public string PlanTokens => !_display.Any(x => x.ChatGptPlan) ? "暂无会员调用" :
+        !_display.Any(x => x.ChatGptPlan && x.Reported) ? "未返回 Token 用量" :
+        $"{_display.Where(x => x.ChatGptPlan && x.Reported).Sum(x => x.Total):N0} tokens" +
+        (_display.Any(x => x.ChatGptPlan && !x.Reported) ? " · 部分未返回" : "");
+    public bool Empty => _display.Count == 0;
+    public bool ShowProviders => AllProviders && !Empty && _connection == AnyConnection;
+    public IEnumerable<object> ProviderRows => _display.GroupBy(ProviderKey)
         .OrderByDescending(g => g.Sum(x => x.Cost ?? 0)).ThenByDescending(g => g.Count())
         .Select(g => new
         {
-            g.Key.Model, Provider = g.Key.ChatGptPlan ? "ChatGPT 会员" : g.Key.Official ? "OpenAI 官方" : g.Key.Provider,
+            Key = g.Key, Label = ScopeName(g.Key), Calls = $"{g.Count():N0} 次",
+            Tokens = g.Any(c => c.Reported) ? $"{g.Sum(x => x.Total):N0} tokens" : "未返回用量",
+            Cost = EstimateLabel(g.Any(x => !x.ChatGptPlan) ? g.Where(x => !x.ChatGptPlan).ToList() : g.ToList())
+        });
+
+    public IEnumerable<object> Models => _display.GroupBy(x => (x.Provider, x.Model, x.Official, x.ChatGptPlan, x.ConnectionId))
+        .OrderByDescending(g => g.Sum(x => x.Cost ?? 0)).ThenByDescending(g => g.Count())
+        .Select(g => new
+        {
+            g.Key.Model,
+            Provider = (g.Key.ChatGptPlan ? "ChatGPT 会员" : g.Key.Official ? "OpenAI 官方" : g.Key.Provider) +
+                (g.Key.ConnectionId != Guid.Empty ? " · " + ScopeName(ConnectionKey(g.Key.ConnectionId)) : " · 早期记录"),
             Calls = g.Count().ToString("N0"),
             Input = g.Any(x => x.Reported) ? g.Sum(x => x.Input).ToString("N0") : "—",
             Output = g.Any(x => x.Reported) ? g.Sum(x => x.Output).ToString("N0") : "—",
-            Cost = g.Key.ChatGptPlan ? "会员额度" : g.Any(x => x.Cost.HasValue) ? ApiUsage.Money(g.Sum(x => x.Cost ?? 0)) : "—",
+            Cost = g.Key.ChatGptPlan ? "会员额度" : g.Any(x => x.Cost.HasValue) ? Money(g.Sum(x => x.Cost ?? 0)) : "未估价",
             Detail = $"缓存 {g.Sum(x => x.Cached):N0} tokens · 用量缺失 {g.Count(x => !x.Reported)} 次 · 搜索 {g.Sum(x => x.Searches)} 次 · 沙箱 {g.Sum(x => x.Containers)} 个"
         });
 
-    public IEnumerable<object> Days
+    internal void SetVisible(bool visible)
     {
-        get
-        {
-            var days = _display.GroupBy(x => x.At.LocalDateTime.Day).ToDictionary(g => g.Key, g => g.Sum(x => x.Cost ?? 0));
-            var peak = Math.Max(.000001m, days.Values.DefaultIfEmpty().Max());
-            return Enumerable.Range(1, DateTime.DaysInMonth(_displayMonth.Year, _displayMonth.Month)).Select(day =>
-            {
-                var amount = days.GetValueOrDefault(day);
-                return new { Height = amount == 0 ? 2 : Math.Max(5, (double)(amount / peak * 55)),
-                    Label = $"{day} 日  ·  {ApiUsage.Money(amount)}", Active = amount > 0 };
-            });
-        }
+        _visible = visible;
+        if (visible) UpdateTrend();
     }
 
-    public void SaveBudget()
+    private void UpdateAnalysis()
     {
-        var raw = BudgetText.Trim();
-        decimal value = 0;
-        if (raw.Length > 0 && (!decimal.TryParse(raw, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out value) ||
-            value is < 0 or > 1_000_000 || decimal.Round(value, 2) != value))
+        _display = Scope == All ? _monthRecords : _monthRecords.Where(Matches).ToList();
+        UpdateLegacyHint();
+        UpdateBudgets();
+        UpdateTrend();
+        Notify("");
+    }
+
+    // Load archived months only when the analysis page is opened. A late read must never
+    // replace another month's chart or capture a stale connection or currency selection.
+    private void UpdateTrend()
+    {
+        if (!_visible) return;
+        if (_historyMonth != _displayMonth)
         {
-            Feedback = "请输入 0 到 1000000 之间的美元金额，最多两位小数。";
-            return;
+            _historyMonth = _displayMonth;
+            _history = [];
+            _ = LoadHistoryAsync(_historyMonth, ++_historyVersion);
         }
-        try
+        Trend.Update([.. _history.Where(Matches), .. _display], _displayMonth, Money,
+            CanShowProvider ? "未找到可单独归到这个连接的调用" : null);
+    }
+
+    private async Task LoadHistoryAsync(DateTime month, int version)
+    {
+        var (items, error) = await Task.Run(() =>
         {
-            _store.SaveBudget(value);
-            _budget = value;
-            Feedback = value == 0 ? "已关闭预算提醒" : "已保存月预算";
-            Notify("");
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            var history = new List<ApiUsage>();
+            string? error = null;
+            for (var i = 1; i < 12 && version == Volatile.Read(ref _historyVersion); i++)
+            {
+                history.AddRange(Load(month.AddMonths(-i), out var warning));
+                error ??= warning;
+            }
+            return (history, error);
+        });
+        if (version != _historyVersion) return;
+        _history = items;
+        if (error != null) Warning = error;
+        if (items.Count > 0)
         {
-            Feedback = "无法保存预算，请检查工作区权限。";
+            RebuildChoices();
+            Notify(nameof(Providers));
+            Notify(nameof(Connections));
+            Notify(nameof(Provider));
+            Notify(nameof(Connection));
+            Notify(nameof(ShowOpenAiLinks));
         }
+        if (_visible) UpdateTrend();
     }
 
     public void RefreshDate()
     {
-        if (_today == DateTime.Today) return;
+        var today = DateTime.Today;
+        if (_today == today) return;
         var previous = CurrentMonth;
-        _today = DateTime.Today;
-        if (previous == CurrentMonth) return;
-        _current = Load(CurrentMonth);
-        if (_displayMonth >= previous) _displayMonth = CurrentMonth;
-        if (_displayMonth == CurrentMonth) _display = _current;
-        Notify("");
+        _today = today;
+        if (previous != CurrentMonth)
+        {
+            _current = Load(CurrentMonth, out var warning);
+            if (warning != null) Warning = warning;
+            _spent.Clear();
+            foreach (var item in _current) Tally(item);
+            if (_displayMonth >= previous)
+            {
+                _displayMonth = CurrentMonth;
+                _monthRecords = _current;
+            }
+            RebuildChoices();
+        }
+        UpdateAnalysis();
     }
 
     public void MoveMonth(int offset)
     {
         var target = offset == 0 ? CurrentMonth : _displayMonth.AddMonths(offset);
-        if (target > CurrentMonth || target.Year < 2000) return;
+        if (target > CurrentMonth || target.Year < 2000 || target == _displayMonth) return;
         _displayMonth = target;
-        _display = target == CurrentMonth ? _current : Load(target);
-        Notify("");
+        string? warning = null;
+        _monthRecords = target == CurrentMonth ? _current : Load(target, out warning);
+        if (warning != null) Warning = warning;
+        RebuildChoices();
+        UpdateAnalysis();
     }
 
     public void Record(ApiUsage entry)
     {
         RefreshDate();
-        _current.Add(entry);
+        var date = entry.At.LocalDateTime;
+        var month = new DateTime(date.Year, date.Month, 1);
+        if (month == CurrentMonth)
+        {
+            _current.Add(entry);
+            Tally(entry);
+        }
+        else if (month == _displayMonth) _monthRecords.Add(entry);
+        if (entry.ChatGptPlan) PlanUsed?.Invoke();
         try
         {
-            File.AppendAllText(_store.UsagePath(CurrentMonth), JsonSerializer.Serialize(entry) + "\n");
+            File.AppendAllText(_store.UsagePath(month), JsonSerializer.Serialize(entry) + "\n");
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             Warning = "部分用量暂时只保留在本次运行中，请检查工作区权限。";
         }
-        Notify("");
+        if (month < _displayMonth && month >= _displayMonth.AddMonths(-11)) _historyMonth = default;
+        if (!Providers.Any(c => c.Key == ProviderKey(entry)) ||
+            entry.ConnectionId != Guid.Empty && !_connections.Any(c => c.Key == ConnectionKey(entry.ConnectionId)))
+            RebuildChoices();
+        UpdateAnalysis();
     }
 
-    private List<ApiUsage> Load(DateTime month)
+    private List<ApiUsage> Load(DateTime month, out string? warning)
     {
+        warning = null;
         var entries = new List<ApiUsage>();
         try
         {
@@ -177,15 +260,16 @@ internal sealed class UsageLedger : ObservableModel
                 if (string.IsNullOrWhiteSpace(line)) continue;
                 try
                 {
-                    if (JsonSerializer.Deserialize<ApiUsage>(line) is { Input: >= 0 and <= 10_000_000_000,
-                        Output: >= 0 and <= 10_000_000_000, Cost: null or >= 0 and <= 1_000_000_000 } call)
+                    if (JsonSerializer.Deserialize<ApiUsage>(line) is { Provider.Length: > 0, Model: not null,
+                        Input: >= 0 and <= 10_000_000_000, Output: >= 0 and <= 10_000_000_000,
+                        Cached: >= 0 and <= 10_000_000_000, Cost: null or >= 0 and <= 1_000_000_000 } call)
                         entries.Add(call);
-                    else Warning = "有用量记录不完整，已跳过。";
+                    else warning = "有用量记录不完整，已跳过。";
                 }
-                catch (JsonException) { Warning = "有用量记录不完整，已跳过。"; }
+                catch (JsonException) { warning = "有用量记录不完整，已跳过。"; }
             }
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Warning = "用量文件无法读取，统计可能不完整。"; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { warning = "用量文件无法读取，统计可能不完整。"; }
         return entries;
     }
 }

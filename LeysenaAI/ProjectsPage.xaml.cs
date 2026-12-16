@@ -28,11 +28,8 @@ public partial class ProjectsPage : UserControl
 
     private void Settings_Click(object sender, RoutedEventArgs e)
     {
-        if (DataContext is not WorkspaceSession { ActiveProject: { } project } workspace)
-            return;
-        var editor = new ProjectEditorWindow(workspace, project) { Owner = Window.GetWindow(this) };
-        if (editor.ShowDialog() == true && editor.Removed)
-            workspace.OpenProjects();
+        if (DataContext is WorkspaceSession { ActiveProject: { } project } && Window.GetWindow(this) is MainWindow window)
+            window.ShowProjectSettings(project);
     }
 
     private void NewChat_Click(object sender, RoutedEventArgs e)
