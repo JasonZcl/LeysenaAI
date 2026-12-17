@@ -80,6 +80,37 @@
         <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
     </Style>
 
+    <Style x:Key="PlanSwitch" TargetType="ToggleButton">
+        <Setter Property="Width" Value="37" />
+        <Setter Property="Height" Value="27" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ToggleButton">
+                    <Grid Background="{TemplateBinding Background}">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="37" /></Grid.ColumnDefinitions>
+                        <ContentPresenter VerticalAlignment="Center" />
+                        <Border Grid.Column="1" x:Name="Track" Background="{DynamicResource FieldBorderBrush}" CornerRadius="8"
+                                Width="29" Height="16" BorderThickness="1" BorderBrush="{DynamicResource DividerBrush}" />
+                        <Ellipse Grid.Column="1" x:Name="Thumb" Width="11" Height="11" Fill="White" HorizontalAlignment="Left" Margin="7,0,0,0" />
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="Track" Property="Background" Value="{DynamicResource SuccessBrush}" />
+                            <Setter TargetName="Track" Property="BorderBrush" Value="{DynamicResource SuccessBrush}" />
+                            <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right" />
+                            <Setter TargetName="Thumb" Property="Margin" Value="0,0,7,0" />
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="Track" Property="BorderBrush" Value="{DynamicResource FocusBorderBrush}" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <Style x:Key="ButtonBase" TargetType="Button">
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />

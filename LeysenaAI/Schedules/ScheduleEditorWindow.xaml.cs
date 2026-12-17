@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -24,8 +23,12 @@ public partial class ScheduleEditorWindow : Window
     private void UpdateSearch()
     {
         ExecutionHint.Text = ModelBox.SelectedItem is ModelSettings selected
-            ? $"{selected.Model} · {selected.BaseUrl}" : "请重新选择执行模型，确认任务的接收地址。";
-        if (_missingProject) ExecutionHint.Text += " 原项目无法读取，保存后将解除项目关联。";
+            ? $"服务地址  {selected.BaseUrl}" : ModelBox.HasItems ? "请重新选择执行模型，确认任务的接收地址。" : "请先在模型中心配置执行模型。";
+        if (_missingProject)
+        {
+            ExecutionHint.Text = "原项目无法读取，保存后将解除项目关联。" + ExecutionHint.Text;
+            ExecutionHint.TextWrapping = TextWrapping.Wrap;
+        }
         SearchHint.Text = "";
         if (WebSearchBox.IsChecked != true || ModelBox.SelectedItem is not ModelSettings model) return;
         try
@@ -48,13 +51,10 @@ public partial class ScheduleEditorWindow : Window
         _missingProject = job?.ProjectId != null && _projectId == null;
         InitializeComponent();
         Title = job == null ? "新建定时任务" : "编辑定时任务";
-        var initial = DateTime.Now.AddMinutes(5);
+        SaveButton.Content = job == null ? "创建任务" : "保存修改";
         NameBox.Text = job?.Name ?? "";
-        DateBox.SelectedDate = job?.FirstDate.ToDateTime(TimeOnly.MinValue) ?? initial.Date;
-        TimeBox.Text = (job?.Time ?? TimeOnly.FromDateTime(initial)).ToString("HH:mm", CultureInfo.InvariantCulture);
-        IntervalBox.Text = (job?.IntervalMinutes ?? 5).ToString(CultureInfo.InvariantCulture);
-        FrequencyBox.SelectedIndex = (int)(job?.Frequency ?? ScheduleFrequency.Once);
-        WorkflowBox.SelectedIndex = (int)(job?.Workflow ?? WorkflowKind.Document);
+        WorkflowBox.SelectedItem = WorkflowBox.Items.OfType<ComboBoxItem>().FirstOrDefault(option =>
+            Equals(option.Tag, job?.Workflow ?? WorkflowKind.Document));
         PromptBox.Text = job?.Prompt ?? "";
         var targetId = job?.DeliveryConversationId;
         _destinations.Add(new(null, "默认位置", "每次新建对话，行情播报沿用原会话或专用会话"));
@@ -99,15 +99,16 @@ public partial class ScheduleEditorWindow : Window
                 DocumentsBox.SelectedItems.Add(document);
         }
 
-        if (workspace.Library.Documents.Count == 0)
-        {
-            DocumentsSurface.Visibility = Visibility.Collapsed;
-            DocumentsHint.Text = "可在资料库导入文档，供定时任务使用。";
-        }
-        else if (job != null && DocumentsBox.SelectedItems.Count != job.DocumentIds.Count)
+        if (workspace.Library.Documents.Count == 0) NoReferences.Visibility = Visibility.Visible;
+        if (job != null && DocumentsBox.SelectedItems.Count != job.DocumentIds.Count)
             DocumentsHint.Text = "有引用资料已移除，可为计划选择新的资料。";
-        DocumentsBox.SelectionChanged += (_, _) => UpdateSearch();
+        DocumentsBox.SelectionChanged += (_, _) => { UpdateReferences(); UpdateSearch(); };
+        UpdateReferences();
         UpdateSearch();
+        InitializeTiming(job);
+        Loaded += (_, _) => NameBox.Focus();
+        NameBox.TextChanged += (_, _) => ClearError();
+        PromptBox.TextChanged += (_, _) => ClearError();
     }
 
     private void ShowDestination(DeliveryOption option)
@@ -173,11 +174,34 @@ public partial class ScheduleEditorWindow : Window
         }
     }
 
-    private void Frequency_Changed(object sender, SelectionChangedEventArgs e)
+    private void UpdateReferences()
     {
-        if (IntervalOptions != null)
-            IntervalOptions.Visibility = FrequencyBox.SelectedItem is ComboBoxItem { Tag: ScheduleFrequency.Interval }
-                ? Visibility.Visible : Visibility.Collapsed;
+        ClearError();
+        var names = DocumentsBox.SelectedItems.OfType<LibraryDocument>().Select(d => d.Name).ToList();
+        ReferenceLabel.Text = names.Count == 0 ? "引用资料" : $"已引用 {names.Count} 份资料";
+        ReferenceButton.ToolTip = names.Count == 0 ? "从资料库选择最多 4 份文档" : string.Join(Environment.NewLine, names);
+        ReferenceButton.SetResourceReference(ForegroundProperty, names.Count > TextAttachments.MaxCount
+            ? "ErrorBrush" : names.Count > 0 ? "AccentBrush" : "MutedBrush");
+    }
+
+    private void References_Click(object sender, RoutedEventArgs e) => References.IsOpen = true;
+    private void References_Opened(object sender, EventArgs e)
+    {
+        ReferenceButton.IsHitTestVisible = false;
+        if (DocumentsBox.HasItems) DocumentsBox.Focus();
+        else ReferencesDone.Focus();
+    }
+    private void References_Closed(object sender, EventArgs e) => ReferenceButton.IsHitTestVisible = true;
+    private void ReferencesDone_Click(object sender, RoutedEventArgs e)
+    {
+        References.IsOpen = false;
+        ReferenceButton.Focus();
+    }
+    private void References_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key is not (Key.Enter or Key.Escape)) return;
+        e.Handled = true;
+        ReferencesDone_Click(sender, e);
     }
 
     private void Save_Click(object sender, RoutedEventArgs e)
@@ -187,16 +211,15 @@ public partial class ScheduleEditorWindow : Window
             ShowError("请填写任务名称。", NameBox);
             return;
         }
-        if (DateBox.SelectedDate is not { } date || !TimeOnly.TryParseExact(TimeBox.Text.Trim(), ["H:mm", "HH:mm"],
-                CultureInfo.InvariantCulture, DateTimeStyles.None, out var time))
+        if (!TryPlan(out var plan, out var issue, out var field))
         {
-            ShowError("请填写执行日期和时间，例如 09:30。", TimeBox);
+            ShowError(issue, field);
             return;
         }
         var prompt = PromptBox.Text.Trim();
         if (prompt.Length == 0)
         {
-            ShowError("请说明到点后要生成的文档。", PromptBox);
+            ShowError("请填写任务指令。", PromptBox);
             return;
         }
         var model = ModelBox.SelectedItem as ModelSettings;
@@ -229,19 +252,9 @@ public partial class ScheduleEditorWindow : Window
             return;
         }
 
-        var frequency = FrequencyBox.SelectedItem is ComboBoxItem { Tag: ScheduleFrequency repeat } ? repeat : ScheduleFrequency.Once;
-        var minutes = 5;
-        if (frequency == ScheduleFrequency.Interval &&
-            (!int.TryParse(IntervalBox.Text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out minutes) || minutes <= 0))
-        {
-            ShowError("请填写正整数分钟数。", IntervalBox);
-            return;
-        }
         var workflow = WorkflowBox.SelectedItem is ComboBoxItem { Tag: WorkflowKind kind } ? kind : WorkflowKind.Document;
-        var existing = _workspace.Automation.Jobs.FirstOrDefault(item => item.Id == _jobId);
-        var job = new ScheduledJob
+        var job = plan with
         {
-            Id = _jobId,
             Name = NameBox.Text.Trim(),
             Prompt = prompt,
             WebSearch = WebSearchBox.IsChecked == true, SearchService = _search,
@@ -250,24 +263,10 @@ public partial class ScheduleEditorWindow : Window
             DeliveryConversationId = _destination.Id,
             ModelSelection = model != null && ReferenceEquals(model, _selectedVariant) ? _selection : null,
             Workflow = workflow,
-            Frequency = frequency,
-            IntervalMinutes = minutes,
-            FirstDate = DateOnly.FromDateTime(date),
-            Time = time,
-            DocumentIds = references.Select(document => document.Id).ToArray(),
-            Enabled = EnabledBox.IsChecked == true
+            DocumentIds = references.Select(document => document.Id).ToArray()
         };
 
-        var sameTime = existing != null && existing.FirstDate == job.FirstDate && existing.Time == time &&
-            existing.Frequency == frequency && existing.IntervalMinutes == minutes;
-        var next = sameTime && existing!.NextRunAt is { } oldRun ? oldRun : ScheduleTime.NextAfter(job, DateTimeOffset.UtcNow);
-        if (job.Enabled && next == null)
-        {
-            ShowError("请选择一个尚未过去的单次执行时间。", DateBox);
-            return;
-        }
-
-        if (_workspace.Automation.SaveJob(job with { NextRunAt = next }))
+        if (_workspace.Automation.SaveJob(job))
             DialogResult = true;
         else
             ShowError(_workspace.Automation.Notice);
@@ -276,6 +275,17 @@ public partial class ScheduleEditorWindow : Window
     private void ShowError(string message, Control? field = null)
     {
         ErrorText.Text = message;
+        ErrorText.Visibility = Visibility.Visible;
+        NextPanel.Visibility = Visibility.Collapsed;
+        if (field == DocumentsBox) References.IsOpen = true;
+        field?.BringIntoView();
         field?.Focus();
+    }
+
+    private void ClearError()
+    {
+        ErrorText.Text = "";
+        ErrorText.Visibility = Visibility.Collapsed;
+        NextPanel.Visibility = Visibility.Visible;
     }
 }
