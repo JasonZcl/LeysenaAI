@@ -60,6 +60,7 @@ internal static partial class Checks
                 await UsageScopeChecks(root);
                 await LegacyUsageChecks(root);
                 ScheduleRemovalRequestChecks();
+                ScheduleStatusChecks(root);
                 await ModelCatalogChecks();
                 await ModelCatalogUiChecks(root);
                 await ChatScheduleRemovalChecks(root);

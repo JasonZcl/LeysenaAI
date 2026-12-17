@@ -21,7 +21,7 @@ public partial class App : Application
         var paletteFile = appearance == Appearance.Dark ? "DarkPalette.xaml" : "StandardPalette.xaml";
         dictionaries[dictionaries.IndexOf(previous)] = new ResourceDictionary
         {
-            Source = new Uri($"/LeysenaAI;component/{paletteFile}", UriKind.Relative)
+            Source = new Uri($"/LeysenaAI;component/Themes/{paletteFile}", UriKind.Relative)
         };
 #pragma warning disable WPF0001
         ThemeMode = appearance == Appearance.Dark ? System.Windows.ThemeMode.Dark : System.Windows.ThemeMode.Light;

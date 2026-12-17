@@ -1,0 +1,5 @@
+.gitattributes text eol=lf
+.editorconfig text eol=lf
+.gitignore text eol=lf
+*.cs text eol=lf
+*.xaml text eol=lf
