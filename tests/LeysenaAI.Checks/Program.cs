@@ -72,6 +72,8 @@ internal static partial class Checks
                 await PlanQuotaChecks();
                 await ProxyChecks(app, root);
                 await ReliabilityChecks(root);
+                await TaskPauseChecks(root);
+                await TaskCenterChecks(root);
                 await MeterChecks();
                 await BillingChecks(app, root);
                 await ChatGptChecks(app, root);

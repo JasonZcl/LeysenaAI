@@ -52,6 +52,7 @@ internal sealed partial class WorkspaceSession
         var addresses = WebPageReader.RequestedAddresses(request.Text);
         if (addresses.Length == 0)
             return [];
+        reply.ReadsWebPages = true;
 
         var reason = addresses.Any(address => address.Scheme != "https" || address.Query.Length > 0)
             ? "链接使用明文连接或包含查询参数。" : null;

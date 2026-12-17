@@ -198,21 +198,33 @@ public partial class MainWindow
         }
         var picker = new SaveFileDialog { Title = "保存云端计算结果", FileName = file.Name, Filter = "所有文件|*.*" };
         if (picker.ShowDialog(this) != true) return;
-        using var stop = _downloadStop = new CancellationTokenSource();
         _isExporting = true;
         button.IsEnabled = false;
         _workspace.Notice = "正在下载计算结果…";
+        using var activity = _workspace.Transfers.Start(picker.FileName, "下载文件", _workspace.Notice, download: file);
+        using var stop = _downloadStop = CancellationTokenSource.CreateLinkedTokenSource(activity.Token);
         try
         {
             var bytes = await _workspace.Client.DownloadSandboxFileAsync(profile, file, stop.Token);
+            activity.Report("正在保存计算结果…");
             await WorkspaceStore.ExportFileAsync(picker.FileName, bytes, stop.Token);
             _workspace.Notice = "已保存计算结果。";
+            activity.Finish(ReplyState.Complete, _workspace.Notice);
         }
-        catch (AssistantException error) { _workspace.Notice = error.Message + " 云端文件可能已过期。"; }
-        catch (OperationCanceledException) { _workspace.Notice = "下载已取消。"; }
+        catch (AssistantException error)
+        {
+            _workspace.Notice = error.Message + " 云端文件可能已过期。";
+            activity.Finish(ReplyState.Failed, _workspace.Notice);
+        }
+        catch (OperationCanceledException)
+        {
+            _workspace.Notice = stop.IsCancellationRequested ? "下载已取消。" : "下载超时，请重试。";
+            activity.Finish(stop.IsCancellationRequested ? ReplyState.Canceled : ReplyState.Failed, _workspace.Notice);
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             _workspace.Notice = "无法保存计算结果，请检查目标目录。";
+            activity.Finish(ReplyState.Failed, _workspace.Notice);
         }
         finally
         {

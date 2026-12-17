@@ -216,13 +216,14 @@ internal static class ScheduleTime
 internal sealed class ScheduledTasks : ObservableModel
 {
     private readonly WorkspaceStore _store;
-    private readonly Func<ScheduledJob, ScheduledRun, Task<ScheduledRun>> _execute;
+    private readonly Func<ScheduledJob, ScheduledRun, CancellationToken, Task<ScheduledRun>> _execute;
     private readonly Func<ScheduledJob, ScheduledJob> _bindTargets;
     private AutomationData _data = AutomationData.Empty;
-    private bool _isExecuting;
+    private Guid? _activeRun;
+    private CancellationTokenSource? _runStop;
     private string _notice = "";
 
-    public ScheduledTasks(WorkspaceStore store, Func<ScheduledJob, ScheduledRun, Task<ScheduledRun>> execute,
+    public ScheduledTasks(WorkspaceStore store, Func<ScheduledJob, ScheduledRun, CancellationToken, Task<ScheduledRun>> execute,
         Func<ScheduledRun, ScheduledRun> recover, Func<ScheduledJob, ScheduledJob> bindTargets)
     {
         _store = store;
@@ -262,7 +263,18 @@ internal sealed class ScheduledTasks : ObservableModel
     public IReadOnlyList<ScheduledRun> RunsFor(HashSet<Guid> jobs) =>
         _data.Runs.Where(run => jobs.Contains(run.JobId)).Take(60).ToArray();
     public string Notice { get => _notice; set => Set(ref _notice, value); }
-    public bool IsExecuting { get => _isExecuting; private set => Set(ref _isExecuting, value); }
+    public bool IsExecuting => _activeRun.HasValue;
+
+    public bool CanCancelRun(Guid runId) => _activeRun == runId && _runStop is { IsCancellationRequested: false } &&
+        Runs.Any(run => run.Id == runId && run.State == ReplyState.Running);
+
+    public bool CancelRun(Guid runId)
+    {
+        if (!CanCancelRun(runId)) return false;
+        _runStop!.Cancel();
+        Notify(nameof(IsExecuting));
+        return true;
+    }
 
     internal bool BindDelivery(IReadOnlySet<Guid> ids, Guid conversationId)
     {
@@ -282,6 +294,16 @@ internal sealed class ScheduledTasks : ObservableModel
 
     public bool SaveJob(ScheduledJob job)
     {
+        // The editor may have retained the date of a paused occurrence.
+        if (job.Enabled && Jobs.Any(item => item.Id == job.Id && !item.Enabled && item.NextRunAt == job.NextRunAt))
+        {
+            job = Resume(job, DateTimeOffset.UtcNow);
+            if (!job.Enabled)
+            {
+                Notice = ResumeTimeRequired;
+                return false;
+            }
+        }
         job = _bindTargets(job);
         if (!StockBriefing.Matches(job.Prompt) && (job.ExecutionEndpoint == null || job.ModelSelection == null))
         {
@@ -305,17 +327,39 @@ internal sealed class ScheduledTasks : ObservableModel
 
     public bool SetEnabled(IReadOnlySet<Guid> ids, bool enabled)
     {
-        var selected = Jobs.Where(job => ids.Contains(job.Id)).ToArray();
-        var needsTime = enabled && selected.Any(job => job.NextRunAt == null);
-        var eligible = enabled ? ScheduleStatus.Paused : ScheduleStatus.Enabled;
-        var targets = selected.Where(job => job.Status == eligible).Select(job => job.Id).ToHashSet();
-        if (targets.Count > 0 && !Commit(_data with
-            { Jobs = Jobs.Select(job => targets.Contains(job.Id) ? job with { Enabled = enabled } : job).ToArray() }))
-            return false;
+        var now = DateTimeOffset.UtcNow;
+        var changed = 0;
+        var needsTime = false;
+        var jobs = Jobs.ToArray();
+        for (var i = 0; i < jobs.Length; i++)
+        {
+            var job = jobs[i];
+            if (!ids.Contains(job.Id) || job.Enabled == enabled) continue;
+            var updated = enabled ? Resume(job, now) : job with { Enabled = false };
+            if (enabled && !updated.Enabled)
+            {
+                needsTime = true;
+                continue;
+            }
+            jobs[i] = updated;
+            changed++;
+        }
+        if (changed > 0 && !Commit(_data with { Jobs = jobs })) return false;
+        var result = changed == 0 ? "" : $"已{(enabled ? "启用" : "暂停")} {changed} 项任务。";
+        Notice = needsTime ? result + ResumeTimeRequired : result;
+        return changed > 0;
+    }
 
-        var result = targets.Count == 0 ? "" : $"已{(enabled ? "启用" : "暂停")} {targets.Count} 项任务。";
-        Notice = needsTime ? result + "请先为已结束的任务设置下次运行时间。" : result;
-        return targets.Count > 0;
+    private const string ResumeTimeRequired = "计划时间已过，请重新设置执行时间，或选择「立即执行」。";
+
+    private static ScheduledJob Resume(ScheduledJob job, DateTimeOffset now)
+    {
+        // Deliberately paused occurrences must not be replayed as missed runs at startup.
+        if (job.NextRunAt is not { } next) return job with { Enabled = false };
+        if (next > now) return job with { Enabled = true };
+        if (job.Frequency != ScheduleFrequency.Once && ScheduleTime.NextAfter(job, now) is { } future)
+            return job with { Enabled = true, NextRunAt = future };
+        return job with { Enabled = false };
     }
 
     public bool RemoveJobs(IReadOnlySet<Guid> ids)
@@ -371,21 +415,41 @@ internal sealed class ScheduledTasks : ObservableModel
             claim = claim with { Jobs = ReplaceJob(job with { NextRunAt = next, Enabled = next.HasValue }) };
         }
 
-        // Store the claimed occurrence before making a model request.
-        if (!Commit(claim))
-            return;
-
-        IsExecuting = true;
-        Notice = "";
+        using var stop = new CancellationTokenSource();
+        _activeRun = run.Id;
+        _runStop = stop;
         try
         {
+            // Store the claimed occurrence before making a model request. Canceling it
+            // must leave the next occurrence and any later pause/resume edits alone.
+            if (!Commit(claim)) return;
+            Notify(nameof(IsExecuting));
+            Notice = "";
             var watch = Stopwatch.StartNew();
             ScheduledRun result;
             try
             {
-                result = await _execute(job, run);
+                stop.Token.ThrowIfCancellationRequested();
+                result = await _execute(job, run, stop.Token);
+                if (result.State == ReplyState.Running)
+                {
+                    stop.Token.ThrowIfCancellationRequested();
+                    result = run with { State = ReplyState.Failed, Notice = "本次运行没有返回最终结果，请检查任务设置。" };
+                }
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            catch (OperationCanceledException) when (stop.IsCancellationRequested)
+            {
+                result = run with { State = ReplyState.Canceled, Notice = "已停止本次运行。" };
+            }
+            catch (OperationCanceledException)
+            {
+                result = run with { State = ReplyState.Failed, Notice = "本次运行超时，请稍后重试。" };
+            }
+            catch (AssistantException error)
+            {
+                result = run with { State = ReplyState.Failed, Notice = error.Message };
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
             {
                 result = run with { State = ReplyState.Failed, Notice = "执行时无法读取数据或写入工作区，请检查连接或目录权限。" };
             }
@@ -393,7 +457,12 @@ internal sealed class ScheduledTasks : ObservableModel
             Commit(_data with { Runs = _data.Runs.Select(item => item.Id == run.Id ? completed : item).ToArray() },
                 preserveInMemory: true);
         }
-        finally { IsExecuting = false; }
+        finally
+        {
+            _activeRun = null;
+            _runStop = null;
+            Notify(nameof(IsExecuting));
+        }
     }
 
     private IReadOnlyList<ScheduledJob> ReplaceJob(ScheduledJob job) =>

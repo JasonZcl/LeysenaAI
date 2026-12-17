@@ -7,10 +7,12 @@ namespace LeysenaAI;
 internal sealed partial class WorkspaceSession
 {
     private async Task<ChatMessage> RunAsync(Conversation conversation, ChatMessage request, ModelSettings settings,
-        ScheduledRun? schedule = null, int? historyEnd = null, CodeTurn? code = null, ScheduledJob? deliveryJob = null)
+        ScheduledRun? schedule = null, int? historyEnd = null, CodeTurn? code = null, ScheduledJob? deliveryJob = null,
+        CancellationToken scheduledCancellation = default)
     {
         var plan = PlanTools(settings, request.Tool, request.SearchService, request.Images.Count > 0);
-        using var cancellation = new CancellationTokenSource();
+        using var cancellation = scheduledCancellation.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(scheduledCancellation) : new CancellationTokenSource();
         _runningConversation = conversation;
         _runCancellation = cancellation;
         if (deliveryJob == null)
@@ -28,6 +30,7 @@ internal sealed partial class WorkspaceSession
         else if (request.Tool == ChatTool.Image)
             modelLabel = plan.Steps[0].Service.Model;
         var reply = CreateReply(request, modelLabel, code, workflow, schedule, deliveryJob != null);
+        _activeReply = reply;
         StartReply(conversation, request, reply, schedule, workflow);
 
         var streamText = new StringBuilder();
@@ -72,9 +75,20 @@ internal sealed partial class WorkspaceSession
             };
             var activity = ActivityLabel(request, schedule, code);
             var projectId = deliveryJob == null ? conversation.ProjectId : deliveryJob.ProjectId;
+            if (schedule == null && (code == null || code.Mode == CodeRequestMode.Inspect))
+            {
+                _replyPause = new ReplyPause();
+                TaskControlsChanged?.Invoke();
+            }
             var (text, toolStatus) = await RunWithToolsAsync(settings, history, modelRequest, reply, plan, AddDelta,
                 schedule?.StartedAt, codeInstructions, ProjectContextFor(projectId, conversation.Id, request),
                 pages.Length > 0, activity, cancellation.Token);
+            if (_replyPause != null)
+            {
+                await _replyPause.WaitAsync(cancellation.Token);
+                _replyPause = null;
+                TaskControlsChanged?.Invoke();
+            }
             cancellation.Token.ThrowIfCancellationRequested();
             if (code is { Mode: not CodeRequestMode.Inspect } && input != null)
                 await ApplyCodeResponseAsync(code, input, text, reply, pages.Length > 0, cancellation.Token);
@@ -112,8 +126,12 @@ internal sealed partial class WorkspaceSession
             if (reply.State != ReplyState.Complete && streamText.Length > reply.Text.Length)
                 reply.Text = streamText.ToString();
 
+            _replyPause = null;
+            _activeReply = null;
             _runningConversation = null;
             _runCancellation = null;
+            FinishTask(reply);
+            TaskControlsChanged?.Invoke();
             Save(conversation);
             if (IsSearchingHistory)
                 NotifyVisibleHistory();
@@ -182,12 +200,7 @@ internal sealed partial class WorkspaceSession
         conversation.Messages.Add(reply);
         conversation.IsSelected = IsWorkbench && ReferenceEquals(conversation, Current);
         UpdateHistory(conversation);
-        if (workflow != null)
-        {
-            reply.PropertyChanged += TaskReply_Changed;
-            Tasks.Insert(0, new TaskEntry(conversation, reply));
-            RefreshTaskViews();
-        }
+        TrackTask(conversation, request, reply);
         if (ReferenceEquals(conversation, Current))
             Notice = "";
         RefreshNavigation();

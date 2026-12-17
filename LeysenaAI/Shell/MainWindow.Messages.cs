@@ -65,14 +65,22 @@ public partial class MainWindow
 
         _isExporting = true;
         button.IsEnabled = false;
+        using var activity = _workspace.Transfers.Start(picker.FileName, "导出文档", "正在导出文档…", source: reply);
         try
         {
-            await WorkspaceStore.ExportAsync(picker.FileName, reply.Text);
+            await WorkspaceStore.ExportAsync(picker.FileName, reply.Text, activity.Token);
             _workspace.Notice = $"已导出 {Path.GetFileName(picker.FileName)}。";
+            activity.Finish(ReplyState.Complete, _workspace.Notice);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        catch (OperationCanceledException) when (activity.Token.IsCancellationRequested)
+        {
+            _workspace.Notice = "导出已停止。";
+            activity.Finish(ReplyState.Canceled, _workspace.Notice);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
         {
             _workspace.Notice = "导出失败，请选择一个可写入的位置。";
+            activity.Finish(ReplyState.Failed, _workspace.Notice);
         }
         finally
         {

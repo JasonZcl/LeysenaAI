@@ -28,13 +28,13 @@ internal sealed partial class WorkspaceSession
         settings.IsValid && HasScheduleTargets(job) && job.ExecutionEndpoint == ToolBinding.Fingerprint(settings) &&
         ModelSettings.IsModelName(job.ModelSelection?.Model);
 
-    private async Task<ScheduledRun> ExecuteScheduledAsync(ScheduledJob job, ScheduledRun run)
+    private async Task<ScheduledRun> ExecuteScheduledAsync(ScheduledJob job, ScheduledRun run, CancellationToken token)
     {
         var target = job.DeliveryConversationId is { } id ? History.FirstOrDefault(c => c.Id == id) : null;
         if (job.DeliveryConversationId.HasValue && target == null)
             return run with { State = ReplyState.Failed, Notice = "绑定的会话不存在或无法读取，请重新绑定或在任务设置中更改结果去向。" };
         if (StockBriefing.Matches(job.Prompt))
-            return await ExecuteStockBriefingAsync(job, run, target);
+            return await ExecuteStockBriefingAsync(job, run, target, token);
 
         var settings = ResolveModel(job.ModelId, job.ModelSelection);
         if (!ScheduleConnectionValid(job, settings))
@@ -69,15 +69,18 @@ internal sealed partial class WorkspaceSession
         {
             Id = run.Id, ProjectId = job.ProjectId, ModelId = settings.Id, ModelSelection = job.ModelSelection
         };
-        var reply = await RunAsync(conversation, request, settings, run, deliveryJob: target == null ? null : job);
+        var reply = await RunAsync(conversation, request, settings, run, deliveryJob: target == null ? null : job,
+            scheduledCancellation: token);
         var completed = run with { State = reply.State, Notice = reply.Notice, ConversationId = conversation.Id };
         return target == null ? completed : ReportScheduledDelivery(target, completed);
     }
 
-    private async Task<ScheduledRun> ExecuteStockBriefingAsync(ScheduledJob job, ScheduledRun run, Conversation? target)
+    private async Task<ScheduledRun> ExecuteStockBriefingAsync(ScheduledJob job, ScheduledRun run, Conversation? target,
+        CancellationToken token)
     {
         var output = await StockBriefing.RunAsync(job.Prompt, run.StartedAt, _store,
-            allowNetwork: run.Manual || !RequiresApproval(reason: null));
+            allowNetwork: run.Manual || !RequiresApproval(reason: null), token);
+        token.ThrowIfCancellationRequested();
         var completed = run with { State = output.State, Notice = output.Notice };
         if (output.State == ReplyState.Skipped)
             return completed;

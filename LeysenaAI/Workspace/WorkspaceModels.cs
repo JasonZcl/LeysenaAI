@@ -161,6 +161,10 @@ public sealed class ChatMessage : ObservableModel
     [JsonIgnore]
     public bool IsScheduleConfirmation => !IsUser && (ScheduledJobId.HasValue || ScheduleBatchIds is { Length: > 0 });
     public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.Now;
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ElapsedMilliseconds { get; internal set; }
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ReadsWebPages { get; internal set; }
     public WorkflowKind? Workflow { get; init; }
     public IReadOnlyList<TextAttachment> Attachments { get; init; } = [];
     public IReadOnlyList<ImageAttachment> Images { get; init; } = [];
@@ -221,13 +225,16 @@ public sealed class ChatMessage : ObservableModel
     }
 
     [JsonIgnore]
-    public bool CanRetry => !IsScheduleNote && !IsCodeSuggestion && State is (ReplyState.Failed or ReplyState.Canceled);
+    public bool CanRetry => !IsScheduleNote && ScheduledRunId == null && !IsCodeSuggestion &&
+        State is (ReplyState.Failed or ReplyState.Canceled);
 
     [JsonIgnore]
     public string DisplayModel => ModelLabel == "本地演示" ? "历史结果" : ModelLabel;
 
     [JsonIgnore]
-    public string StateLabel => State switch
+    public string StateLabel => LabelFor(State);
+
+    internal static string LabelFor(ReplyState state) => state switch
     {
         ReplyState.Running => "进行中",
         ReplyState.Failed => "失败",

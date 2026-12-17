@@ -116,8 +116,7 @@ internal sealed partial class WorkspaceSession
             }
         }
 
-        foreach (var task in tasks.OrderByDescending(entry => entry.Reply.CreatedAt))
-            Tasks.Add(task);
+        _documentTasks.AddRange(tasks.OrderByDescending(entry => entry.Reply.CreatedAt));
 
         if (unreadable.Count > 0)
             Notice = $"有 {unreadable.Count} 个会话文件无法读取，原文件已保留。";
@@ -166,23 +165,7 @@ internal sealed partial class WorkspaceSession
         }
     }
 
-    public bool HasTasks => Tasks.Count > 0;
-
-    public ReplyState? TaskFilter
-    {
-        get => _taskFilter;
-        set
-        {
-            if (!Set(ref _taskFilter, value))
-                return;
-            Notify(nameof(VisibleTasks));
-            Notify(nameof(HasVisibleTasks));
-        }
-    }
-    public IEnumerable<TaskEntry> VisibleTasks => TaskFilter is { } status ? Tasks.Where(task => task.Reply.State == status) : Tasks;
-    public bool HasVisibleTasks => VisibleTasks.Any();
-    public string TaskEmptyText => HasTasks ? "没有符合当前筛选的任务" : "还没有任务记录";
-    public IEnumerable<TaskEntry> Artifacts => Tasks.Where(entry => entry.Reply.Artifact != null);
+    public IEnumerable<TaskEntry> Artifacts => _documentTasks.Where(entry => entry.Reply.Artifact != null);
     public bool HasArtifacts => Artifacts.Any();
     public TaskEntry? SelectedArtifact { get => _selectedArtifact; set => Set(ref _selectedArtifact, value); }
 
@@ -194,10 +177,6 @@ internal sealed partial class WorkspaceSession
 
     private void RefreshTaskViews()
     {
-        Notify(nameof(HasTasks));
-        Notify(nameof(VisibleTasks));
-        Notify(nameof(HasVisibleTasks));
-        Notify(nameof(TaskEmptyText));
         Notify(nameof(Artifacts));
         Notify(nameof(HasArtifacts));
         if (ShowArtifacts && SelectedArtifact == null)

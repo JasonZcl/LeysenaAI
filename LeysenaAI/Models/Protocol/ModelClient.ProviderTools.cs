@@ -60,10 +60,12 @@ internal sealed partial class ModelClient
         {
             if (keywords.Length is 0 or > 160 || keywords.Any(char.IsControl) || keywords.Equals("NONE", StringComparison.OrdinalIgnoreCase))
                 throw new AssistantException("无法提取公开的搜索词，请直接输入较短的查询内容。");
+            await meter.WaitForResumeAsync(ct);
             using var result = await ToolJsonAsync(service, "/tools/search_pro",
                 new { text_query = keywords, limit = 5, timeout_seconds = 30 }, ct);
             try
             {
+                await meter.WaitForResumeAsync(ct);
                 var root = result.RootElement;
                 meter.Observe(root);
                 var evidence = new StringBuilder();
@@ -93,9 +95,11 @@ internal sealed partial class ModelClient
             inputs = context.Select(item => Message(item, ModelProvider.Compatible)),
             tools = new[] { new { type = tool == ChatTool.Search ? "web_search" : "code_interpreter" } }
         };
+        if (exchange != null) await exchange.WaitForResumeAsync(token);
         using var result = await ToolJsonAsync(settings, "/conversations", body, token);
         try
         {
+            if (exchange != null) await exchange.WaitForResumeAsync(token);
             var root = result.RootElement;
             exchange?.Observe(root);
             var text = new StringBuilder();

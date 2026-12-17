@@ -17,6 +17,7 @@ internal sealed partial class WorkspaceStore : IDisposable
     private readonly string _historyDirectory;
     private readonly FileStream _workspaceLock;
     internal WorkspaceNetwork Network { get; }
+    internal FileActivityLog Transfers { get; } = new();
     private readonly HashSet<string> _preserveOnWrite = new(StringComparer.OrdinalIgnoreCase);
 
     internal static bool IsReadError(Exception error) =>
@@ -413,10 +414,10 @@ internal sealed partial class WorkspaceStore : IDisposable
     internal static Task ExportFileAsync(string path, byte[] bytes, CancellationToken token) =>
         WriteFileAsync(path, tmp => File.WriteAllBytesAsync(tmp, bytes, token), token);
 
-    public static Task ExportAsync(string path, string content) =>
+    public static Task ExportAsync(string path, string content, CancellationToken token = default) =>
         Path.GetExtension(path).Equals(".docx", StringComparison.OrdinalIgnoreCase)
-            ? WriteFileAsync(path, temporaryPath => Task.Run(() => WordExport.Write(temporaryPath, content)), CancellationToken.None)
-            : WriteTextAsync(path, content, CancellationToken.None);
+            ? WriteFileAsync(path, temporaryPath => Task.Run(() => WordExport.Write(temporaryPath, content), token), token)
+            : WriteTextAsync(path, content, token);
 
     private T ReadJson<T>(string path, Func<T, bool>? validate = null)
     {
