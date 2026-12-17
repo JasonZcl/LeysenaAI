@@ -58,6 +58,12 @@ internal static partial class Checks
                     exit = 0;
                     return;
                 }
+                if (args is ["--schedule-editor"])
+                {
+                    await ScheduleEditorChecks(root);
+                    exit = 0;
+                    return;
+                }
                 PlanQuotaParsingChecks();
                 ApiLimitChecks();
                 await ProviderBalanceChecks(root);
@@ -67,6 +73,7 @@ internal static partial class Checks
                 await LegacyUsageChecks(root);
                 ScheduleRemovalRequestChecks();
                 ScheduleStatusChecks(root);
+                await ScheduleEditorChecks(root);
                 await ModelCatalogChecks();
                 await ModelCatalogUiChecks(root);
                 await ChatScheduleRemovalChecks(root);
