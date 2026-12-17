@@ -15,7 +15,7 @@ internal sealed partial class WorkspaceSession
             ? CancellationTokenSource.CreateLinkedTokenSource(scheduledCancellation) : new CancellationTokenSource();
         _runningConversation = conversation;
         _runCancellation = cancellation;
-        if (deliveryJob == null)
+        if (deliveryJob == null && request.ArtifactEditId == null)
         {
             if (ReferenceEquals(conversation, Current) && !HasSelectedConnection)
                 conversation.ModelSelection = CurrentModelSelection;
@@ -43,7 +43,7 @@ internal sealed partial class WorkspaceSession
             {
                 reply.Steps[0].State = StepState.Complete;
                 reply.Steps[1].State = StepState.Running;
-                reply.Notice = "正在生成文档…";
+                reply.Notice = $"正在{reply.Steps[1].Label}…";
             }
 
             if (request.Tool != ChatTool.None && schedule == null &&
@@ -57,7 +57,7 @@ internal sealed partial class WorkspaceSession
                 await GenerateImageAsync(request, plan.Steps[0].Service, reply, cancellation.Token);
                 return reply;
             }
-            var pages = schedule == null && request.Tool == ChatTool.None
+            var pages = schedule == null && request.Tool == ChatTool.None && request.ArtifactEditId == null
                 ? await PrepareWebSourcesAsync(request, reply, cancellation.Token) : [];
             if (pages == null)
             {
@@ -81,7 +81,7 @@ internal sealed partial class WorkspaceSession
                 TaskControlsChanged?.Invoke();
             }
             var (text, toolStatus) = await RunWithToolsAsync(settings, history, modelRequest, reply, plan, AddDelta,
-                schedule?.StartedAt, codeInstructions, ProjectContextFor(projectId, conversation.Id, request),
+                schedule?.StartedAt, codeInstructions, request.ArtifactEditId == null ? ProjectContextFor(projectId, conversation.Id, request) : null,
                 pages.Length > 0, activity, cancellation.Token);
             if (_replyPause != null)
             {
@@ -98,7 +98,15 @@ internal sealed partial class WorkspaceSession
                 reply.Notice = pages.Length > 0 ? $"已读取 {pages.Length} 个网页。" : toolStatus;
             }
             if (workflow != null)
+            {
                 await SaveWorkflowDocumentAsync(reply, workflow, text, toolStatus, cancellation.Token);
+                if (reply.Artifact is { IsOfficeFile: true } file && schedule == null &&
+                    conversation.Messages.Count == 2 && conversation.Title == workflow.Title)
+                {
+                    conversation.Title = Path.GetFileNameWithoutExtension(file.FileName);
+                    if (ReferenceEquals(conversation, Current)) Notify(nameof(PageTitle));
+                }
+            }
 
             if (reply.State == ReplyState.Running)
                 reply.State = ReplyState.Complete;
@@ -113,7 +121,7 @@ internal sealed partial class WorkspaceSession
             reply.IsPlanError = error.IsPlanError;
             FinishInterrupted(reply, ReplyState.Failed, error.Message);
         }
-        catch (InvalidDataException error) when (code != null)
+        catch (InvalidDataException error) when (code != null || workflow != null)
         {
             FinishInterrupted(reply, ReplyState.Failed, error.Message);
         }
@@ -133,6 +141,7 @@ internal sealed partial class WorkspaceSession
             FinishTask(reply);
             TaskControlsChanged?.Invoke();
             Save(conversation);
+            if (reply.State == ReplyState.Complete) OnArtifactReply(conversation, reply);
             if (IsSearchingHistory)
                 NotifyVisibleHistory();
             RefreshBusy();
@@ -159,8 +168,10 @@ internal sealed partial class WorkspaceSession
         // A scheduled destination is an inbox only. Never send its transcript to the model.
         if (schedule != null) return [];
 
+        // The source chat displays artifact edits, but later prompts must not resend
+        // an edited document or image, including after a model change.
         var history = conversation.Messages.Take(historyEnd ?? conversation.Messages.Count)
-            .Where(message => !message.IsScheduleNote && message.ScheduledJobId == null);
+            .Where(message => !message.IsScheduleNote && message.ScheduledJobId == null && message.ArtifactEditId == null);
         if (code == null) return history.ToArray();
 
         return history.Select(message => new ChatMessage
@@ -176,6 +187,7 @@ internal sealed partial class WorkspaceSession
         new()
         {
             ModelLabel = modelLabel,
+            ArtifactEditId = request.ArtifactEditId,
             IsScheduleNote = isDelivery,
             Tool = request.Tool,
             IsCodeSuggestion = code != null,
@@ -184,9 +196,19 @@ internal sealed partial class WorkspaceSession
             Workflow = request.Workflow,
             State = ReplyState.Running,
             Notice = code == null ? "正在生成回复…" : "正在读取项目目录…",
-            Steps = workflow == null ? [] :
-            [new() { Label = "准备任务素材" }, new() { Label = workflow.Title }, new() { Label = "保存 Markdown 文档" }]
+            Steps = WorkflowSteps(workflow)
         };
+
+    private static WorkStep[] WorkflowSteps(OfficeWorkflow? workflow)
+    {
+        if (workflow == null) return [];
+        var format = OfficeFileType.ForName(workflow.FileName);
+        return [
+            new() { Label = format?.Kind == ArtifactKind.Presentation ? "准备演示素材" : "准备任务素材" },
+            new() { Label = format?.WritingStep ?? workflow.Title },
+            new() { Label = format == null ? "保存 Markdown 文档" : $"生成并保存 {format.Label}" }
+        ];
+    }
 
     private void StartReply(Conversation conversation, ChatMessage request, ChatMessage reply, ScheduledRun? schedule, OfficeWorkflow? workflow)
     {
@@ -242,15 +264,23 @@ internal sealed partial class WorkspaceSession
     {
         reply.Steps[1].State = StepState.Complete;
         reply.Steps[2].State = StepState.Running;
-        reply.Notice = "正在保存文档…";
+        var format = OfficeFileType.ForName(workflow.FileName);
+        reply.Notice = format == null ? "正在保存文档…" : $"正在生成 {format.Label}…";
+        var name = format == null ? workflow.FileName : ArtifactItem.OfficeName(text, workflow.FileName);
 
         var sources = reply.Sources.Where(source => !text.Contains(source.Url, StringComparison.Ordinal)).ToArray();
-        if (sources.Length > 0)
+        // Keep citations on the message without adding a Markdown footer to numeric data.
+        if (format?.Kind == ArtifactKind.Sheet)
+        {
+            text = ArtifactFormats.SpreadsheetBody(text);
+            reply.Text = text;
+        }
+        else if (sources.Length > 0)
         {
             text += "\n\n## 参考来源\n\n" + string.Join("\n", sources.Select(source => $"- [{source.Host}]({source.Url})"));
             reply.Text = text;
         }
-        reply.Artifact = await _store.SaveArtifactAsync(workflow.FileName, text, token);
+        reply.Artifact = await _store.SaveArtifactAsync(name, text, token);
         reply.Steps[2].State = StepState.Complete;
         reply.Notice = toolStatus;
     }

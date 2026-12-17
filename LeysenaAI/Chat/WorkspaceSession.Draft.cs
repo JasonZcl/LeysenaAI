@@ -32,6 +32,9 @@ internal sealed partial class WorkspaceSession
         ChatTool.Search => "想在网上查什么？",
         ChatTool.Analyze => "添加数据文件，或直接输入要计算的问题…",
         ChatTool.Auto => "描述任务，模型可按需联网搜索或运行云端计算…",
+        _ when Current.DraftWorkflow == WorkflowKind.Presentation => "描述演示主题、受众和页数，或添加参考资料…",
+        _ when Current.DraftWorkflow is WorkflowKind.Excel or WorkflowKind.Csv => "描述所需列名和数据，或粘贴表格内容…",
+        _ when Current.DraftWorkflow is WorkflowKind.Word or WorkflowKind.Pdf => "描述文档主题、结构和用途，或添加参考资料…",
         _ => IsTaskMode ? "描述要生成的文档，或粘贴素材…" : "发消息… @ 引用资料，/ 使用指令"
     };
 

@@ -133,7 +133,7 @@ public sealed partial class MarkdownText : TextBlock
 
     internal static TableContent? ReadTable(string[] lines, int index)
     {
-        if (index + 2 >= lines.Length || ReadTableCells(lines[index]) is not { Length: > 1 } headers ||
+        if (index + 1 >= lines.Length || ReadTableCells(lines[index]) is not { Length: > 1 } headers ||
             ReadTableCells(lines[index + 1]) is not { } separators || !IsTableSeparator(separators, headers.Length))
             return null;
 
@@ -144,19 +144,26 @@ public sealed partial class MarkdownText : TextBlock
             rows.Add(cells);
             index++;
         }
-        return rows.Count == 0 ? null : new TableContent(headers,
+        return new TableContent(headers,
             separators.Select(cell => cell.EndsWith(':')).ToArray(), rows, index);
     }
 
     private static string[]? ReadTableCells(string line)
     {
-        var trimmed = line.Trim();
-        return trimmed.Length > 2 && trimmed[0] == '|' && trimmed[^1] == '|'
-            ? trimmed[1..^1].Split('|', StringSplitOptions.TrimEntries) : null;
+        // GFM allows either outer pipe to be omitted. A backslash escapes an
+        // embedded pipe, so it belongs to the cell instead of starting a column.
+        if (!line.Contains('|')) return null;
+        var trimmed = line.Trim().Replace("\\|", "\0", StringComparison.Ordinal);
+        if (trimmed.StartsWith('|')) trimmed = trimmed[1..];
+        if (trimmed.EndsWith('|')) trimmed = trimmed[..^1];
+        var cells = trimmed.Split('|', StringSplitOptions.TrimEntries);
+        for (var i = 0; i < cells.Length; i++)
+            if (cells[i].Contains('\0')) cells[i] = cells[i].Replace('\0', '|');
+        return cells;
     }
 
     private static bool IsTableSeparator(string[] cells, int count) =>
-        cells.Length == count && cells.All(cell => cell.Trim(':') is { Length: >= 3 } dashes && dashes.All(ch => ch == '-'));
+        cells.Length == count && cells.All(cell => cell.Trim(':') is { Length: > 0 } dashes && dashes.All(ch => ch == '-'));
 
     internal static Match ReadHeading(string line) => Heading().Match(line);
 

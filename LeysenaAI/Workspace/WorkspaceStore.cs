@@ -1,4 +1,5 @@
 using System.IO;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -18,6 +19,7 @@ internal sealed partial class WorkspaceStore : IDisposable
     private readonly FileStream _workspaceLock;
     internal WorkspaceNetwork Network { get; }
     internal FileActivityLog Transfers { get; } = new();
+    internal ArtifactCatalog Catalog { get; }
     private readonly HashSet<string> _preserveOnWrite = new(StringComparer.OrdinalIgnoreCase);
 
     internal static bool IsReadError(Exception error) =>
@@ -33,6 +35,7 @@ internal sealed partial class WorkspaceStore : IDisposable
         _workspaceLock = new FileStream(Path.Combine(_root, "workspace.lock"),
             FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         Network = new WorkspaceNetwork(LoadProxy(), modelHandler);
+        Catalog = new ArtifactCatalog(_root);
     }
 
     private string ProxyPath => Path.Combine(_root, "network-proxy.json");
@@ -403,21 +406,53 @@ internal sealed partial class WorkspaceStore : IDisposable
 
     public async Task<WorkArtifact> SaveArtifactAsync(string fileName, string content, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var artifact = new WorkArtifact(Guid.NewGuid(), fileName);
         var directory = Path.Combine(_root, "Artifacts");
         Directory.CreateDirectory(directory);
+        if (artifact.Format is { } format)
+        {
+            var (bytes, pages) = await Task.Run(() =>
+            {
+                var data = ArtifactFormats.FromText(fileName, content);
+                if (format.Kind != ArtifactKind.Presentation) return (data, 0);
+                using var parts = new ZipArchive(new MemoryStream(data, writable: false), ZipArchiveMode.Read);
+                var count = parts.Entries.Count(entry => entry.FullName.StartsWith("ppt/slides/slide", StringComparison.Ordinal)
+                    && entry.FullName.EndsWith(".xml", StringComparison.Ordinal));
+                if (count == 0) throw new InvalidDataException("没有可保存的幻灯片。");
+                return (data, count);
+            }, cancellationToken);
+            await ExportFileAsync(OfficePath(artifact), bytes, cancellationToken);
+            return artifact with { SlideCount = pages };
+        }
         var path = Path.Combine(directory, $"{artifact.Id:N}.md");
         await WriteTextAsync(path, content, cancellationToken);
         return artifact;
     }
 
+    internal string OfficePath(WorkArtifact artifact)
+    {
+        var format = artifact.Format ?? throw new InvalidDataException("不支持此文件格式。");
+        return Path.Combine(_root, "Artifacts", $"{artifact.Id:N}{format.Extension}");
+    }
+
     internal static Task ExportFileAsync(string path, byte[] bytes, CancellationToken token) =>
         WriteFileAsync(path, tmp => File.WriteAllBytesAsync(tmp, bytes, token), token);
 
-    public static Task ExportAsync(string path, string content, CancellationToken token = default) =>
-        Path.GetExtension(path).Equals(".docx", StringComparison.OrdinalIgnoreCase)
-            ? WriteFileAsync(path, temporaryPath => Task.Run(() => WordExport.Write(temporaryPath, content), token), token)
-            : WriteTextAsync(path, content, token);
+    public static async Task ExportAsync(string path, string content, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        var ext = Path.GetExtension(path).ToLowerInvariant();
+        if (OfficeFileType.ForName(path) != null)
+        {
+            var bytes = await Task.Run(() => ArtifactFormats.FromText(Path.GetFileName(path), content), token);
+            await ExportFileAsync(path, bytes, token);
+        }
+        else if (ext is ".md" or ".txt")
+            await WriteTextAsync(path, content, token);
+        else
+            throw new InvalidDataException("请使用导出列表中的文件扩展名。");
+    }
 
     private T ReadJson<T>(string path, Func<T, bool>? validate = null)
     {

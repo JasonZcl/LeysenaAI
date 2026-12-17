@@ -214,6 +214,7 @@ internal sealed partial class WorkspaceSession
                 var reply = chat.Messages[index];
                 var question = chat.Messages[index - 1];
                 if (reply.IsUser || reply.IsScheduleNote || reply.IsScheduleConfirmation ||
+                    reply.ArtifactEditId != null || question.ArtifactEditId != null ||
                     reply.State != ReplyState.Complete || string.IsNullOrWhiteSpace(reply.Text) ||
                     !question.IsUser || question.IsScheduleNote)
                     continue;

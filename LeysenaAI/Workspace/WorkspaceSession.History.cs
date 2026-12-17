@@ -100,6 +100,7 @@ internal sealed partial class WorkspaceSession
             foreach (var reply in conversation.Messages.Where(message => !message.IsUser))
             {
                 if (reply.Usage.Count != 0) reply.FormatUsage(Usage.Money);
+                SyncBookmark(conversation, reply);
                 if (reply.PictureId is { } id && File.Exists(_store.ImagePath(id)))
                     reply.PicturePath = _store.ImagePath(id);
                 if (reply.State == ReplyState.Running)

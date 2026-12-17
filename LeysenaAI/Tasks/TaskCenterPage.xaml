@@ -148,6 +148,11 @@
                     <ContextMenu Placement="Bottom">
                         <MenuItem Header="新建对话" Click="Start_Click" />
                         <MenuItem Header="生成文档" Click="Start_Click" Tag="{x:Static local:WorkflowKind.Document}" />
+                        <MenuItem Header="生成 Word" Click="Start_Click" Tag="{x:Static local:WorkflowKind.Word}" />
+                        <MenuItem Header="生成 Excel" Click="Start_Click" Tag="{x:Static local:WorkflowKind.Excel}" />
+                        <MenuItem Header="生成幻灯片" Click="Start_Click" Tag="{x:Static local:WorkflowKind.Presentation}" />
+                        <MenuItem Header="生成 PDF" Click="Start_Click" Tag="{x:Static local:WorkflowKind.Pdf}" />
+                        <MenuItem Header="生成 CSV" Click="Start_Click" Tag="{x:Static local:WorkflowKind.Csv}" />
                         <MenuItem Header="联网搜索" Click="Start_Click" Tag="{x:Static local:ChatTool.Search}" />
                         <MenuItem Header="数据分析" Click="Start_Click" Tag="{x:Static local:ChatTool.Analyze}" />
                         <MenuItem Header="绘图与编辑" Click="Start_Click" Tag="{x:Static local:ChatTool.Image}" />

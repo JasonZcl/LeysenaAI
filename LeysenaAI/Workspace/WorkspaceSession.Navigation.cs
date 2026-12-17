@@ -60,9 +60,10 @@ internal sealed partial class WorkspaceSession
     public void OpenLibrary() => OpenPage(Page.Library);
     public void OpenSchedules() => OpenPage(Page.Schedules);
 
-    public void OpenArtifacts()
+    public void OpenArtifacts(TaskEntry? source = null)
     {
-        SelectedArtifact ??= Artifacts.FirstOrDefault();
+        SelectedArtifact = source ?? SelectedArtifact ?? Artifacts.FirstOrDefault();
+        RequestedArtifactId = source == null ? null : ArtifactItem.PrimaryId(source.Conversation, source.Reply);
         OpenPage(Page.Artifacts);
     }
 

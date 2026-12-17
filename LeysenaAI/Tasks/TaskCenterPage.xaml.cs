@@ -183,8 +183,7 @@ public partial class TaskCenterPage : UserControl
         if (_workspace == null || sender is not Button { DataContext: TaskCenterRow { Entry: { } task } row }) return;
         if (row.HasDocument)
         {
-            _workspace.SelectedArtifact = task;
-            _workspace.OpenArtifacts();
+            _workspace.OpenArtifacts(task);
         }
         else Conversation_Click(sender, e);
     }

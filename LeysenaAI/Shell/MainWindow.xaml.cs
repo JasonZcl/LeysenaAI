@@ -18,9 +18,11 @@ public partial class MainWindow : Window
         if (Application.Current is App app)
             app.ApplyAppearance(_workspace.Appearance);
         InitializeComponent();
+        ArtifactShelf.ExportFinished += CloseWhenIdle;
         UpdateAppearanceLabel();
         _workspace.PropertyChanged += Workspace_PropertyChanged;
         _workspace.ScheduledMessageAdded += ScheduledMessageAdded;
+        _workspace.ArtworkChanged += RefreshChatAssets;
         _workspace.Automation.PropertyChanged += BackgroundWork_Changed;
         _workspace.Library.PropertyChanged += BackgroundWork_Changed;
         ComposerModelPicker.Accepted += AcceptComposerModel;
@@ -49,6 +51,7 @@ public partial class MainWindow : Window
         _scheduleTimer.Stop();
         _voiceStop?.Cancel();
         _downloadStop?.Cancel();
+        ArtifactShelf.StopExport();
         if (HasPendingWork)
         {
             e.Cancel = true;
@@ -60,7 +63,9 @@ public partial class MainWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         _workspace.PropertyChanged -= Workspace_PropertyChanged;
+        ArtifactShelf.ExportFinished -= CloseWhenIdle;
         _workspace.ScheduledMessageAdded -= ScheduledMessageAdded;
+        _workspace.ArtworkChanged -= RefreshChatAssets;
         _workspace.Automation.PropertyChanged -= BackgroundWork_Changed;
         _workspace.Library.PropertyChanged -= BackgroundWork_Changed;
         ComposerModelPicker.ResetCatalog();
@@ -85,9 +90,6 @@ public partial class MainWindow : Window
                 CloseWhenIdle();
                 if (!_workspace.IsIdle) CloseComposerMenu();
                 RefreshChatFollowUps();
-                break;
-            case nameof(WorkspaceSession.SelectedArtifact):
-                ArtifactPreviewScroll.ScrollToTop();
                 break;
             case nameof(WorkspaceSession.IsSearchingHistory):
                 SidebarConversationsScroll.ScrollToTop();
@@ -139,7 +141,8 @@ public partial class MainWindow : Window
         }
     }
 
-    private bool HasPendingWork => !_workspace.IsIdle || _workspace.Automation.IsExecuting || _workspace.Library.IsImporting || _isExporting;
+    private bool HasPendingWork => !_workspace.IsIdle || _workspace.Automation.IsExecuting || _workspace.Library.IsImporting ||
+        _isExporting || ArtifactShelf.IsExporting;
 
     private void BackgroundWork_Changed(object? sender, PropertyChangedEventArgs e)
     {

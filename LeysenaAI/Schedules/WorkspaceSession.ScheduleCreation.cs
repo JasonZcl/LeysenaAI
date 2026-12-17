@@ -48,7 +48,8 @@ internal sealed partial class WorkspaceSession
         }
 
         pending = pending == null
-            ? new PendingScheduleDraft(input, null, source?.Workflow ?? conversation.DraftWorkflow ?? WorkflowKind.Document,
+            ? new PendingScheduleDraft(input, null,
+                OfficeWorkflows.Resolve(source?.Workflow ?? conversation.DraftWorkflow, input, tool) ?? WorkflowKind.Document,
                 ids, tool == ChatTool.Search)
             : pending with { Timing = pending.Timing == null ? input : pending.Timing + "\n" + input, DocumentIds = ids };
 

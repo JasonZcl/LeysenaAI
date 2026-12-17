@@ -82,6 +82,14 @@ public sealed class MessageText : RichTextBox
             if (inCode || MarkdownText.ReadTable(lines, index) is not { } content)
                 continue;
 
+            // A FlowDocument element for every cell can stall the UI for a
+            // large export. Keep oversized tables selectable as source text.
+            if (content.Headers.Length > 24 || (content.Rows.Count + 1) * content.Headers.Length > 1500)
+            {
+                index = content.End - 1;
+                continue;
+            }
+
             RenderRange(start, index);
             Document.Blocks.Add(CreateTable(content));
             paragraph = new Paragraph { Margin = new Thickness(0) };
