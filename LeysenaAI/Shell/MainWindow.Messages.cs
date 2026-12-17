@@ -1,0 +1,134 @@
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Threading;
+using Microsoft.Win32;
+
+namespace LeysenaAI;
+
+public partial class MainWindow
+{
+    private async void Retry_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: ChatMessage reply })
+        {
+            var retry = _workspace.RetryAsync(reply);
+            ShowLastMessage();
+            await retry;
+        }
+    }
+
+    private async void Copy_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { DataContext: ChatMessage message } button || message.Text.Length == 0)
+            return;
+
+        try
+        {
+            Clipboard.SetText(message.Text);
+        }
+        catch (ExternalException)
+        {
+            _workspace.Notice = "剪贴板暂不可用，请再试一次。";
+            return;
+        }
+
+        if (button.Tag is true)
+            return;
+        button.Tag = true;
+        await Task.Delay(1500);
+        button.ClearValue(FrameworkElement.TagProperty);
+    }
+
+    private async void Export_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isExporting || sender is not Button button)
+            return;
+
+        var reply = ResultFor(button);
+
+        if (reply?.Artifact is not { } artifact)
+            return;
+
+        var picker = new SaveFileDialog
+        {
+            Title = "导出任务文档",
+            FileName = Path.GetFileNameWithoutExtension(artifact.FileName),
+            Filter = "Markdown 文档 (*.md)|*.md|Word 文档 (*.docx)|*.docx",
+            AddExtension = true,
+            OverwritePrompt = true
+        };
+
+        if (picker.ShowDialog(this) != true)
+            return;
+
+        _isExporting = true;
+        button.IsEnabled = false;
+        try
+        {
+            await WorkspaceStore.ExportAsync(picker.FileName, reply.Text);
+            _workspace.Notice = $"已导出 {Path.GetFileName(picker.FileName)}。";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            _workspace.Notice = "导出失败，请选择一个可写入的位置。";
+        }
+        finally
+        {
+            button.IsEnabled = true;
+            _isExporting = false;
+            CloseWhenIdle();
+        }
+    }
+
+    private void SaveArtifactToLibrary_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button button && ResultFor(button) is { } reply)
+            _workspace.SaveArtifactToLibrary(reply);
+    }
+
+    private static ChatMessage? ResultFor(FrameworkElement element) => element.DataContext switch
+    {
+        TaskEntry task => task.Reply,
+        ChatMessage message => message,
+        _ => null
+    };
+
+    private void ScheduledMessageAdded(Conversation conversation)
+    {
+        if (_workspace.IsWorkbench && ReferenceEquals(_workspace.Current, conversation) &&
+            ConversationScroll.ScrollableHeight - ConversationScroll.VerticalOffset < 80)
+            ShowLastMessage();
+    }
+
+    internal void ScrollToMessage(ChatMessage message) =>
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (MessageList.ItemContainerGenerator.ContainerFromItem(message) is FrameworkElement element)
+                element.BringIntoView();
+        }, DispatcherPriority.Loaded);
+
+    private void Conversation_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (!ReferenceEquals(e.OriginalSource, ConversationScroll))
+            return;
+        var previousExtent = e.ExtentHeight - e.ExtentHeightChange;
+        var previousViewport = e.ViewportHeight - e.ViewportHeightChange;
+        var previousOffset = e.VerticalOffset - e.VerticalChange;
+        var distanceFromPreviousBottom = previousExtent - previousViewport - previousOffset;
+        if (e.ExtentHeightChange > 0 && _workspace.IsRunningHere && distanceFromPreviousBottom < 60)
+            ConversationScroll.ScrollToEnd();
+        UpdateLatestButton();
+    }
+
+    private void UpdateLatestButton()
+    {
+        if (JumpToLatest != null)
+            JumpToLatest.Visibility = _workspace.ShowConversation &&
+                ConversationScroll.ScrollableHeight - ConversationScroll.VerticalOffset > 120
+                ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void ShowLastMessage() => Dispatcher.BeginInvoke(ConversationScroll.ScrollToEnd, DispatcherPriority.Loaded);
+}

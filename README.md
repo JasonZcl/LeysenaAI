@@ -243,13 +243,24 @@ dotnet run --project .\tests\LeysenaAI.Checks\LeysenaAI.Checks.csproj --artifact
 
 如需另行检查 14 个公开模型目录，可在上面的命令末尾加 ` -- --public-catalogs`。这项检查会联网访问公开文档或目录，不使用账号密钥。
 
-## 项目入口
+## 源码导航
 
-- `MainWindow.xaml` 和 `MainWindow.xaml.cs` 定义桌面工作台和交互。
-- `WorkspaceSession.cs` 管理会话、任务进度及取消和重试。
-- `WorkspaceNetwork.cs` 管理各工作区的代理与连接池，`ProxySettingsWindow.xaml` 提供代理设置与连接测试。
-- `ToolRouting.cs` 选择和校验服务，`WorkspaceSession.ToolExecution.cs` 组织协作调用，`ModelExchange.Tools.cs` 解析各协议的执行记录与来源。
-- `OfficeWorkflows.cs` 定义任务模板和示例，`TextAttachments.cs` 负责读取本地资料。
-- `ModelSettings.cs` 定义服务商预设，`ModelClient.cs` 和 `ModelStream.cs` 实现模型查询与流式请求。
-- `KnowledgeLibrary.cs` 和 `ScheduledTasks.cs` 分别管理资料引用和定时计划、执行记录。
-- `WorkspaceStore.cs` 管理本地会话、成果及模型配置。启动时可以读取旧版 `model.json`，保存新的配置后使用 `models.json`。
+应用从 [App.xaml.cs](LeysenaAI/App.xaml.cs) 启动。界面、业务逻辑和对应的 `WorkspaceSession.*.cs` 按功能放在一起，XAML 和同名后台代码放在同一目录。
+
+| 要改的功能 | 源码入口 |
+| --- | --- |
+| 主窗口、输入框、消息操作 | [Shell](LeysenaAI/Shell) 中的 `MainWindow.xaml`、`MainWindow.Composer.cs` 和 `MainWindow.Messages.cs` |
+| 配色、共用控件样式和图标 | [Themes](LeysenaAI/Themes) 与 [Assets](LeysenaAI/Assets)。主窗口专用样式在 [MainWindow.Styles.xaml](LeysenaAI/Shell/MainWindow.Styles.xaml) |
+| 工作区、导航、会话历史和分组 | [Workspace](LeysenaAI/Workspace) 中的 `WorkspaceSession.cs` 负责初始化，`WorkspaceStore.cs` 负责本地存储 |
+| 消息发送、流式显示、取消和重试 | [Chat](LeysenaAI/Chat) 中的 `WorkspaceSession.Messages.cs` 和 `WorkspaceSession.Generation.cs` |
+| 服务商预设、模型切换和连接配置 | [Models](LeysenaAI/Models) 中的 `ModelSettings.cs`、`ModelPicker.xaml` 和 [Settings](LeysenaAI/Models/Settings) |
+| 模型目录和停用规则 | [Catalog](LeysenaAI/Models/Catalog) 中的 `ModelClient.Catalog.cs` 读取网关，`OfficialModelCatalog.cs` 读取官网，`ModelAvailability.*.cs` 按服务商记录生效日期 |
+| 模型请求、协议和流式响应解析 | [Protocol](LeysenaAI/Models/Protocol) 中的 `ModelClient.cs`、`ModelStream.cs` 和 `ModelExchange.*.cs` |
+| 账号授权、用量、额度和预算 | [Accounts](LeysenaAI/Accounts) 和 [Usage](LeysenaAI/Usage)，其中 `Quotas` 管理额度，`Balances` 查询余额 |
+| 工具选择、调用和操作审批 | [Tools](LeysenaAI/Tools) 中的 `ToolRouting.cs`、`WorkspaceSession.ToolRouting.cs` 和 `WorkspaceSession.ToolExecution.cs` |
+| 代理、连接池和网页读取 | [Network](LeysenaAI/Network) |
+| 项目对话、代码工作区和变更审阅 | [Projects](LeysenaAI/Projects) |
+| 资料引用、附件、办公模板和导出 | [Library](LeysenaAI/Library) |
+| 定时任务、会话绑定和运行记录 | [Schedules](LeysenaAI/Schedules) 中的 `ScheduledTasks.cs` 管理调度，`WorkspaceSession.Schedule*.cs` 负责创建、执行与投递 |
+
+[离线测试入口](tests/LeysenaAI.Checks/Program.cs) 按模型、用量、定时任务和工作区组织检查。修改界面资源路径后，可运行上面的离线验证，检查明暗主题、菜单和窗口加载。

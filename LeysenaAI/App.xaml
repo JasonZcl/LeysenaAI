@@ -4,8 +4,8 @@
     <Application.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
-                <ResourceDictionary Source="StandardPalette.xaml" />
-                <ResourceDictionary Source="WorkbenchTheme.xaml" />
+                <ResourceDictionary Source="Themes/StandardPalette.xaml" />
+                <ResourceDictionary Source="Themes/WorkbenchTheme.xaml" />
             </ResourceDictionary.MergedDictionaries>
         </ResourceDictionary>
     </Application.Resources>

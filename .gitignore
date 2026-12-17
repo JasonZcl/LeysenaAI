@@ -1,0 +1,12 @@
+# .NET and WPF build output
+[Bb]in/
+[Oo]bj/
+artifacts/
+TestResults/
+
+# Per-user IDE settings and caches
+.vs/
+*.user
+*.suo
+*.DotSettings.user
+**/claudeCodeTabState.xml
