@@ -148,7 +148,8 @@ public partial class MainWindow
             return;
         }
 
-        if (_workspace.IsIdle && !_workspace.HasTool)
+        if (_workspace.IsIdle && !_workspace.HasTool &&
+            !OfficeFileType.IsOfficeWorkflow(OfficeWorkflows.Resolve(current.DraftWorkflow, current.Draft, current.DraftTool)))
         {
             var mode = GetCodeMode(current, out var folder);
             if (mode != CodeRequestMode.Chat)

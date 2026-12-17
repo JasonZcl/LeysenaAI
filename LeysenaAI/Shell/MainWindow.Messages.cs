@@ -41,6 +41,27 @@ public partial class MainWindow
         button.ClearValue(FrameworkElement.TagProperty);
     }
 
+    private void OpenOfficeFile_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { DataContext: ChatMessage { Artifact: { IsOfficeFile: true } artifact } }) return;
+        OpenOfficeOriginal(artifact);
+    }
+
+    internal void OpenOfficeOriginal(WorkArtifact artifact)
+    {
+        if (!artifact.IsOfficeFile) return;
+        // Never pass a filename supplied by a model or a remote source to the shell.
+        var file = _workspace.OfficePath(artifact);
+        if (File.Exists(file)) OpenResult(file);
+        else _workspace.Notice = "原文件已移除，点击「导出」可从已保存的内容重新生成。";
+    }
+
+    private void OfficeText_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: ChatMessage { Artifact.IsOfficeFile: true } reply })
+            _workspace.OpenArtifacts(new TaskEntry(_workspace.Current, reply));
+    }
+
     private async void Export_Click(object sender, RoutedEventArgs e)
     {
         if (_isExporting || sender is not Button button)
@@ -51,11 +72,13 @@ public partial class MainWindow
         if (reply?.Artifact is not { } artifact)
             return;
 
+        var original = artifact.Format?.Extension ?? ".md";
+        var formats = ArtifactExport.TextFormats.OrderByDescending(ext => ext == original);
         var picker = new SaveFileDialog
         {
-            Title = "导出任务文档",
-            FileName = Path.GetFileNameWithoutExtension(artifact.FileName),
-            Filter = "Markdown 文档 (*.md)|*.md|Word 文档 (*.docx)|*.docx",
+            Title = "导出" + (artifact.Format?.Label ?? "任务文档"),
+            FileName = ArtifactExport.SafeStem(Path.GetFileNameWithoutExtension(artifact.FileName)),
+            Filter = string.Join("|", formats.Select(ext => ArtifactExport.FilterEntry(ext, ext))),
             AddExtension = true,
             OverwritePrompt = true
         };
@@ -68,7 +91,12 @@ public partial class MainWindow
         using var activity = _workspace.Transfers.Start(picker.FileName, "导出文档", "正在导出文档…", source: reply);
         try
         {
-            await WorkspaceStore.ExportAsync(picker.FileName, reply.Text, activity.Token);
+            if (artifact.IsOfficeFile && Path.GetExtension(picker.FileName).Equals(original, StringComparison.OrdinalIgnoreCase))
+            {
+                var data = await _workspace.ReadOfficeAsync(reply, activity.Token);
+                await WorkspaceStore.ExportFileAsync(picker.FileName, data, activity.Token);
+            }
+            else await WorkspaceStore.ExportAsync(picker.FileName, reply.Text, activity.Token);
             _workspace.Notice = $"已导出 {Path.GetFileName(picker.FileName)}。";
             activity.Finish(ReplyState.Complete, _workspace.Notice);
         }
@@ -77,9 +105,10 @@ public partial class MainWindow
             _workspace.Notice = "导出已停止。";
             activity.Finish(ReplyState.Canceled, _workspace.Notice);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
+        catch (Exception error) when (ArtifactErrors.Expected(error))
         {
-            _workspace.Notice = "导出失败，请选择一个可写入的位置。";
+            _workspace.Notice = error is InvalidDataException or AssistantException ? error.Message :
+                "导出失败，请选择一个可写入的位置。";
             activity.Finish(ReplyState.Failed, _workspace.Notice);
         }
         finally

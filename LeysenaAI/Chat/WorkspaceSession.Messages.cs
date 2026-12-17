@@ -11,15 +11,16 @@ internal sealed partial class WorkspaceSession
         }
         if (!CanSend)
             return;
-        if (TryManageScheduleDelivery(Current.Draft.Trim(), null))
+        var prompt = Current.Draft.Trim();
+        if (TryManageScheduleDelivery(prompt, null))
             return;
 
         var request = new ChatMessage
         {
             IsUser = true,
-            Text = Current.Draft.Trim(),
+            Text = prompt,
             Tool = Current.DraftTool,
-            Workflow = Current.DraftWorkflow,
+            Workflow = OfficeWorkflows.Resolve(Current.DraftWorkflow, prompt, Current.DraftTool),
             Attachments = Current.DraftAttachments.ToArray(),
             Images = Current.DraftImages.ToArray()
         };
@@ -37,7 +38,7 @@ internal sealed partial class WorkspaceSession
 
     public async Task RetryAsync(ChatMessage reply)
     {
-        if (!IsIdle || reply.IsCodeSuggestion || reply.ScheduledRunId != null || reply.IsScheduleNote)
+        if (!IsIdle || reply.IsCodeSuggestion || reply.ScheduledRunId != null || reply.IsScheduleNote || reply.ArtifactEditId != null)
             return;
 
         var conversation = Current;
@@ -48,7 +49,8 @@ internal sealed partial class WorkspaceSession
         var original = conversation.Messages[index - 1];
         var request = new ChatMessage
         {
-            IsUser = true, Text = original.Text, Attachments = original.Attachments, Workflow = original.Workflow, Images = original.Images,
+            IsUser = true, Text = original.Text, Attachments = original.Attachments, Images = original.Images,
+            Workflow = OfficeWorkflows.Resolve(original.Workflow, original.Text, original.Tool),
             Tool = original.Tool, SearchService = original.SearchService
         };
         var settings = Settings;

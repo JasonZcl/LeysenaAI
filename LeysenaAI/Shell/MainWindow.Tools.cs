@@ -190,12 +190,6 @@ public partial class MainWindow
     private async void DownloadSandbox_Click(object sender, RoutedEventArgs e)
     {
         if (_isExporting || sender is not Button { DataContext: SandboxFile { Valid: true } file } button) return;
-        var profile = _workspace.ConfiguredModels.FirstOrDefault(model => model.Id == file.Connection);
-        if (profile?.IsAvailable != true || profile.BaseUrl != file.BaseUrl)
-        {
-            _workspace.Notice = "请先恢复生成该文件时使用的模型连接。";
-            return;
-        }
         var picker = new SaveFileDialog { Title = "保存云端计算结果", FileName = file.Name, Filter = "所有文件|*.*" };
         if (picker.ShowDialog(this) != true) return;
         _isExporting = true;
@@ -205,7 +199,7 @@ public partial class MainWindow
         using var stop = _downloadStop = CancellationTokenSource.CreateLinkedTokenSource(activity.Token);
         try
         {
-            var bytes = await _workspace.Client.DownloadSandboxFileAsync(profile, file, stop.Token);
+            var bytes = await _workspace.DownloadArtifactAsync(file, stop.Token);
             activity.Report("正在保存计算结果…");
             await WorkspaceStore.ExportFileAsync(picker.FileName, bytes, stop.Token);
             _workspace.Notice = "已保存计算结果。";

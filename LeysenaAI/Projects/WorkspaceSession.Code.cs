@@ -151,6 +151,7 @@ internal sealed partial class WorkspaceSession
             result = await Task.Run(() => input.Project.ApplyProposal(proposal, token), token);
         }
         reply.CodeResult = result;
+        reply.CodeArtifacts = ArtifactCode.Capture(result, input.Files);
         reply.Notice = "";
         code.OnResult(result);
 

@@ -1,0 +1,159 @@
+<UserControl x:Class="LeysenaAI.SpreadsheetViewer" x:ClassModifier="internal"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Background="{DynamicResource SurfaceBrush}" Foreground="{DynamicResource TextBrush}"
+             UseLayoutRounding="True">
+    <UserControl.Resources>
+        <Style x:Key="CellText" TargetType="TextBlock">
+            <Setter Property="Margin" Value="8,0" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+            <Setter Property="ToolTip" Value="{Binding Text, RelativeSource={RelativeSource Self}}" />
+            <Setter Property="MaxHeight" Value="22" />
+        </Style>
+        <Style x:Key="NumberText" TargetType="TextBlock" BasedOn="{StaticResource CellText}">
+            <Setter Property="TextAlignment" Value="Right" />
+        </Style>
+        <Style x:Key="Coordinate" TargetType="Border">
+            <Setter Property="Background" Value="{DynamicResource TintedSurfaceBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource DividerBrush}" />
+            <Setter Property="BorderThickness" Value="0,0,1,1" />
+            <Setter Property="TextElement.Foreground" Value="{DynamicResource MutedBrush}" />
+            <Setter Property="TextElement.FontSize" Value="11" />
+        </Style>
+        <DataTemplate x:Key="Header">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="23" />
+                    <RowDefinition Height="33" />
+                </Grid.RowDefinitions>
+                <Border Style="{StaticResource Coordinate}">
+                    <TextBlock Text="{Binding Letter}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                </Border>
+                <Border Grid.Row="1" Background="{DynamicResource SuccessSurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}"
+                        BorderThickness="0,0,1,1">
+                    <TextBlock Text="{Binding Value}" Style="{StaticResource CellText}" FontWeight="SemiBold"
+                               Foreground="{DynamicResource SuccessBrush}" />
+                </Border>
+            </Grid>
+        </DataTemplate>
+    </UserControl.Resources>
+    <DockPanel>
+        <Border DockPanel.Dock="Bottom" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0"
+                Background="{DynamicResource TintedSurfaceBrush}">
+            <DockPanel>
+                <Button DockPanel.Dock="Right" x:Name="CopySheet" Style="{StaticResource ButtonBase}"
+                        Padding="6,3" Margin="0,0,4,0" Foreground="{DynamicResource MutedBrush}"
+                        Click="CopySheet_Click" ToolTip="复制整张工作表（含表头）" AutomationProperties.Name="复制整张工作表">
+                    <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconCopy}" Width="14" Height="14" />
+                </Button>
+                <TextBlock x:Name="Dimensions" DockPanel.Dock="Right" Foreground="{DynamicResource MutedBrush}"
+                           VerticalAlignment="Center" Margin="10,0" FontSize="11" />
+                <ListBox x:Name="Tabs" SelectionChanged="SheetChanged" DisplayMemberPath="Name" FontSize="12"
+                         ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Disabled"
+                         BorderThickness="0" Background="Transparent" Padding="0" AutomationProperties.Name="工作表">
+                    <ListBox.ItemsPanel>
+                        <ItemsPanelTemplate><VirtualizingStackPanel Orientation="Horizontal" /></ItemsPanelTemplate>
+                    </ListBox.ItemsPanel>
+                    <ListBox.ItemContainerStyle>
+                        <Style TargetType="ListBoxItem">
+                            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="ListBoxItem">
+                                        <Border Padding="14,6" BorderThickness="0,0,0,2" Background="Transparent" x:Name="Tab">
+                                            <ContentPresenter />
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="Tab" Property="Background" Value="{DynamicResource HoverBrush}" />
+                                            </Trigger>
+                                            <Trigger Property="IsSelected" Value="True">
+                                                <Setter TargetName="Tab" Property="Background" Value="{DynamicResource SurfaceBrush}" />
+                                                <Setter TargetName="Tab" Property="BorderBrush" Value="{DynamicResource SuccessBrush}" />
+                                                <Setter Property="Foreground" Value="{DynamicResource SuccessBrush}" />
+                                                <Setter Property="FontWeight" Value="SemiBold" />
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </ListBox.ItemContainerStyle>
+                </ListBox>
+            </DockPanel>
+        </Border>
+        <DataGrid x:Name="Cells" FontSize="13" BorderThickness="0" Background="{DynamicResource SurfaceBrush}"
+                  RowBackground="{DynamicResource SurfaceBrush}" Foreground="{DynamicResource TextBrush}"
+                  HorizontalGridLinesBrush="{DynamicResource DividerBrush}" VerticalGridLinesBrush="{DynamicResource DividerBrush}"
+                  AutoGenerateColumns="False" IsReadOnly="True" SelectionUnit="Cell" SelectionMode="Extended"
+                  EnableRowVirtualization="True" EnableColumnVirtualization="True" VirtualizingPanel.VirtualizationMode="Recycling"
+                  CanUserAddRows="False" CanUserDeleteRows="False" CanUserResizeRows="False"
+                  CanUserReorderColumns="False" CanUserSortColumns="False" RowHeight="32" RowHeaderWidth="39"
+                  HeadersVisibility="All" ColumnHeaderHeight="56" ClipboardCopyMode="ExcludeHeader"
+                  HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto" AutomationProperties.Name="工作表数据">
+            <DataGrid.Resources>
+                <Style x:Key="{ComponentResourceKey TypeInTargetAssembly={x:Type DataGrid}, ResourceId=DataGridSelectAllButtonStyle}" TargetType="Button">
+                    <Setter Property="Template">
+                        <Setter.Value>
+                            <ControlTemplate TargetType="Button">
+                                <StackPanel>
+                                    <Border Height="23" Style="{StaticResource Coordinate}">
+                                        <TextBlock Text="◢" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <Border Height="33" Style="{StaticResource Coordinate}">
+                                        <TextBlock Text="1" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                </StackPanel>
+                            </ControlTemplate>
+                        </Setter.Value>
+                    </Setter>
+                </Style>
+            </DataGrid.Resources>
+            <DataGrid.RowHeaderStyle>
+                <Style TargetType="DataGridRowHeader">
+                    <Setter Property="Template">
+                        <Setter.Value>
+                            <ControlTemplate TargetType="DataGridRowHeader">
+                                <Border Style="{StaticResource Coordinate}">
+                                    <TextBlock Text="{Binding Number}" VerticalAlignment="Center" HorizontalAlignment="Center" />
+                                </Border>
+                            </ControlTemplate>
+                        </Setter.Value>
+                    </Setter>
+                </Style>
+            </DataGrid.RowHeaderStyle>
+            <DataGrid.ColumnHeaderStyle>
+                <Style TargetType="DataGridColumnHeader">
+                    <Setter Property="Template">
+                        <Setter.Value>
+                            <ControlTemplate TargetType="DataGridColumnHeader">
+                                <Grid>
+                                    <ContentPresenter ContentTemplate="{StaticResource Header}" />
+                                    <Thumb x:Name="PART_RightHeaderGripper" Width="6" HorizontalAlignment="Right" Opacity="0" />
+                                </Grid>
+                            </ControlTemplate>
+                        </Setter.Value>
+                    </Setter>
+                </Style>
+            </DataGrid.ColumnHeaderStyle>
+            <DataGrid.CellStyle>
+                <Style TargetType="DataGridCell">
+                    <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                    <Setter Property="BorderThickness" Value="1" />
+                    <Setter Property="BorderBrush" Value="Transparent" />
+                    <Setter Property="Background" Value="Transparent" />
+                    <Style.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter Property="Background" Value="{DynamicResource HoverBrush}" />
+                        </Trigger>
+                        <Trigger Property="IsSelected" Value="True">
+                            <Setter Property="Background" Value="{DynamicResource SuccessSurfaceBrush}" />
+                            <Setter Property="BorderBrush" Value="{DynamicResource SuccessBrush}" />
+                        </Trigger>
+                    </Style.Triggers>
+                </Style>
+            </DataGrid.CellStyle>
+        </DataGrid>
+    </DockPanel>
+</UserControl>

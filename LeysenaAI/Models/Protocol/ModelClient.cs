@@ -458,9 +458,17 @@ internal sealed partial class ModelClient
         common += scheduledAt is { } instant
             ? $"本轮由客户端的定时计划触发。触发时的北京时间为 {instant.ToOffset(StockBriefing.BeijingOffset):yyyy-MM-dd HH:mm:ss zzz}。直接执行本次任务并返回结果。需要外部数据时，明确说明数据来源或无法取得的内容。"
             : "定时计划由客户端保存。用户可在对话中描述任务内容与执行时间。请以客户端确认卡片为准说明是否已保存。";
-        return workflow is { } kind
-            ? $"{common}\n当前任务：{OfficeWorkflows.Get(kind).Title}。{OfficeWorkflows.Get(kind).Format}\n输出可直接保存的 Markdown 文档正文，从一级标题开始，勿用代码围栏包裹整份文档。来源不明确的事实、日期或负责人标为待确认。"
-            : $"{common}\n根据对话上下文回答。可用 Markdown 组织信息，必要时询问缺少的信息。";
+        if (workflow is not { } kind)
+            return $"{common}\n根据对话上下文回答。可用 Markdown 组织信息，必要时询问缺少的信息。";
+        var task = OfficeWorkflows.Get(kind);
+        var prompt = $"{common}\n当前任务：{task.Title}。{task.Format}";
+        return kind switch
+        {
+            WorkflowKind.Presentation => prompt,
+            WorkflowKind.Word or WorkflowKind.Excel or WorkflowKind.Pdf or WorkflowKind.Csv =>
+                prompt + "\n由客户端在本机生成文件。只输出所需内容，不要加代码围栏、制作步骤、文件路径、下载链接或保存完成声明。",
+            _ => prompt + "\n输出可直接保存的 Markdown 文档正文，从一级标题开始，勿用代码围栏包裹整份文档。来源不明确的事实、日期或负责人标为待确认。"
+        };
     }
 
     private static string ExplainStatus(HttpStatusCode status) => status switch

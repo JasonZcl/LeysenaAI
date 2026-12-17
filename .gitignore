@@ -2,6 +2,7 @@
 [Bb]in/
 [Oo]bj/
 artifacts/
+!/LeysenaAI/Artifacts/
 TestResults/
 
 # Per-user IDE settings and caches

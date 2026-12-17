@@ -52,6 +52,12 @@ internal static partial class Checks
                     exit = 0;
                     return;
                 }
+                if (args is ["--artifact-previews"])
+                {
+                    await ArtifactViewerChecks(root);
+                    exit = 0;
+                    return;
+                }
                 PlanQuotaParsingChecks();
                 ApiLimitChecks();
                 await ProviderBalanceChecks(root);
@@ -74,6 +80,16 @@ internal static partial class Checks
                 await ReliabilityChecks(root);
                 await TaskPauseChecks(root);
                 await TaskCenterChecks(root);
+                await ArtifactCatalogChecks(root);
+                ArtifactCodeChecks(root);
+                ArtifactFormatChecks(root);
+                WordFormatChecks();
+                SpreadsheetFormatChecks();
+                PdfFormatChecks();
+                OfficeIntentChecks();
+                PresentationIntentChecks();
+                await ArtifactViewerChecks(root);
+                await ArtifactFlowChecks(root);
                 await MeterChecks();
                 await BillingChecks(app, root);
                 await ChatGptChecks(app, root);

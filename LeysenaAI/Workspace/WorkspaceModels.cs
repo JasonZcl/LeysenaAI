@@ -23,7 +23,8 @@ public abstract class ObservableModel : INotifyPropertyChanged
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(property));
 }
 
-public enum WorkflowKind { Document, Meeting, Summary, Weekly }
+// Persisted as integers in conversations and schedules. Append new workflows at the end.
+public enum WorkflowKind { Document, Meeting, Summary, Weekly, Presentation, Word, Excel, Pdf, Csv }
 
 public enum ReplyState { Complete, Running, Failed, Canceled, Skipped, Partial }
 
@@ -31,7 +32,24 @@ public enum StepState { Waiting, Running, Complete, Failed, Canceled }
 
 public sealed record TextAttachment(string Name, string Text);
 
-public sealed record WorkArtifact(Guid Id, string FileName);
+public sealed record WorkArtifact(Guid Id, string FileName)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int SlideCount { get; init; }
+    [JsonIgnore] internal OfficeFileType? Format => OfficeFileType.ForName(FileName);
+    [JsonIgnore] public bool IsOfficeFile => Format != null;
+    [JsonIgnore] public string FormatBadge => Format?.Badge ?? "";
+    [JsonIgnore] public string OpenLabel => $"打开 {Format?.AppName}";
+    [JsonIgnore] public string PreviewLabel => Format?.Kind switch
+    {
+        ArtifactKind.Sheet => "查看表格", ArtifactKind.Presentation => "预览幻灯片",
+        ArtifactKind.Pdf => "预览 PDF", _ => "预览文档"
+    };
+    [JsonIgnore] public string FileInfo => Format?.Kind == ArtifactKind.Presentation && SlideCount > 0
+        ? $"PowerPoint  ·  {SlideCount} 页" : Format?.Label ?? "";
+    [JsonIgnore] internal string LibraryName => IsOfficeFile && Format?.Extension != ".csv"
+        ? System.IO.Path.ChangeExtension(FileName, ".md") : FileName;
+}
 
 public sealed class WorkStep : ObservableModel
 {
@@ -149,6 +167,22 @@ public sealed class ChatMessage : ObservableModel
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool IsCodeSuggestion { get; init; }
 
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal ArtifactSnippet[]? CodeArtifacts { get; set; }
+
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal string? ArtifactEditId { get; init; }
+
+    private bool _isBookmarked;
+    [JsonIgnore] public bool IsBookmarked
+    {
+        get => _isBookmarked;
+        internal set { if (Set(ref _isBookmarked, value)) Notify(nameof(BookmarkLabel)); }
+    }
+    [JsonIgnore] public string BookmarkLabel => IsBookmarked ? "已收藏" : "收藏";
+    [JsonIgnore] public bool CanBookmark => !IsUser && State == ReplyState.Complete && !IsScheduleConfirmation &&
+        (!IsScheduleNote || ScheduledRunId.HasValue) && (!string.IsNullOrWhiteSpace(Text) || PictureId.HasValue);
+
     [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     internal CodeRequestMode CodeMode { get; init; }
 
@@ -221,11 +255,12 @@ public sealed class ChatMessage : ObservableModel
 
             Notify(nameof(StateLabel));
             Notify(nameof(CanRetry));
+            Notify(nameof(CanBookmark));
         }
     }
 
     [JsonIgnore]
-    public bool CanRetry => !IsScheduleNote && ScheduledRunId == null && !IsCodeSuggestion &&
+    public bool CanRetry => !IsScheduleNote && ScheduledRunId == null && !IsCodeSuggestion && ArtifactEditId == null &&
         State is (ReplyState.Failed or ReplyState.Canceled);
 
     [JsonIgnore]

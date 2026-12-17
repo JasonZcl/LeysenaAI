@@ -162,7 +162,7 @@ internal sealed class KnowledgeLibrary : ObservableModel
 
         try
         {
-            var document = StoreDocument(artifact.FileName, reply.Text, out var created);
+            var document = StoreDocument(artifact.LibraryName, reply.Text, out var created);
             Query = "";
             RefreshResults(document);
             message = created ? "已存入资料库。" : "资料库已收录这份文档。";

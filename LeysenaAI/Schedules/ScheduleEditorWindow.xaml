@@ -132,6 +132,11 @@
                             <ComboBoxItem Content="会议纪要" Tag="{x:Static local:WorkflowKind.Meeting}" />
                             <ComboBoxItem Content="资料摘要" Tag="{x:Static local:WorkflowKind.Summary}" />
                             <ComboBoxItem Content="工作周报" Tag="{x:Static local:WorkflowKind.Weekly}" />
+                            <ComboBoxItem Content="PowerPoint 幻灯片" Tag="{x:Static local:WorkflowKind.Presentation}" />
+                            <ComboBoxItem Content="Word 文档" Tag="{x:Static local:WorkflowKind.Word}" />
+                            <ComboBoxItem Content="Excel 表格" Tag="{x:Static local:WorkflowKind.Excel}" />
+                            <ComboBoxItem Content="PDF 文档" Tag="{x:Static local:WorkflowKind.Pdf}" />
+                            <ComboBoxItem Content="CSV 表格" Tag="{x:Static local:WorkflowKind.Csv}" />
                         </ComboBox>
                     </StackPanel>
                 </Grid>

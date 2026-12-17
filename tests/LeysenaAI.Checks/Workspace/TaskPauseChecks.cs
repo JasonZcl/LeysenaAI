@@ -103,7 +103,10 @@ internal static partial class Checks
         pause.Toggle();
         tail.Release.SetResult();
         await tail.Delivered.Task.WaitAsync(deadline);
-        await Dispatcher.Yield(DispatcherPriority.Background);
+        // Delivered signals a byte read. ModelStream may still be parsing the usage event.
+        using (var timeout = new CancellationTokenSource(deadline))
+            while (!meter.HasUsage && !reading.IsCompleted && !timeout.IsCancellationRequested)
+                await Task.Delay(10);
         Verify(meter.HasUsage && !reading.IsCompleted, "pause does not suppress the trailing usage event");
         pause.Toggle();
         Verify(await reading.WaitAsync(deadline) == "正文", "the UI finishes only after resuming");

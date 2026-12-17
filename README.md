@@ -4,7 +4,7 @@ LeysenaAI 是一个用 C# 和 WPF 构建的 Windows 桌面办公助手。工作�
 
 ## 在 Windows 上运行
 
-在 Windows 上安装 .NET 11 SDK，从项目根目录运行。
+在 Windows 10（版本 2004 或更高）或 Windows 11 上安装 .NET 11 SDK，从项目根目录运行。PDF 预览使用 Windows 自带的页面渲染功能。
 
 ```powershell
 dotnet run --project .\LeysenaAI\LeysenaAI.csproj
@@ -28,7 +28,7 @@ dotnet build LeysenaAI.slnx
 dotnet publish LeysenaAI/LeysenaAI.csproj -c Release -r win-x64 --self-contained false
 ```
 
-将 `LeysenaAI/bin/Release/net11.0-windows/win-x64/publish/` 整个目录复制到装有 .NET 11 桌面运行时的 Windows 电脑，再启动 `LeysenaAI.exe`。如果目标是 ARM64 版 Windows，请将命令中的 `win-x64` 换成 `win-arm64`。WPF 桌面界面需要在 Windows 上运行。
+将 `LeysenaAI/bin/Release/net11.0-windows10.0.19041.0/win-x64/publish/` 整个目录复制到装有 .NET 11 桌面运行时的 Windows 电脑，再启动 `LeysenaAI.exe`。如果目标是 ARM64 版 Windows，请将命令中的 `win-x64` 换成 `win-arm64`。WPF 桌面界面需要在 Windows 上运行。
 
 ## 体验第一项任务
 
@@ -36,9 +36,25 @@ dotnet publish LeysenaAI/LeysenaAI.csproj -c Release -r win-x64 --self-contained
 
 1. 在 **设置 → 模型中心** 添加连接并选好模型后，选择 **整理会议纪要**、**提炼资料摘要**或**起草工作周报**。
 2. 粘贴素材，选择 **添加文件**，或使用 **填入示例**。附件支持 Word（.docx）、PDF、TXT、Markdown 和 CSV。每轮最多添加四份资料，正文与附件合计最多 128,000 个字符。
-3. 发送任务，在会话中查看执行进度和文档。可以在 **任务中心** 按状态筛选，或在 **成果库** 预览、导出 Word 或 Markdown、返回原会话。按 **Ctrl+K** 可搜索项目名、分组名、会话标题和消息正文。结果会标注归属，点击即可定位到对应对话。
+3. 发送任务，在会话中查看执行进度和文档。可以在 **任务中心** 按状态筛选，或在 **成果库** 预览、导出和返回原会话。按 **Ctrl+K** 可搜索项目名、分组名、会话标题和消息正文。结果会标注归属，点击即可定位到对应对话。
 
 在对话输入框按 **Ctrl+V** 可粘贴截图，发送前可以预览或移除。每轮最多附上四张截图，请选择支持图片输入的模型。
+
+## 生成办公文件
+
+在普通对话或 **生成文档** 模式中直接说「把上面的采购记录整理成 Excel，保留物料编号的前导零」或「把会议结论写成 Word 文档」。也可以输入 `/` 选择生成 Word、Excel、幻灯片、PDF 或 CSV。在 **任务中心 → 新建任务** 和定时任务的文档类型中同样可以指定格式。
+
+应用根据模型返回的内容在本机生成文件并保存到成果库。点击聊天卡片上的 **打开** 使用本机默认软件查看原件。选择 **查看表格**、**预览文档**、**预览幻灯片** 或 **预览 PDF** 可以在成果库中直接浏览文件。聊天中的 **导出** 默认保存原版，成果库可以选择要导出的版本。旧文档可直接转换为 Word、Excel、PowerPoint、PDF、CSV、Markdown 或纯文本。
+
+- Word 使用可编辑的标题、列表和表格。PDF 保留可搜索的中文文本，长表格跨页会重复表头。
+- Excel 将普通数值和百分比写入可计算的单元格，保留前导零编号及超过 15 位的数字串。为避免打开文件时执行不受信任的操作，模型提供的公式按文本保存。CSV 缺少单元格类型信息，保存编号和数字格式时建议优先用 Excel。
+- 指定其他工具或专用任务时会保留原模式。没有指定文件格式的通用文档默认保存为 Markdown。
+
+### 制作幻灯片
+
+在普通对话或 **生成文档** 模式下直接说「帮我做一份介绍采购智能体的 6 页 PPT，面向采购负责人，包含比价、审批和试点计划」。也可以输入 `/生成幻灯片` 选择专用指令，或在 **任务中心 → 新建任务** 中选择 **生成幻灯片**。明确指定的其他工具或专用任务会保留原模式。
+
+所选模型编写逐页内容，应用在本机排版并保存可编辑的 `.pptx` 文件。完成后，点击聊天卡片上的 **打开 PPT** 可用本机默认演示文稿应用查看原版。选择 **预览幻灯片** 可以在成果库逐页查看。点击 **编辑正文** 后，一级标题用于封面，二级标题开始新一页。选好版本后点 **导出** 获取对应的 PPT。页数以实际排版为准，过长的段落会自动分页。
 
 ## 任务中心
 
@@ -49,6 +65,18 @@ dotnet publish LeysenaAI/LeysenaAI.csproj -c Release -r win-x64 --self-contained
 - 使用 **暂停** 暂停本地接收，点击 **继续** 沿用原请求。服务商可能继续生成和计费，原请求的超时限制仍然生效。仅支持暂停的生成阶段会出现该按钮。**停止** 结束本次运行，已完成的操作会保留。
 - 失败或已停止的普通请求可使用原会话当前模型重试。代码任务需回到项目检查目录和文件后再发送。定时任务重试会使用当前计划重新运行一次，联网重试会允许本次联网。
 - **后台文件操作** 显示本次启动期间的资料导入、文档导出和分析结果下载，保留最近 60 条已结束记录。停止批量导入会保留已导入的资料。关闭客户端后，文件操作记录清空，已保存的资料和成果仍在。
+
+## 成果库
+
+打开左侧 **成果库**，可以集中查看已有会话和定时任务生成的文档、图片、代码片段和分析文件。点击普通回复下方的 **收藏**，就能在 **全部成果 → 我的收藏** 中找到它。取消收藏后，条目仍在全部成果中。
+
+- 用关键词搜索名称、会话或模型。选择 **筛选** 可组合项目、会话、模型和创建日期。通过 **管理文件夹 → 新建文件夹** 分类，再用成果右上角的 **…** 移动、重命名、存入资料库或加入关联项目的资料。
+- 选中成果即可预览，点击右上角的放大图标可展开阅读，按 **Esc** 返回列表。Word（.docx）显示标题、段落、表格和内嵌图片。Excel（.xlsx）、CSV 和 TSV 提供可复制的单元格和工作表标签。PPT（.pptx）和 PDF 可用方向键翻页。PDF 也支持扫描件和 **Ctrl + 滚轮** 缩放。
+- 旧版生成的 Markdown 文档会根据原请求选择预览格式，无法判断时默认按 Word 排版。可在右上角切换到表格、演示文稿、PDF 或原文预览。单项导出默认使用所选格式，原始记录保持不变。
+- 本机生成的 V1 可点击 **打开原件** 用默认软件查看。云端文件首次选择 **下载并预览** 时才会使用原连接，成功后缓存在当前工作区。临时链接可能失效，重要文件建议及时导出。加密文件和旧版 .doc、.xls、.ppt 需要导出后查看。
+- 选择 **编辑正文** 或 **编辑**，按 **Ctrl+S** 保存新版本。通过底部的版本菜单查看历史，**恢复此版本** 会新增一版并保留已有版本。文档修改后会重新排版。Word 精确分页、图表、公式和幻灯片动画等复杂效果请以原件为准。没有可提取文字的扫描件仅支持预览和导出。代码修改仅保存在成果库，不会写回项目。
+- 点击 **AI 修改** 并输入要求，应用会将所选版本的正文和修改要求发给原会话当前模型，结果保留在原对话中并保存为新版本。图片修改在原对话中使用绘图工具，生成的图片会单独收录。
+- 选择 **导出** 可保存当前版本并选择支持的文件格式。通过 **批量管理** 可下载最新版、重命名、移动或删除多项成果。批量下载遇到同名文件会自动编号。删除后可从 **回收站** 还原，不会删除原对话和项目源文件。
 
 ## 资料库
 
@@ -266,6 +294,7 @@ dotnet run --project .\tests\LeysenaAI.Checks\LeysenaAI.Checks.csproj --artifact
 | 工作区、导航、会话历史和分组 | [Workspace](LeysenaAI/Workspace) 中的 `WorkspaceSession.cs` 负责初始化，`WorkspaceStore.cs` 负责本地存储 |
 | 消息发送、流式显示、取消和重试 | [Chat](LeysenaAI/Chat) 中的 `WorkspaceSession.Messages.cs` 和 `WorkspaceSession.Generation.cs` |
 | 任务中心、执行状态与文件操作 | [Tasks](LeysenaAI/Tasks) 中的 `TaskCenterPage.xaml`、`TaskCenterRow.cs`、`WorkspaceSession.TaskCenter.cs` 和 `FileActivity.cs` |
+| 成果库、版本管理、文件转换与批量导出 | [Artifacts](LeysenaAI/Artifacts) 中的 `ArtifactPage.xaml`、`WorkspaceSession.Artifacts.cs`、`ArtifactCatalog.cs`、`ArtifactFormats.cs` 和 `ArtifactExport.cs` |
 | 服务商预设、模型切换和连接配置 | [Models](LeysenaAI/Models) 中的 `ModelSettings.cs`、`ModelPicker.xaml` 和 [Settings](LeysenaAI/Models/Settings) |
 | 模型目录和停用规则 | [Catalog](LeysenaAI/Models/Catalog) 中的 `ModelClient.Catalog.cs` 读取网关，`OfficialModelCatalog.cs` 读取官网，`ModelAvailability.*.cs` 按服务商记录生效日期 |
 | 模型请求、协议和流式响应解析 | [Protocol](LeysenaAI/Models/Protocol) 中的 `ModelClient.cs`、`ModelStream.cs` 和 `ModelExchange.*.cs` |

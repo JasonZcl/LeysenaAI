@@ -389,7 +389,55 @@
                                 <ItemsControl ItemsSource="{Binding Steps}" ItemTemplate="{StaticResource ExecutionStep}" />
                             </StackPanel>
                         </Border>
-                        <local:MessageText ContentText="{Binding Text}" State="{Binding State}" FormatMarkdown="True" />
+                        <Border x:Name="OfficeCard" Visibility="Collapsed" CornerRadius="12" BorderThickness="1"
+                                Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}"
+                                Margin="0,5,0,7" Padding="14">
+                            <StackPanel>
+                                <DockPanel>
+                                    <Border DockPanel.Dock="Left" Width="44" Height="46" CornerRadius="9" Margin="0,0,12,0">
+                                        <Border.Style>
+                                            <Style TargetType="Border">
+                                                <Setter Property="Background" Value="{DynamicResource AccentLightBrush}" />
+                                                <Setter Property="TextElement.Foreground" Value="{DynamicResource AccentBrush}" />
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Artifact.FormatBadge}" Value="P">
+                                                        <Setter Property="Background" Value="{DynamicResource WarmSurfaceBrush}" />
+                                                        <Setter Property="TextElement.Foreground" Value="{DynamicResource WarmBrush}" />
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding Artifact.FormatBadge}" Value="X">
+                                                        <Setter Property="Background" Value="{DynamicResource SuccessSurfaceBrush}" />
+                                                        <Setter Property="TextElement.Foreground" Value="{DynamicResource SuccessBrush}" />
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding Artifact.FormatBadge}" Value="PDF">
+                                                        <Setter Property="Background" Value="{DynamicResource ErrorSurfaceBrush}" />
+                                                        <Setter Property="TextElement.Foreground" Value="{DynamicResource ErrorBrush}" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
+                                        <Viewbox StretchDirection="DownOnly" Margin="5">
+                                            <TextBlock Text="{Binding Artifact.FormatBadge}" FontSize="23" FontWeight="Bold" />
+                                        </Viewbox>
+                                    </Border>
+                                    <StackPanel VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Artifact.FileName}" ToolTip="{Binding Artifact.FileName}" FontWeight="SemiBold"
+                                                   FontSize="15" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Margin="0,4,0,0" Foreground="{DynamicResource MutedBrush}" FontSize="12"
+                                                   Text="{Binding Artifact.FileInfo, StringFormat='{}{0}  ·  已保存到成果库'}" />
+                                    </StackPanel>
+                                </DockPanel>
+                                <WrapPanel Margin="0,12,0,0">
+                                    <Button Style="{StaticResource AccentButton}" Content="{Binding Artifact.OpenLabel}" Click="OpenOfficeFile_Click"
+                                            ToolTip="使用本机默认应用打开原版" Padding="13,6" Margin="0,0,8,0" />
+                                    <Button Style="{StaticResource ButtonBase}" Content="导出" Click="Export_Click"
+                                            BorderBrush="{DynamicResource FieldBorderBrush}" Padding="13,6" Margin="0,0,6,0" />
+                                    <Button Style="{StaticResource PlainAction}" Content="{Binding Artifact.PreviewLabel}" Click="OfficeText_Click"
+                                            ToolTip="在成果库中预览、编辑内容及查看历史版本" />
+                                    <Button Style="{StaticResource PlainAction}" Content="存入资料库" Click="SaveArtifactToLibrary_Click" />
+                                </WrapPanel>
+                            </StackPanel>
+                        </Border>
+                        <local:MessageText x:Name="ResponseText" ContentText="{Binding Text}" State="{Binding State}" FormatMarkdown="True" />
                         <StackPanel Visibility="{Binding HasPicture, Converter={StaticResource VisibilityOf}}" HorizontalAlignment="Left" Margin="0,7,0,0">
                             <Button Click="OpenPicture_Click" Style="{StaticResource ButtonBase}" Padding="0" ToolTip="查看原图">
                                 <Image Source="{Binding PicturePath}" MaxHeight="340" MaxWidth="460" Stretch="Uniform" AutomationProperties.Name="生成图片" />
@@ -489,7 +537,7 @@
                                 </DockPanel>
                             </StackPanel>
                         </Border>
-                        <Border BorderBrush="{DynamicResource AccentBorderBrush}" BorderThickness="1" CornerRadius="12" Background="{DynamicResource TintedSurfaceBrush}"
+                        <Border x:Name="DocumentCard" BorderBrush="{DynamicResource AccentBorderBrush}" BorderThickness="1" CornerRadius="12" Background="{DynamicResource TintedSurfaceBrush}"
                                 Padding="11,8" Margin="0,14,0,5">
                             <Border.Style>
                                 <Style TargetType="Border">
@@ -501,7 +549,7 @@
                                 </Style>
                             </Border.Style>
                             <DockPanel LastChildFill="True">
-                                <Button DockPanel.Dock="Right" Style="{StaticResource ButtonBase}" Click="Export_Click"
+                                <Button DockPanel.Dock="Right" Style="{StaticResource ButtonBase}" Click="Export_Click" ToolTip="导出为 Word、Excel、PowerPoint、PDF、CSV、Markdown 或纯文本"
                                         BorderBrush="{DynamicResource AccentBorderBrush}" Background="{DynamicResource SurfaceBrush}" Margin="12,0,0,0">
                                     <StackPanel Orientation="Horizontal">
                                         <ContentControl Style="{StaticResource Icon}" Width="15" Height="15" Content="{StaticResource IconDownload}"
@@ -519,6 +567,24 @@
                         </Border>
                         <WrapPanel Margin="-7,5,0,0">
                             <Button Style="{StaticResource MessageCopyAction}" Click="Copy_Click" />
+                            <Button Click="Bookmark_Click" Visibility="{Binding CanBookmark, Converter={StaticResource VisibilityOf}}"
+                                    ToolTip="在成果库中收藏或取消收藏" AutomationProperties.Name="{Binding BookmarkLabel}">
+                                <Button.Style>
+                                    <Style TargetType="Button" BasedOn="{StaticResource PlainAction}">
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsBookmarked}" Value="True">
+                                                <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Button.Style>
+                                <StackPanel Orientation="Horizontal">
+                                    <ContentControl Style="{StaticResource Icon}" Width="13" Height="13" Margin="0,0,4,0">
+                                        <ContentControl.Content><Geometry>M6,4 L18,4 18,21 12,16.5 6,21 Z</Geometry></ContentControl.Content>
+                                    </ContentControl>
+                                    <TextBlock Text="{Binding BookmarkLabel}" />
+                                </StackPanel>
+                            </Button>
                             <Button Content="查看改动" Click="ChatCodeReview_Click"
                                     IsEnabled="{Binding DataContext.IsIdle, RelativeSource={RelativeSource AncestorType=Window}}">
                                 <Button.Style>
@@ -553,6 +619,13 @@
                         </WrapPanel>
                     </StackPanel>
                 </Grid>
+                <DataTemplate.Triggers>
+                    <DataTrigger Binding="{Binding Artifact.IsOfficeFile}" Value="True">
+                        <Setter TargetName="OfficeCard" Property="Visibility" Value="Visible" />
+                        <Setter TargetName="DocumentCard" Property="Visibility" Value="Collapsed" />
+                        <Setter TargetName="ResponseText" Property="Visibility" Value="Collapsed" />
+                    </DataTrigger>
+                </DataTemplate.Triggers>
             </DataTemplate>
         </ResourceDictionary>
     </Window.Resources>
@@ -945,115 +1018,8 @@
             <local:TaskCenterPage x:Name="TaskCenter" Grid.Row="1" Grid.RowSpan="2"
                                   Visibility="{Binding ShowTasks, Converter={StaticResource VisibilityOf}}" />
 
-            <Grid Grid.Row="1" Grid.RowSpan="2" MaxWidth="1010" Margin="32,34,32,26"
-                  Visibility="{Binding ShowArtifacts, Converter={StaticResource VisibilityOf}}">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="*" />
-                </Grid.RowDefinitions>
-                <StackPanel Margin="0,0,0,22">
-                    <TextBlock Text="成果库" FontSize="30" FontWeight="Bold" />
-                    <TextBlock Text="预览、导出文档，或回到生成它的会话。" Style="{StaticResource MutedText}" Margin="0,7,0,0" />
-                </StackPanel>
-                <Border Grid.Row="1" Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1"
-                        CornerRadius="14" VerticalAlignment="Top" Padding="22,36">
-                    <Border.Style>
-                        <Style TargetType="Border">
-                            <Style.Triggers>
-                                <DataTrigger Binding="{Binding HasArtifacts}" Value="True"><Setter Property="Visibility" Value="Collapsed" /></DataTrigger>
-                            </Style.Triggers>
-                        </Style>
-                    </Border.Style>
-                    <StackPanel HorizontalAlignment="Center">
-                        <Border Width="46" Height="46" Background="{DynamicResource AccentLightBrush}" CornerRadius="11" Margin="0,0,0,12">
-                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconLibrary}" Foreground="{DynamicResource AccentBrush}" />
-                        </Border>
-                        <TextBlock Text="还没有文档" Style="{StaticResource SectionTitle}" HorizontalAlignment="Center" />
-                        <Button Style="{StaticResource ButtonBase}" Content="去工作台运行任务" Click="Home_Click"
-                                Foreground="{DynamicResource AccentBrush}" HorizontalAlignment="Center" Margin="0,9,0,0" />
-                    </StackPanel>
-                </Border>
-
-                <Grid Grid.Row="1" Visibility="{Binding HasArtifacts, Converter={StaticResource VisibilityOf}}">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="228" />
-                        <ColumnDefinition Width="14" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
-                    <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="14" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" Padding="7">
-                        <ListBox x:Name="ArtifactList" ItemsSource="{Binding Artifacts}" SelectedItem="{Binding SelectedArtifact, Mode=TwoWay}"
-                                 Background="Transparent" BorderThickness="0" AutomationProperties.Name="成果文档"
-                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                            <ListBox.ItemContainerStyle>
-                                <Style TargetType="ListBoxItem">
-                                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                                    <Setter Property="Margin" Value="0,1" />
-                                    <Setter Property="Template">
-                                        <Setter.Value>
-                                            <ControlTemplate TargetType="ListBoxItem">
-                                                <Border x:Name="ArtifactRow" Background="Transparent" CornerRadius="8" Padding="9,8">
-                                                    <ContentPresenter />
-                                                </Border>
-                                                <ControlTemplate.Triggers>
-                                                    <Trigger Property="IsMouseOver" Value="True">
-                                                        <Setter TargetName="ArtifactRow" Property="Background" Value="{DynamicResource HoverBrush}" />
-                                                    </Trigger>
-                                                    <Trigger Property="IsSelected" Value="True">
-                                                        <Setter TargetName="ArtifactRow" Property="Background" Value="{DynamicResource SelectedBrush}" />
-                                                    </Trigger>
-                                                </ControlTemplate.Triggers>
-                                            </ControlTemplate>
-                                        </Setter.Value>
-                                    </Setter>
-                                </Style>
-                            </ListBox.ItemContainerStyle>
-                            <ListBox.ItemTemplate>
-                                <DataTemplate DataType="{x:Type local:TaskEntry}">
-                                    <DockPanel>
-                                        <Border DockPanel.Dock="Left" Background="{DynamicResource AccentLightBrush}" CornerRadius="8" Width="30" Height="32" Margin="0,0,8,0">
-                                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconFile}" Foreground="{DynamicResource AccentBrush}"
-                                                            Width="15" Height="15" />
-                                        </Border>
-                                        <StackPanel VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding Reply.Artifact.FileName}" FontWeight="SemiBold" FontSize="13" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock Text="{Binding Reply.CreatedAt, StringFormat={}{0:MM-dd HH:mm}}" Foreground="{DynamicResource MutedBrush}"
-                                                       FontSize="11" Margin="0,3,0,0" />
-                                        </StackPanel>
-                                    </DockPanel>
-                                </DataTemplate>
-                            </ListBox.ItemTemplate>
-                        </ListBox>
-                    </Border>
-
-                    <Border Grid.Column="2" Background="{DynamicResource SurfaceBrush}" CornerRadius="14" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1">
-                        <DockPanel>
-                            <Border DockPanel.Dock="Top" Padding="14,10" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,0,0,1"
-                                    DataContext="{Binding SelectedArtifact}">
-                                <DockPanel>
-                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                                        <Button Style="{StaticResource ButtonBase}" Click="Task_Click" Content="原会话" Margin="0,0,5,0" />
-                                        <Button Style="{StaticResource ButtonBase}" Click="SaveArtifactToLibrary_Click" Content="存入资料库"
-                                                Foreground="{DynamicResource AccentBrush}" Margin="0,0,5,0" />
-                                        <Button Style="{StaticResource AccentButton}" Click="Export_Click" Content="导出"
-                                                AutomationProperties.Name="导出成果" Padding="12,7" />
-                                    </StackPanel>
-                                    <StackPanel Margin="0,0,7,0" VerticalAlignment="Center">
-                                        <TextBlock Text="{Binding Reply.Artifact.FileName}" FontWeight="SemiBold" FontSize="14" TextTrimming="CharacterEllipsis" />
-                                        <TextBlock Text="{Binding Reply.DisplayModel}" Foreground="{DynamicResource MutedBrush}"
-                                                   FontSize="11" TextTrimming="CharacterEllipsis" Margin="0,3,0,0" />
-                                    </StackPanel>
-                                </DockPanel>
-                            </Border>
-                            <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource HideEmptyText}" Text="{Binding Notice}" Margin="15,8"
-                                       TextWrapping="Wrap" Foreground="{DynamicResource AccentBrush}" AutomationProperties.LiveSetting="Polite" />
-                            <ScrollViewer x:Name="ArtifactPreviewScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                                <local:MarkdownText Markdown="{Binding SelectedArtifact.Reply.Text, TargetNullValue=''}" FontSize="15"
-                                                    TextWrapping="Wrap" Margin="22,18,18,22" />
-                            </ScrollViewer>
-                        </DockPanel>
-                    </Border>
-                </Grid>
-            </Grid>
+            <local:ArtifactPage x:Name="ArtifactShelf" Grid.Row="1" Grid.RowSpan="2"
+                                Visibility="{Binding ShowArtifacts, Converter={StaticResource VisibilityOf}}" />
 
             <local:LibraryPage Grid.Row="1" Grid.RowSpan="2" Visibility="{Binding ShowLibrary, Converter={StaticResource VisibilityOf}}" />
             <local:UsagePage x:Name="UsageOverview" Grid.Row="1" Grid.RowSpan="2" Visibility="{Binding ShowUsage, Converter={StaticResource VisibilityOf}}" />
@@ -1075,22 +1041,33 @@
                     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                         <ItemsControl x:Name="ChatAssetsList" AutomationProperties.Name="本会话成果">
                             <ItemsControl.ItemTemplate>
-                                <DataTemplate DataType="{x:Type local:ChatMessage}">
+                                <DataTemplate>
                                     <Border CornerRadius="10" Background="{DynamicResource FieldBrush}" Padding="10" Margin="0,0,2,8"
                                             BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1">
                                         <StackPanel>
                                             <DockPanel>
                                                 <ContentControl DockPanel.Dock="Left" Style="{StaticResource Icon}" Content="{StaticResource IconFile}"
                                                                 Width="16" Height="16" Margin="0,0,7,0" Foreground="{DynamicResource AccentBrush}" />
-                                                <TextBlock Text="{Binding Artifact.FileName}" ToolTip="{Binding Artifact.FileName}"
+                                                <TextBlock Text="{Binding Name}" ToolTip="{Binding Name}"
                                                            FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
                                             </DockPanel>
+                                            <TextBlock Text="{Binding Summary}" Margin="0,5,0,0" FontSize="11" Foreground="{DynamicResource MutedBrush}" />
                                             <WrapPanel Margin="-6,5,0,0">
+                                                <Button Style="{StaticResource PlainAction}" Click="ChatAssetOpen_Click" Content="打开成果" />
                                                 <Button Style="{StaticResource PlainAction}" Click="ChatAssetJump_Click" Content="定位消息" />
-                                                <Button Style="{StaticResource PlainAction}" Click="Export_Click" Content="导出" />
-                                                <Button Style="{StaticResource PlainAction}" Click="SaveArtifactToLibrary_Click" Content="存入资料库" />
-                                                <Button Style="{StaticResource PlainAction}" Click="SaveArtifactToProject_Click" Content="加入项目资料"
-                                                        Visibility="{Binding DataContext.HasActiveProject, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource VisibilityOf}}" />
+                                                <WrapPanel DataContext="{Binding Entry.Reply}">
+                                                    <WrapPanel.Style>
+                                                        <Style TargetType="WrapPanel">
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding Artifact}" Value="{x:Null}"><Setter Property="Visibility" Value="Collapsed" /></DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </WrapPanel.Style>
+                                                    <Button Style="{StaticResource PlainAction}" Click="Export_Click" Content="导出原文" />
+                                                    <Button Style="{StaticResource PlainAction}" Click="SaveArtifactToLibrary_Click" Content="存入资料库" />
+                                                    <Button Style="{StaticResource PlainAction}" Click="SaveArtifactToProject_Click" Content="加入项目资料"
+                                                            Visibility="{Binding DataContext.HasActiveProject, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource VisibilityOf}}" />
+                                                </WrapPanel>
                                             </WrapPanel>
                                         </StackPanel>
                                     </Border>

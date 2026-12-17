@@ -153,7 +153,7 @@ public partial class MainWindow
     private void RefreshChatAssets()
     {
         var assets = _workspace.IsWorkbench
-            ? _workspace.Current.Messages.Where(message => message.Artifact != null).Reverse().ToArray()
+            ? _workspace.BrowseArtifacts(_workspace.Current).Where(item => !item.Info.Removed).ToArray()
             : [];
         ChatAssetsList.ItemsSource = assets;
         ChatAssetsButton.Visibility = assets.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -177,7 +177,19 @@ public partial class MainWindow
 
     private void ChatAssetJump_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { DataContext: ChatMessage message })
-            ScrollToMessage(message);
+        if (sender is Button { DataContext: ArtifactItem item })
+            ScrollToMessage(item.Entry.Reply);
+    }
+
+    private void ChatAssetOpen_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: ArtifactItem item }) _workspace.OpenArtifact(item.Id);
+    }
+
+    private void Bookmark_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { DataContext: ChatMessage message }) return;
+        try { _workspace.ToggleReplyBookmark(message); }
+        catch (Exception error) when (ArtifactErrors.Expected(error)) { _workspace.Notice = ArtifactErrors.Describe(error); }
     }
 }
