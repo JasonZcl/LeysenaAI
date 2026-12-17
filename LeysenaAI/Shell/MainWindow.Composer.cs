@@ -208,7 +208,7 @@ public partial class MainWindow
             new ScheduleEditorWindow(_workspace, card.Job) { Owner = this }.ShowDialog();
     }
 
-    private void FocusDraft(bool atEnd = false)
+    internal void FocusDraft(bool atEnd = false)
     {
         DraftBox.Focus();
         if (atEnd)

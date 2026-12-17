@@ -11,7 +11,7 @@ internal sealed partial class WorkspaceSession
     public bool IsWorkbench => _page == Page.Workbench;
     public string PageTitle => _page switch
     {
-        Page.Tasks => "任务记录",
+        Page.Tasks => "任务中心",
         Page.Artifacts => "成果库",
         Page.Library => "资料库",
         Page.Schedules => "定时任务",

@@ -34,7 +34,10 @@ internal sealed partial class WorkspaceSession
             if (reply.Usage.Count == 0) reply.FormatUsage(Usage.Money);
             reply.Usage = [.. reply.Usage, call];
             Usage.Record(call);
-        }, status => reply.Notice = status, Usage.PriceFor(settings));
+        }, status => reply.Notice = status, Usage.PriceFor(settings))
+        {
+            Pause = ReferenceEquals(_activeReply, reply) ? _replyPause : null
+        };
 
     private Task<bool> ConfirmToolAsync(Conversation conversation, ChatMessage request, ModelSettings settings, ToolPlan plan,
         ChatMessage reply, CancellationToken token)

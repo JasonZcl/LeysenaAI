@@ -17,12 +17,16 @@ internal static class ModelStream
     {
         using var buffer = new MemoryStream();
         var bytes = new byte[8192];
-        while (await stream.ReadAsync(bytes, cancellationToken) is var count && count > 0)
+        while (true)
         {
+            if (exchange != null) await exchange.WaitForResumeAsync(cancellationToken);
+            var count = await stream.ReadAsync(bytes, cancellationToken);
+            if (count == 0) break;
             if (buffer.Length + count > EventLimit)
                 throw new AssistantException("模型返回的数据超过可读取的大小。");
             buffer.Write(bytes, 0, count);
         }
+        if (exchange != null) await exchange.WaitForResumeAsync(cancellationToken);
         using var json = JsonDocument.Parse(buffer.GetBuffer().AsMemory(0, (int)buffer.Length));
         var root = json.RootElement;
         RequireResult(root, key, officialOpenAI);
@@ -49,7 +53,11 @@ internal static class ModelStream
         var complete = false;
         var refusal = false;
         using var readToken = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        await using var events = ReadEventsAsync(stream, readToken.Token).GetAsyncEnumerator();
+        // The one-second window for trailing usage is independent of local playback.
+        // After finish_reason, only accounting data is read until the UI resumes.
+        ValueTask WaitForContent(CancellationToken token) => !complete && exchange != null
+            ? exchange.WaitForResumeAsync(token) : ValueTask.CompletedTask;
+        await using var events = ReadEventsAsync(stream, WaitForContent, readToken.Token).GetAsyncEnumerator();
         while (await events.MoveNextAsync())
         {
             var data = events.Current;
@@ -98,6 +106,7 @@ internal static class ModelStream
                     }
                     catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
                     catch (Exception e) when (e is JsonException or IOException) { }
+                    await exchange.WaitForResumeAsync(cancellationToken);
                 }
                 if (provider == ModelProvider.OpenAI && result.Length == 0 &&
                     ReadResponseDocument(Property(root, "response")) is { Text.Length: > 0 } final)
@@ -243,12 +252,12 @@ internal static class ModelStream
         return new Chunk(text, finish == "STOP");
     }
 
-    private static async IAsyncEnumerable<string> ReadEventsAsync(Stream stream,
+    private static async IAsyncEnumerable<string> ReadEventsAsync(Stream stream, Func<CancellationToken, ValueTask> waitForContent,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
         var data = new StringBuilder();
-        await foreach (var line in ReadLinesAsync(reader, cancellationToken))
+        await foreach (var line in ReadLinesAsync(reader, waitForContent, cancellationToken))
         {
             if (line.StartsWith("data:", StringComparison.Ordinal))
             {
@@ -269,14 +278,19 @@ internal static class ModelStream
     }
 
     // A gateway may not send a newline. Limit the growing line before allocating the whole string.
-    private static async IAsyncEnumerable<string> ReadLinesAsync(TextReader reader,
+    private static async IAsyncEnumerable<string> ReadLinesAsync(TextReader reader, Func<CancellationToken, ValueTask> waitForContent,
         [EnumeratorCancellation] CancellationToken token)
     {
         var buffer = new char[8192];
         var line = new StringBuilder();
         var afterCr = false;
-        while (await reader.ReadAsync(buffer.AsMemory(), token) is var count && count > 0)
+        while (true)
         {
+            await waitForContent(token);
+            var count = await reader.ReadAsync(buffer.AsMemory(), token);
+            // Pausing an in-flight read also holds keep-alives and end-of-stream.
+            await waitForContent(token);
+            if (count == 0) break;
             var offset = 0;
             while (offset < count)
             {

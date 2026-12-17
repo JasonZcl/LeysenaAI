@@ -19,8 +19,10 @@ internal static partial class StockBriefing
         prompt.Contains("行情", StringComparison.Ordinal) && prompt.Contains("交易日", StringComparison.Ordinal) &&
         prompt.Contains("播报", StringComparison.Ordinal);
 
-    public static async Task<StockBriefingResult> RunAsync(string prompt, DateTimeOffset started, WorkspaceStore store, bool allowNetwork)
+    public static async Task<StockBriefingResult> RunAsync(string prompt, DateTimeOffset started, WorkspaceStore store,
+        bool allowNetwork, CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
         var beijing = started.ToOffset(BeijingOffset);
         var date = DateOnly.FromDateTime(beijing.DateTime);
         var phase = Phase(TimeOnly.FromDateTime(beijing.DateTime));
@@ -45,14 +47,14 @@ internal static partial class StockBriefing
         try
         {
             using var lease = store.Network.Open();
-            using var response = await lease.Http.Quotes.GetAsync(address);
+            using var response = await lease.Http.Quotes.GetAsync(address, token);
             if (!response.IsSuccessStatusCode)
                 return Failed(beijing, $"腾讯行情返回 HTTP {(int)response.StatusCode}。", address);
-            var bytes = await response.Content.ReadAsByteArrayAsync();
+            var bytes = await response.Content.ReadAsByteArrayAsync(token);
             return Format(Encoding.GetEncoding("GB18030").GetString(bytes), symbols, prompt,
                 beijing, DateTimeOffset.UtcNow.ToOffset(BeijingOffset), phase, address);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
             return Failed(beijing, "读取腾讯行情超时。", address);
         }

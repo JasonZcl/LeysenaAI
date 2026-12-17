@@ -71,12 +71,6 @@ public partial class MainWindow
     private void Library_Click(object sender, RoutedEventArgs e) => _workspace.OpenLibrary();
     private void Schedules_Click(object sender, RoutedEventArgs e) => _workspace.OpenSchedules();
 
-    private void TaskFilter_Changed(object sender, SelectionChangedEventArgs e)
-    {
-        if (_workspace != null && sender is ComboBox filter)
-            _workspace.TaskFilter = (filter.SelectedItem as ComboBoxItem)?.Tag as ReplyState?;
-    }
-
     private void Conversation_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button { DataContext: Conversation conversation })
@@ -90,15 +84,17 @@ public partial class MainWindow
 
     private void Task_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is FrameworkElement { DataContext: TaskEntry task })
+        if (sender is FrameworkElement { DataContext: TaskEntry task }) OpenTaskConversation(task);
+    }
+
+    internal void OpenTaskConversation(TaskEntry task)
+    {
+        _workspace.OpenConversation(task.Conversation);
+        Dispatcher.BeginInvoke(() =>
         {
-            _workspace.OpenConversation(task.Conversation);
-            Dispatcher.BeginInvoke(() =>
-            {
-                if (MessageList.ItemContainerGenerator.ContainerFromItem(task.Reply) is FrameworkElement container)
-                    container.BringIntoView(new Rect(0, 0, container.ActualWidth, Math.Min(100, container.ActualHeight)));
-            }, DispatcherPriority.Loaded);
-        }
+            if (MessageList.ItemContainerGenerator.ContainerFromItem(task.Reply) is FrameworkElement container)
+                container.BringIntoView(new Rect(0, 0, container.ActualWidth, Math.Min(100, container.ActualHeight)));
+        }, DispatcherPriority.Loaded);
     }
 
     private void Settings_Click(object sender, RoutedEventArgs e) => OpenModelSettings(add: false);

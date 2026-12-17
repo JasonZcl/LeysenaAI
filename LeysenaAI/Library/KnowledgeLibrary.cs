@@ -90,8 +90,12 @@ internal sealed class KnowledgeLibrary : ObservableModel
         if (IsImporting)
             return [];
 
+        var files = paths.ToArray();
+        if (files.Length == 0) return [];
         IsImporting = true;
         Notice = "正在导入资料…";
+        using var activity = _store.Transfers.Start(files.Length == 1 ? files[0] : $"批量导入 {files.Length} 份资料",
+            "资料导入", Notice);
         var issues = new List<string>();
         var added = 0;
         var duplicates = 0;
@@ -99,20 +103,26 @@ internal sealed class KnowledgeLibrary : ObservableModel
         var imported = new List<LibraryDocument>();
         try
         {
-            foreach (var path in paths)
+            for (var i = 0; i < files.Length && !activity.Token.IsCancellationRequested; i++)
             {
+                var path = files[i];
+                activity.Report($"正在导入 {i + 1}/{files.Length} · {Path.GetFileName(path)}");
                 try
                 {
-                    var attachment = await TextAttachments.ReadAsync(path);
+                    // Parsing is read-only. Once stopped, its result must never reach the library.
+                    var attachment = await TextAttachments.ReadAsync(path).WaitAsync(activity.Token);
+                    activity.Token.ThrowIfCancellationRequested();
                     last = StoreDocument(attachment.Name, attachment.Text, out var created);
                     imported.Add(last);
+                    activity.Report($"已处理 {i + 1}/{files.Length} 份资料", last.Id);
                     if (created)
                         added++;
                     else
                         duplicates++;
                 }
+                catch (OperationCanceledException) when (activity.Token.IsCancellationRequested) { break; }
                 catch (InvalidDataException error) { issues.Add(error.Message); }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
                 {
                     issues.Add($"无法导入 {Path.GetFileName(path)}，请检查文件和工作区权限。");
                 }
@@ -124,11 +134,16 @@ internal sealed class KnowledgeLibrary : ObservableModel
                 RefreshResults(last);
             }
             var summary = new List<string>();
+            if (activity.Token.IsCancellationRequested)
+                summary.Add("已停止导入。");
             if (added > 0)
                 summary.Add($"已导入 {added} 份资料。");
             if (duplicates > 0)
                 summary.Add($"已有 {duplicates} 份相同资料。");
             Notice = string.Join(" ", summary.Concat(issues));
+            var state = activity.Token.IsCancellationRequested ? ReplyState.Canceled :
+                issues.Count == 0 ? ReplyState.Complete : imported.Count == 0 ? ReplyState.Failed : ReplyState.Partial;
+            activity.Finish(state, Notice);
         }
         finally
         {

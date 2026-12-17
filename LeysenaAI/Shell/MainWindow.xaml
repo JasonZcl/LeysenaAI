@@ -597,11 +597,16 @@
                         </StackPanel>
                     </Button>
                     <Button Style="{StaticResource WorkspaceNavigation}" Click="Tasks_Click" Tag="{Binding ShowTasks}"
-                            AutomationProperties.Name="任务记录" Margin="0,3,0,0">
-                        <StackPanel Orientation="Horizontal">
+                            AutomationProperties.Name="任务中心" Margin="0,3,0,0">
+                        <DockPanel>
                             <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconTasks}" Margin="0,0,10,0" />
-                            <TextBlock Text="任务记录" VerticalAlignment="Center" />
-                        </StackPanel>
+                            <Border DockPanel.Dock="Right" CornerRadius="8" Padding="6,2" VerticalAlignment="Center"
+                                    Background="{DynamicResource AccentLightBrush}"
+                                    Visibility="{Binding HasActiveTask, Converter={StaticResource VisibilityOf}}">
+                                <TextBlock Text="{Binding ActiveTaskLabel}" FontSize="11" Foreground="{DynamicResource AccentBrush}" />
+                            </Border>
+                            <TextBlock Text="任务中心" VerticalAlignment="Center" />
+                        </DockPanel>
                     </Button>
                     <Button Style="{StaticResource WorkspaceNavigation}" Click="Artifacts_Click" Tag="{Binding ShowArtifacts}"
                             AutomationProperties.Name="成果库" Margin="0,3,0,0">
@@ -937,77 +942,8 @@
                 </StackPanel>
             </Button>
 
-            <ScrollViewer Grid.Row="1" Grid.RowSpan="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
-                          Visibility="{Binding ShowTasks, Converter={StaticResource VisibilityOf}}">
-                <StackPanel MaxWidth="940" Margin="32,36">
-                    <DockPanel Margin="0,0,0,23">
-                        <ComboBox x:Name="TaskStatusBox" DockPanel.Dock="Right" Width="128" Style="{StaticResource SelectField}" SelectedIndex="0"
-                                  VerticalAlignment="Center" VerticalContentAlignment="Center"
-                                  SelectionChanged="TaskFilter_Changed" AutomationProperties.Name="筛选任务状态">
-                            <ComboBoxItem Content="所有状态" />
-                            <ComboBoxItem Content="进行中" Tag="{x:Static local:ReplyState.Running}" />
-                            <ComboBoxItem Content="已完成" Tag="{x:Static local:ReplyState.Complete}" />
-                            <ComboBoxItem Content="失败" Tag="{x:Static local:ReplyState.Failed}" />
-                            <ComboBoxItem Content="已停止" Tag="{x:Static local:ReplyState.Canceled}" />
-                        </ComboBox>
-                        <StackPanel>
-                            <TextBlock Text="任务记录" FontSize="30" FontWeight="Bold" />
-                            <TextBlock Text="筛选任务状态，点击任务返回原会话。" Style="{StaticResource MutedText}" Margin="0,8,0,0" />
-                        </StackPanel>
-                    </DockPanel>
-                    <Border Padding="30,41" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" Background="{DynamicResource SurfaceBrush}" CornerRadius="15">
-                        <Border.Style>
-                            <Style TargetType="Border">
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding HasVisibleTasks}" Value="True"><Setter Property="Visibility" Value="Collapsed" /></DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </Border.Style>
-                        <StackPanel HorizontalAlignment="Center">
-                            <Border Background="{DynamicResource AccentLightBrush}" CornerRadius="12" Width="48" Height="48" Margin="0,0,0,14">
-                                <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconTasks}" Foreground="{DynamicResource AccentBrush}"
-                                                Width="23" Height="23" />
-                            </Border>
-                            <TextBlock Text="{Binding TaskEmptyText}" Style="{StaticResource SectionTitle}" HorizontalAlignment="Center" />
-                            <Button Style="{StaticResource ButtonBase}" Click="Home_Click" Content="返回工作台" Foreground="{DynamicResource AccentBrush}"
-                                    HorizontalAlignment="Center" Margin="0,10,0,0" />
-                        </StackPanel>
-                    </Border>
-                    <ItemsControl ItemsSource="{Binding VisibleTasks}">
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate DataType="{x:Type local:TaskEntry}">
-                                <Button Style="{StaticResource CardButton}" Click="Task_Click" Margin="0,0,0,9">
-                                    <DockPanel>
-                                        <Border DockPanel.Dock="Left" Background="{DynamicResource AccentLightBrush}" Width="40" Height="40"
-                                                CornerRadius="10" Margin="0,0,12,0">
-                                            <ContentControl Style="{StaticResource Icon}" Content="{StaticResource IconFile}" Foreground="{DynamicResource AccentBrush}" />
-                                        </Border>
-                                        <ContentControl DockPanel.Dock="Right" Style="{StaticResource Icon}" Content="{StaticResource IconChevron}"
-                                                        Foreground="{DynamicResource SubtleBrush}" Width="15" Height="15" Margin="14,0,0,0" />
-                                        <Border DockPanel.Dock="Right" CornerRadius="8" Padding="8,4" VerticalAlignment="Center">
-                                            <Border.Style>
-                                                <Style TargetType="Border">
-                                                    <Setter Property="Background" Value="{DynamicResource SecondarySurfaceBrush}" />
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding Reply.State}" Value="Complete"><Setter Property="Background" Value="{DynamicResource SuccessSurfaceBrush}" /></DataTrigger>
-                                                        <DataTrigger Binding="{Binding Reply.State}" Value="Failed"><Setter Property="Background" Value="{DynamicResource ErrorSurfaceBrush}" /></DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </Border.Style>
-                                            <TextBlock Text="{Binding Reply.StateLabel}" FontSize="12" />
-                                        </Border>
-                                        <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
-                                            <TextBlock Text="{Binding Title}" FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock Text="{Binding Reply.CreatedAt, StringFormat={}{0:MM-dd HH:mm}}" Foreground="{DynamicResource MutedBrush}"
-                                                       FontSize="12" Margin="0,4,0,0" />
-                                        </StackPanel>
-                                    </DockPanel>
-                                </Button>
-                            </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-                </StackPanel>
-            </ScrollViewer>
+            <local:TaskCenterPage x:Name="TaskCenter" Grid.Row="1" Grid.RowSpan="2"
+                                  Visibility="{Binding ShowTasks, Converter={StaticResource VisibilityOf}}" />
 
             <Grid Grid.Row="1" Grid.RowSpan="2" MaxWidth="1010" Margin="32,34,32,26"
                   Visibility="{Binding ShowArtifacts, Converter={StaticResource VisibilityOf}}">

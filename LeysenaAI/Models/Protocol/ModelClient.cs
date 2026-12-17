@@ -32,6 +32,7 @@ internal sealed partial class ModelClient
         ModelExchange? exchange = null) =>
         WithDeadlineAsync(TimeSpan.FromMinutes(request.Tool == ChatTool.None ? 3 : 6), cancellationToken, async token =>
         {
+            if (exchange != null) await exchange.WaitForResumeAsync(token);
             if (request.Tool != ChatTool.None)
             {
                 if (!settings.SupportsTool(request.Tool) || request.Tool is not (ChatTool.Search or ChatTool.Auto or ChatTool.Analyze))
@@ -67,6 +68,7 @@ internal sealed partial class ModelClient
                 token.ThrowIfCancellationRequested();
                 if (ChatGpt == null || !settings.HasChatGptPlan)
                     throw new AssistantException("请在模型中心授权 ChatGPT 会员。");
+                if (exchange != null) await exchange.WaitForResumeAsync(token);
                 exchange?.UseChatGptPlan(!settings.UsePlanFirst);
                 string access;
                 try { access = await ChatGpt.AccessAsync(settings.ChatGptAccountId, token); }
@@ -91,6 +93,7 @@ internal sealed partial class ModelClient
                 message.Content = new ByteArrayContent(json);
                 message.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
                 message.Content.Headers.ContentLength = json.Length;
+                if (exchange != null) await exchange.WaitForResumeAsync(token);
                 using var lease = Network.Open();
                 using var response = await lease.Http.Models.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, token);
                 if (plan) ChatGpt!.ObserveQuota(settings.ChatGptAccountId, key, response);

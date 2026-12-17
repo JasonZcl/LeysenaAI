@@ -6,6 +6,9 @@ namespace LeysenaAI;
 internal sealed partial class ModelExchange(ModelSettings settings, string activity, Action<ApiUsage> record,
     Action<string>? progress = null, TokenRate? customRate = null)
 {
+    internal ReplyPause? Pause { get; init; }
+    internal ValueTask WaitForResumeAsync(CancellationToken token) => Pause?.WaitAsync(token) ?? ValueTask.CompletedTask;
+
     private long? _input, _output;
     private long _cached;
     private decimal _writePremium;

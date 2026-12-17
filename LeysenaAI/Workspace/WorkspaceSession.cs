@@ -17,13 +17,12 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
     private bool _readingFiles;
     private string _notice = "";
     private string _historyQuery = "";
-    private ReplyState? _taskFilter;
     private TaskEntry? _selectedArtifact;
     private ModelProfiles _profiles = ModelProfiles.Empty;
 
     public ObservableCollection<Conversation> History { get; } = [];
     internal event Action<Conversation>? ScheduledMessageAdded;
-    public ObservableCollection<TaskEntry> Tasks { get; } = [];
+    private readonly List<TaskEntry> _documentTasks = [];
     public KnowledgeLibrary Library { get; }
     public ScheduledTasks Automation { get; }
     public UsageLedger Usage { get; }
@@ -63,6 +62,9 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
 
         Automation = new ScheduledTasks(store, ExecuteScheduledAsync, RecoverScheduledRun, BindScheduleTargets);
         Automation.PropertyChanged += ScheduleOwnershipChanged;
+        Automation.PropertyChanged += ScheduleActivityChanged;
+        TaskControlsChanged += NotifyTaskActivity;
+        Transfers.Changed += NotifyTaskActivity;
         if (Proxy.Mode == ProxyMode.Unavailable)
             Notice = "代理设置无法读取，已暂停联网。请打开「网络代理」重新设置。";
     }
@@ -109,6 +111,9 @@ internal sealed partial class WorkspaceSession : ObservableModel, IDisposable
         Quota.Dispose();
         Library.Documents.CollectionChanged -= ProjectLibrary_Changed;
         Automation.PropertyChanged -= ScheduleOwnershipChanged;
+        Automation.PropertyChanged -= ScheduleActivityChanged;
+        TaskControlsChanged -= NotifyTaskActivity;
+        Transfers.Changed -= NotifyTaskActivity;
         SaveProjectSidebar();
         foreach (var conversation in _unsaved.ToArray())
             Save(conversation);

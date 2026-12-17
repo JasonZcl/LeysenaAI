@@ -15,7 +15,7 @@ internal static partial class Checks
         var idle = new ScheduledJob { Name = "未执行", Prompt = "汇总周报" };
         store.SaveAutomation(new AutomationData([active, idle], []));
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var automation = new ScheduledTasks(store, async (_, run) =>
+        var automation = new ScheduledTasks(store, async (_, run, _) =>
         {
             await completion.Task;
             return run with { State = ReplyState.Complete };
@@ -42,6 +42,7 @@ internal static partial class Checks
     private static async Task ChatScheduleRemovalChecks(string root)
     {
         await RunningScheduleRemovalChecks(root);
+        await TaskCenterScheduleChecks(root);
         var folder = Path.Combine(root, "chat-schedule-removal");
         var original = new Conversation { Title = "之前的股票播报" };
         var destination = new Conversation

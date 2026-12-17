@@ -37,7 +37,7 @@ internal sealed partial class WorkspaceSession
 
     public async Task RetryAsync(ChatMessage reply)
     {
-        if (!IsIdle)
+        if (!IsIdle || reply.IsCodeSuggestion || reply.ScheduledRunId != null || reply.IsScheduleNote)
             return;
 
         var conversation = Current;
@@ -59,6 +59,7 @@ internal sealed partial class WorkspaceSession
     public void Stop()
     {
         _runCancellation?.Cancel();
+        TaskControlsChanged?.Invoke();
         RefreshBusy();
     }
 
