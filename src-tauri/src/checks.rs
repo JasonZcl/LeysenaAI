@@ -72,6 +72,7 @@ async fn stream_over_loopback() {
         }
     });
     let p = model::Profile {
+        options: json!({}),
         protocol: "chat".into(),
         model: "local".into(),
         key: "".into(),
@@ -110,6 +111,10 @@ fn synthetic_import_and_first_page() {
             .unwrap(),
         40000
     );
+    let started = Instant::now();
+    let tasks = query(&mut db, &json!({"op":"tasks"})).unwrap();
+    assert_eq!(tasks.as_array().unwrap().len(), 50);
+    println!("First 50 tasks: {:?}", started.elapsed());
     drop(db);
     for _ in 0..5 {
         let start = Instant::now();
@@ -235,4 +240,402 @@ fn running_jobs_are_protected_and_batch_deletion_is_atomic() {
         query(&mut db, &json!({"op":"runs","id":"active"})).unwrap()[0]["state"],
         "done"
     );
+}
+
+#[test]
+fn legacy_selection_per_run_status_and_safe_removal() {
+    let root = tempfile::tempdir().unwrap();
+    let write = |path: &str, v: serde_json::Value| {
+        std::fs::write(root.path().join(path), v.to_string()).unwrap()
+    };
+    std::fs::create_dir(root.path().join("Conversations")).unwrap();
+    let chat = uuid::Uuid::new_v4();
+    let (profile, project, job, a, b) = (id(), id(), id(), id(), id());
+    let stamp = "2026-10-01T09:00:00Z";
+    let endpoint = import::digest(b"Compatible\nhttps://example.com/v1");
+    write(
+        "models.json",
+        json!({"items":[{"profile":{"id":profile,"provider":2,"baseUrl":"https://example.com/v1","model":"default","envKey":true}}]}),
+    );
+    write("projects.json", json!([{"id":project,"name":"Project"}]));
+    write(
+        &format!("Conversations/{}.json", chat.simple()),
+        json!({"id":chat,"title":"test","modelId":profile,"modelSelection":{"model":"selected","reasoningEffort":"high"},"messages":[
+           {"createdAt":stamp,"text":"first","scheduledRunId":a,"state":5},
+           {"createdAt":stamp,"text":"second","scheduledRunId":b,"state":4},
+           {"createdAt":stamp,"text":"unrelated"}
+        ]}),
+    );
+    write(
+        "schedules.json",
+        json!({"jobs":[{"id":job,"name":"plan","modelId":profile,"modelSelection":{"model":"bound"},"executionEndpoint":endpoint,"projectId":project,"nextRunAt":"2030-01-01T00:00:00Z","webSearch":true,"searchService":{"connectionId":profile,"endpoint":endpoint,"model":"tool"}}],"runs":[
+           {"id":a,"jobId":job,"conversationId":chat,"startedAt":stamp,"state":5},
+           {"id":b,"jobId":job,"conversationId":chat,"startedAt":stamp,"state":4}
+        ]}),
+    );
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    setup(&db).unwrap();
+    for _ in 0..2 {
+        import::workspace(&mut db, root.path()).unwrap();
+    }
+    let c = query(&mut db, &json!({"op":"chat","id":chat})).unwrap();
+    assert_eq!(c[0]["fixedModel"], "selected");
+    query(
+        &mut db,
+        &json!({"op":"setSelection","id":chat,"profile":profile,"model":"new-model"}),
+    )
+    .unwrap();
+    assert_eq!(
+        query(&mut db, &json!({"op":"chat","id":chat})).unwrap()[0]["fixedModel"],
+        "new-model"
+    );
+    let meta = query(&mut db, &json!({"op":"overview"})).unwrap();
+    let j = &meta["jobs"][0];
+    assert_eq!(j["project"], project);
+    assert_eq!(j["fixedModel"], "bound");
+    assert_eq!(j["service_model"], "tool");
+    assert_eq!(j["enabled"], 0);
+    assert_eq!(j["locked"], 0);
+    assert!(meta["profiles"][0]["envKey"].is_null());
+    let runs = query(&mut db, &json!({"op":"runs"})).unwrap();
+    assert_eq!(runs.as_array().unwrap().len(), 2);
+    assert_eq!(runs[0]["mid"], 2);
+    assert_eq!(runs[1]["mid"], 1);
+    assert_eq!(runs[0]["state"], "skipped");
+    assert_eq!(runs[1]["state"], "partial");
+    query(&mut db, &json!({"op":"deleteChat","id":chat})).unwrap();
+    db.execute_batch("INSERT INTO chats(id) VALUES('other');INSERT INTO messages(id,chat,user) VALUES(1,'other',0),(2,'other',0)").unwrap();
+    let logs = query(&mut db, &json!({"op":"runs"})).unwrap();
+    assert!(logs[0]["chat"].is_null() && logs[1]["chat"].is_null());
+    assert_eq!(logs[1]["state"], "partial");
+    assert_eq!(
+        query(
+            &mut db,
+            &json!({"op":"tasks","kind":"scheduled","id":"skipped"})
+        )
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn isolated_results_and_analysis_file_versions() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch("INSERT INTO chats VALUES('c','Demo',1,0,'','p');
+    INSERT INTO messages(chat,user,body,created,model,state,workflow) VALUES('c',0,'original',1,'model','done',5),('c',0,'copy',2,'model','done',5),('c',0,'ongoing',3,'model','running',NULL);
+    INSERT INTO message_scope(mid,kind,source) VALUES(2,'delivery',1);").unwrap();
+    let file = json!({"name":"table.csv","container":"c","file":"f"});
+    db.execute(
+        "INSERT INTO extras(mid,downloads,tool) VALUES(1,?,'compute')",
+        [json!([file]).to_string()],
+    )
+    .unwrap();
+    let child = query(
+        &mut db,
+        &json!({"op":"saveAnalysis","mid":1,"ordinal":0,"file":file,"encoded":"YQ=="}),
+    )
+    .unwrap();
+    assert_eq!(
+        query(&mut db, &json!({"op":"messages","id":"c"}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        query(&mut db, &json!({"op":"tasks"}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        query(&mut db, &json!({"op":"artifacts"}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        query(&mut db, &json!({"op":"tasks","id":"paused","paused":["c"]})).unwrap()[0]["id"],
+        3
+    );
+    assert_eq!(
+        query(
+            &mut db,
+            &json!({"op":"tasks","id":"running","paused":["c"]})
+        )
+        .unwrap(),
+        json!([])
+    );
+    query(
+        &mut db,
+        &json!({"op":"replaceFile","mid":child,"name":"table.csv","encoded":"Yg=="}),
+    )
+    .unwrap();
+    query(
+        &mut db,
+        &json!({"op":"restoreFile","mid":child,"revision":1}),
+    )
+    .unwrap();
+    let bytes: Vec<u8> = db
+        .query_row(
+            "SELECT data FROM archive WHERE mid=?",
+            [child.as_i64()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(bytes, b"a");
+    assert_eq!(
+        query(&mut db, &json!({"op":"fileVersions","mid":child})).unwrap()[0]["revision"],
+        3
+    );
+}
+
+#[test]
+fn expired_recurring_plans_resume_and_locked_plans_do_not() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO profiles VALUES('p','demo','chat','http://localhost','model',0);",
+    )
+    .unwrap();
+    query(&mut db,&json!({"op":"job","id":"j","name":"every day","prompt":"test","at":now()+60000,"profile":"p","repeat":"daily","fixedModel":"other"})).unwrap();
+    db.execute("UPDATE jobs SET enabled=0,at=?", [now() - 2 * 86400000])
+        .unwrap();
+    query(&mut db, &json!({"op":"toggleJob","id":"j"})).unwrap();
+    let meta = query(&mut db, &json!({"op":"overview"})).unwrap();
+    assert_eq!(meta["jobs"][0]["fixedModel"], "other");
+    assert!(meta["jobs"][0]["at"].as_i64().unwrap() > now());
+    db.execute_batch("UPDATE job_context SET locked=1; UPDATE jobs SET enabled=0")
+        .unwrap();
+    assert!(query(
+        &mut db,
+        &json!({"op":"jobBatch","ids":["j"],"mode":"resume"})
+    )
+    .is_err());
+}
+
+#[test]
+fn preserved_options_and_code_report_versions() {
+    let p = model::Profile {
+        model: "demo".into(),
+        protocol: "responses".into(),
+        url: "https://api.openai.com/v1".into(),
+        key: String::new(),
+        options: json!({"reasoningEffort":"high","serviceTier":"priority"}),
+    };
+    let (_, payload) = p.payload(&[], "");
+    assert_eq!(payload["reasoning"]["effort"], "high");
+    assert_eq!(payload["service_tier"], "priority");
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch("INSERT INTO chats(id) VALUES('chat'); INSERT INTO messages(id,chat,user,state,created) VALUES(1,'chat',0,'done',1);").unwrap();
+    crate::snippets::reports(
+        &db,
+        1,
+        &json!({"changes":[{"path":"src/demo.rs","content":"NEW CONTENT"}]}).to_string(),
+        &[json!({"name":"src/demo.rs","text":"PRIVATE SOURCE"})],
+    )
+    .unwrap();
+    let report = query(&mut db, &json!({"op":"result","mid":-2})).unwrap();
+    assert!(report[0]["body"].as_str().unwrap().contains("demo.rs"));
+    assert!(!report.to_string().contains("PRIVATE SOURCE"));
+    query(&mut db, &json!({"op":"revise","mid":-2,"body":"revision"})).unwrap();
+    let versions = query(&mut db, &json!({"op":"versions","mid":-2})).unwrap();
+    assert_eq!(versions[0]["body"], "revision");
+    assert_eq!(versions[1]["body"], report[0]["body"]);
+}
+
+#[test]
+fn cny_rates_are_converted_once_at_request_time() {
+    let db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO profiles VALUES('p','demo','responses','https://api.openai.com/v1','model',0)",
+    )
+    .unwrap();
+    save_pref(
+        &db,
+        "prices",
+        &json!({"p/model":{"input":7,"output":14,"unit":"CNY"}}),
+    )
+    .unwrap();
+    save_pref(&db, "currency", &json!({"rate":7})).unwrap();
+    let mut reply = model::Reply::default();
+    reply.input = Some(1000000);
+    reply.output = Some(500000);
+    reply.tool_cost = 0.04;
+    crate::runner::ledger(&db, 1, "p", "model", "auto", &reply).unwrap();
+    save_pref(&db, "currency", &json!({"rate":8})).unwrap();
+    assert_eq!(
+        db.query_row("SELECT cost FROM ledger", [], |r| r.get::<_, f64>(0))
+            .unwrap(),
+        2.04
+    );
+}
+
+#[test]
+fn files_and_partial_runs_are_filterable_without_duplicate_tasks() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        r#"INSERT INTO chats VALUES('c','普通会话',1,0,'','p');
+     INSERT INTO messages(chat,user,body,created,model,state,files) VALUES
+      ('c',1,'整理',1,'','done','[{"name":"Rates.CSV","text":"not-a-file-name"}]'),
+      ('c',0,'普通分析',2,'m','done','[]'),
+      ('c',0,'简报',3,'m','done','[]'),
+      ('c',0,'闲聊',4,'m','done','[]');
+     INSERT INTO extras(mid,tool,downloads) VALUES(2,'compute','[{"name":"Forecast.XLSX"}]');
+     INSERT INTO runs(job,title,started,mid,error) VALUES('j','晨报',9,3,'部分数据未返回');
+     INSERT INTO run_info(run,state,elapsed) VALUES(1,'partial',451);
+     INSERT INTO run_documents VALUES(1,'["Daily.docx"]');"#,
+    )
+    .unwrap();
+    for name in ["rates.csv", "FORECAST.xlsx", "daily.DOCX"] {
+        let files = query(&mut db, &json!({"op":"tasks","kind":"files","q":name})).unwrap();
+        assert_eq!(files.as_array().unwrap().len(), 1, "{name}");
+        assert!(text(&files[0], "fileNames")
+            .to_lowercase()
+            .contains(&name.to_lowercase()));
+    }
+    let tasks = query(&mut db, &json!({"op":"tasks","kind":"special"})).unwrap();
+    assert_eq!(tasks.as_array().unwrap().len(), 2);
+    let row = &tasks[0];
+    assert_eq!(row["title"], "晨报");
+    assert_eq!(row["created"], 9);
+    assert_eq!(row["elapsed"], 451);
+    assert_eq!(row["notice"], "部分数据未返回");
+    assert_eq!(row["state"], "partial");
+    assert_eq!(row["latest"], 1);
+    for q in ["not-a-file-name", "简报"] {
+        assert_eq!(
+            query(
+                &mut db,
+                &json!({"op":"tasks","kind":"files","q":q,"id":"done"})
+            )
+            .unwrap(),
+            json!([])
+        );
+    }
+    assert_eq!(
+        query(
+            &mut db,
+            &json!({"op":"tasks","kind":"scheduled","q":"晨报","id":"partial"})
+        )
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len(),
+        1
+    );
+}
+#[test]
+fn stale_picker_and_missing_document_do_not_modify_a_plan() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO profiles VALUES('p','local','chat','http://localhost','llm',0);
+      INSERT INTO folders VALUES('f','个人项目','project','');
+      INSERT INTO chats VALUES('a','简报',1,0,'f','p'),('b','未分组',2,0,'','p');
+      INSERT INTO library VALUES('doc','ref','file',0);",
+    )
+    .unwrap();
+    let mut plan = json!({"op":"job","id":"j","name":"周报","delivery":"a","at":now()+60000,"profile":"p","prompt":"整理","repeat":"once","docs":["doc"]});
+    query(&mut db, &plan).unwrap();
+    let picker = json!({"op":"bindPlans","id":"b","ids":["j"],"expected":{"j":{"name":"周报","delivery":"a"}}});
+    query(&mut db, &picker).unwrap();
+    assert!(query(&mut db, &picker).is_err());
+    db.execute("DELETE FROM library", []).unwrap();
+    plan["editing"] = true.into();
+    assert!(query(&mut db, &plan).is_err());
+    let jobs = query(&mut db, &json!({"op":"overview"})).unwrap();
+    assert_eq!(jobs["jobs"][0]["delivery"], "b");
+    assert_eq!(
+        query(&mut db, &json!({"op":"choices","q":"个人项目"})).unwrap()[0]["id"],
+        "a"
+    );
+    assert_eq!(
+        query(&mut db, &json!({"op":"chats","personal":true}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        query(&mut db, &json!({"op":"chats","q":"简报","personal":true})).unwrap()[0]["id"],
+        "a"
+    );
+    query(&mut db, &json!({"op":"deleteJob","id":"j"})).unwrap();
+    plan["docs"] = json!([]);
+    assert!(query(&mut db, &plan).is_err());
+}
+#[test]
+fn mixed_resume_skips_elapsed_once_without_replaying_old_runs() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch("INSERT INTO profiles VALUES('p','local','chat','http://localhost','llm',0);")
+        .unwrap();
+    for kind in ["once", "daily"] {
+        query(&mut db,&json!({"op":"job","id":kind,"name":kind,"profile":"p","prompt":"整理","repeat":kind,"at":now()+60000})).unwrap();
+    }
+    db.execute("UPDATE jobs SET enabled=0,at=?", [now() - 7200000])
+        .unwrap();
+    let resume = json!({"op":"jobBatch","mode":"resume","ids":["once","daily"]});
+    assert_eq!(query(&mut db, &resume).unwrap()["skipped"], json!(["once"]));
+    let jobs = query(&mut db, &json!({"op":"overview"})).unwrap();
+    assert_eq!(jobs["jobs"][0]["enabled"], 0);
+    assert_eq!(jobs["jobs"][1]["enabled"], 1);
+    assert!(jobs["jobs"][1]["at"].as_i64().unwrap() > now());
+    assert_eq!(query(&mut db, &json!({"op":"runs"})).unwrap(), json!([]));
+}
+#[test]
+fn removing_connection_invalidates_old_chat_selection() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        r#"INSERT INTO profiles VALUES('p','local','chat','http://localhost','llm',0);
+      INSERT INTO chats VALUES('c','old',1,0,'','p');
+      INSERT INTO chat_options VALUES('c','{"model":"old-model"}');
+      DELETE FROM profiles WHERE id='p';
+      INSERT INTO profiles VALUES('p','other','chat','http://localhost:1234','other',0);"#,
+    )
+    .unwrap();
+    let rows = query(&mut db, &json!({"op":"chat","id":"c"})).unwrap();
+    assert!(rows[0]["profile"].is_null() && rows[0]["fixedModel"].is_null());
+}
+
+#[test]
+fn removing_run_keeps_result_and_blocks_stale_deletions() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    setup(&db).unwrap();
+    db.execute_batch("INSERT INTO chats VALUES('c','chat',1,0,'','');
+    INSERT INTO messages(chat,user,body,created,model,state,notice,workflow) VALUES('c',0,'report',2,'model','running','定时投递 · 简报',5);
+    INSERT INTO runs(job,started,mid) VALUES('j',2,1);
+    INSERT INTO message_scope(mid,kind) VALUES(1,'run');").unwrap();
+    let args = json!({"op":"removeRun","id":"j","started":2,"mid":1,"run":1});
+    assert!(query(&mut db, &args).is_err());
+    db.execute_batch("UPDATE messages SET state='done'")
+        .unwrap();
+    query(&mut db, &args).unwrap();
+    setup(&db).unwrap();
+    assert_eq!(query(&mut db, &json!({"op":"runs"})).unwrap(), json!([]));
+    assert_eq!(query(&mut db, &json!({"op":"tasks"})).unwrap(), json!([]));
+    assert_eq!(
+        query(&mut db, &json!({"op":"artifacts"})).unwrap()[0]["preview"],
+        "report"
+    );
+    db.execute_batch("INSERT INTO runs(id,job,started,mid) VALUES(1,'j',3,1)")
+        .unwrap();
+    assert!(query(&mut db, &args).is_err());
 }

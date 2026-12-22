@@ -1,5 +1,17 @@
+import { scheduleDraft } from "./timing";
 import { Activity, track } from "./activity";
 import { Catalog } from "./control";
+import { AccountLogin } from "./AccountLogin";
+import {
+  connectionLabel,
+  fresh,
+  localService,
+  loginMethods,
+  loginNames,
+  providers,
+  serviceOf,
+  type Login,
+} from "./providers";
 import { toolLabels } from "./tools";
 import {
   Docs,
@@ -14,6 +26,9 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import { memo, useEffect, useState, type ReactNode } from "react";
 import {
   X,
+  KeyRound,
+  LogIn,
+  UserRound,
   Plus,
   Play,
   Trash2,
@@ -153,6 +168,167 @@ export type Shared = {
   open: (id: string) => void;
   tick: number;
 };
+function MemberConnection({
+  profile,
+  signIn,
+  manage,
+  choose,
+  close,
+  refresh,
+  remove,
+}: Pick<Shared, "close" | "refresh"> & {
+  profile?: Profile;
+  signIn: () => void;
+  manage: () => void;
+  choose: (id: string) => void;
+  remove: (p: Profile) => void;
+}) {
+  const [pending, wait] = useState(false);
+  const [status, setStatus] = useState<{ email: string; models: string[] }>();
+  const [error, fail] = useState("");
+  const [model, select] = useState(profile?.model || "");
+  async function check() {
+    if (!profile) return;
+    wait(true);
+    setStatus(undefined);
+    fail("");
+    try {
+      setStatus(
+        await api<{ email: string; models: string[] }>("checkMember", {
+          id: profile.id,
+        }),
+      );
+    } catch (e) {
+      fail(String(e));
+    } finally {
+      wait(false);
+    }
+  }
+  async function useMember() {
+    if (!profile) return;
+    wait(true);
+    try {
+      if (model !== profile.model) {
+        await api("saveProfile", {
+          ...profile,
+          model,
+          remember: !!profile.remember,
+        });
+        refresh();
+      }
+      choose(profile.id);
+      close();
+    } catch (e) {
+      fail(String(e));
+    } finally {
+      wait(false);
+    }
+  }
+  const missing = status && !status.models.includes(model);
+  return (
+    <section className="memberConnection" aria-label="ChatGPT 账号">
+      <div className="memberIntro">
+        <div className="memberIcon">
+          <UserRound />
+        </div>
+        <h3>{profile?.name || "登录 ChatGPT"}</h3>
+        <p>
+          {profile
+            ? "此连接使用 ChatGPT 额度，无需 API 密钥。"
+            : "在浏览器中完成授权，即可使用 ChatGPT 账号额度。无需填写 API 密钥或模型 ID。"}
+        </p>
+        {!profile && (
+          <button className="primary" onClick={signIn}>
+            <LogIn />
+            使用 ChatGPT 登录
+          </button>
+        )}
+      </div>
+      {!profile ? (
+        <div className="memberDetails">
+          <b>登录后自动选择可用模型</b>
+          <small>
+            登录由本机 Codex CLI
+            处理，账号独立保存。支持文字对话和单独搜索，绘图和实时语音需另配 API
+            服务。
+          </small>
+        </div>
+      ) : (
+        <>
+          <label>
+            会员模型
+            {status ? (
+              <select
+                aria-label="会员模型"
+                value={model}
+                onChange={(e) => select(e.target.value)}
+              >
+                {missing && (
+                  <option disabled value={model}>
+                    {model}（不可用）
+                  </option>
+                )}
+                {status.models.map((m) => (
+                  <option key={m}>{m}</option>
+                ))}
+              </select>
+            ) : (
+              <b>{model}</b>
+            )}
+          </label>
+          {status && (
+            <small role="status" className="feedback">
+              {missing ? "账号已登录，请选择可用模型" : "会员连接正常"} ·{" "}
+              {status.email} · {status.models.length} 个可用模型
+            </small>
+          )}
+          {error && (
+            <small role="alert" className="danger">
+              {error}
+            </small>
+          )}
+          <small>测试只核对账号和可用模型，不发送对话消息。</small>
+          <div className="bar">
+            <button
+              className="outline"
+              disabled={pending}
+              onClick={() => void check()}
+            >
+              {pending ? "处理中…" : "测试连接"}
+            </button>
+            <button disabled={pending} onClick={manage}>
+              余额与会员
+            </button>
+            <div className="grow" />
+            <button
+              disabled={pending || !!missing || !!error}
+              className="primary"
+              onClick={() => void useMember()}
+            >
+              <Check />
+              {model === profile.model ? "使用此连接" : "保存并使用"}
+            </button>
+          </div>
+          <div className="bar">
+            <button disabled={pending} onClick={signIn}>
+              <LogIn />
+              使用 ChatGPT 登录
+            </button>
+            <div className="grow" />
+            <button
+              className="danger"
+              disabled={pending}
+              onClick={() => remove(profile)}
+            >
+              <Trash2 />
+              移除连接
+            </button>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
 export function Settings({
   meta,
   refresh,
@@ -160,24 +336,45 @@ export function Settings({
   info,
   choose,
   manage,
-}: Shared & { manage: () => void; choose: (id: string) => void }) {
-  const fresh = (): Profile => ({
-    id: "",
-    name: presets[0][0],
-    protocol: "responses",
-    url: presets[0][2],
-    model: "",
-    remember: 0,
-  });
-  const [p, set] = useState<Profile>(meta.profiles[0] || fresh()),
-    [key, secret] = useState(""),
+  signIn,
+  active,
+}: Shared & {
+  active: string;
+  manage: (id?: string) => void;
+  choose: (id: string) => void;
+  signIn: (id: string) => void;
+}) {
+  const initial =
+    meta.profiles.find((x) => x.id === active) ?? fresh(providers[0]);
+  const [p, set] = useState(initial);
+  const provider = serviceOf(p);
+  const methods = loginMethods(provider);
+  const [login, selectLogin] = useState<Login | undefined>(
+    initial.member ? "chatgpt" : initial.id ? initial.access : methods[0],
+  );
+  const local = localService(provider);
+  const [key, secret] = useState(""),
     [clear, erase] = useState(false),
     [busy, wait] = useState(false);
-  const edit = (p: Profile) => {
-    set(p);
+  const edit = (next: Profile) => {
+    set(next);
+    selectLogin(
+      next.member
+        ? "chatgpt"
+        : next.id
+          ? next.access
+          : loginMethods(serviceOf(next))[0],
+    );
     secret("");
     erase(false);
   };
+  function changeMethod(method?: Login) {
+    if (p.id || login === method) return;
+    secret("");
+    erase(false);
+    selectLogin(method);
+  }
+  const add = () => edit(fresh(providers[0]));
   const save = async () => {
     wait(true);
     try {
@@ -195,6 +392,21 @@ export function Settings({
       wait(false);
     }
   };
+  async function remove(profile: Profile) {
+    if (
+      !(await confirm(
+        profile.member
+          ? "移除这个 ChatGPT 连接？需要注销独立账号时，请先在余额与会员中退出。"
+          : profile.access
+            ? "移除此连接及其在应用中保存的凭据？服务商端的授权仍需自行撤销。"
+            : "移除该连接和保存的密钥？",
+      ))
+    )
+      return;
+    await api("removeProfile", { id: profile.id });
+    refresh();
+    add();
+  }
   async function migrate() {
     wait(true);
     try {
@@ -219,7 +431,7 @@ export function Settings({
     <Modal title="模型中心" close={close} wide>
       <div className="settings">
         <aside>
-          <button className="outline full" onClick={() => edit(fresh())}>
+          <button className="outline full" disabled={busy} onClick={add}>
             <Plus />
             添加连接
           </button>
@@ -229,15 +441,17 @@ export function Settings({
               key={x.id}
               onClick={() => edit(x)}
             >
-              <Cpu />
+              {x.member || x.access ? <UserRound /> : <Cpu />}
               <span className="truncate">
                 {x.name}
-                <small>{x.model}</small>
+                <small>
+                  {connectionLabel(x)} · {x.model}
+                </small>
               </span>
             </button>
           ))}
           <div className="grow" />
-          <button className="full" onClick={manage}>
+          <button className="full" onClick={() => manage(p.id || undefined)}>
             余额与会员
           </button>
           <button onClick={migrate} disabled={busy} className="full">
@@ -283,148 +497,361 @@ export function Settings({
             补齐旧版成果
           </button>
         </aside>
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void save();
-          }}
-        >
-          {!p.id && (
+        <div className="modelConfig">
+          <div className="providerFields">
             <label>
-              服务商预设
+              模型服务商
               <select
-                value={presets.findIndex((t) => t[2] === p.url)}
-                onChange={(e) => {
-                  const [name, protocol, url] = presets[+e.target.value];
-                  edit({ ...fresh(), name, protocol, url });
-                }}
+                aria-label="模型服务商"
+                disabled={!!p.id || busy}
+                value={provider.id}
+                onChange={(e) =>
+                  edit(fresh(providers.find((x) => x.id === e.target.value)!))
+                }
               >
-                {presets.map(([n], i) => (
-                  <option value={i} key={n}>
-                    {n}
+                {providers.map((x) => (
+                  <option key={x.id} value={x.id}>
+                    {x.name}
                   </option>
                 ))}
-                <option value={-1} disabled>
-                  自定义连接
-                </option>
               </select>
             </label>
-          )}
-          <div className="two">
-            <label>
-              连接名称
-              <input
-                required
-                maxLength={120}
-                value={p.name}
-                onChange={(e) => set({ ...p, name: e.target.value })}
-              />
-            </label>
-            <label>
-              协议
-              <select
-                value={p.protocol}
-                disabled={!!p.id}
-                onChange={(e) => set({ ...p, protocol: e.target.value })}
-              >
-                <option value="chat">Chat Completions</option>
-                <option value="responses">OpenAI Responses</option>
-                <option value="claude">Claude Messages</option>
-                <option value="gemini">Gemini</option>
-              </select>
-            </label>
-          </div>
-          <label>
-            API 基础地址
-            <input
-              required
-              disabled={!!p.id}
-              value={p.url}
-              placeholder="https://…/v1"
-              onChange={(e) => {
-                set({ ...p, url: e.target.value });
-                secret("");
-              }}
-            />
-          </label>
-          <label>
-            模型 ID
-            <input
-              required
-              value={p.model}
-              placeholder="填写服务商提供的模型名称"
-              onChange={(e) => set({ ...p, model: e.target.value })}
-            />
-          </label>
-          <Catalog
-            p={p}
-            secret={key}
-            onSelect={(model) => set({ ...p, model })}
-          />
-          <label>
-            API 密钥
-            <input
-              type="password"
-              autoComplete="off"
-              value={key}
-              disabled={clear}
-              placeholder={p.id ? "留空沿用原密钥" : "本地模型可留空"}
-              onChange={(e) => secret(e.target.value)}
-            />
-          </label>
-          <div className="row">
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={!!p.remember}
-                disabled={clear}
-                onChange={(e) =>
-                  set({ ...p, remember: Number(e.target.checked) })
-                }
-              />
-              在系统凭据库记住密钥
-            </label>
-            {p.id && (
-              <label className="check">
-                <input
-                  type="checkbox"
-                  checked={clear}
-                  onChange={(e) => erase(e.target.checked)}
-                />
-                清除密钥
-              </label>
+            {!p.id && methods.length > 0 ? (
+              <div>
+                连接方式
+                <div
+                  className="connectionModes"
+                  role="group"
+                  aria-label="连接方式"
+                >
+                  <button
+                    aria-pressed={!!login}
+                    disabled={busy}
+                    onClick={() => changeMethod(login || methods[0])}
+                  >
+                    <UserRound />
+                    账号登录
+                  </button>
+                  <button
+                    aria-pressed={!login}
+                    disabled={busy}
+                    onClick={() => changeMethod()}
+                  >
+                    <KeyRound />
+                    API 密钥
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div>
+                连接方式
+                <div className="methodSummary">
+                  {login ? <UserRound /> : local ? <Cpu /> : <KeyRound />}
+                  {login
+                    ? loginNames[login] + " 账号"
+                    : local
+                      ? "本地服务 · 密钥可选"
+                      : provider.id === "custom"
+                        ? "自定义 API"
+                        : "API 密钥"}
+                </div>
+              </div>
             )}
           </div>
-          <small>
-            {p.id
-              ? "更换地址或协议请另建连接。"
-              : "仅将对话和本轮附件发送到选定的模型地址。"}{" "}
-            未勾选时，密钥仅本次运行有效。
-          </small>
-          <div className="bar">
-            {p.id && (
+          {p.id && (
+            <small className="connectionHint">
+              如需更换服务商或连接方式，请点击左侧「添加连接」。
+            </small>
+          )}
+          {!p.id && login && methods.length > 1 && (
+            <div className="accountSources" role="group" aria-label="授权来源">
+              <span>授权来源</span>
+              {methods.map((m) => (
+                <button
+                  key={m}
+                  aria-pressed={login === m}
+                  onClick={() => changeMethod(m)}
+                >
+                  {loginNames[m]}
+                </button>
+              ))}
+            </div>
+          )}
+          {login === "chatgpt" ? (
+            <MemberConnection
+              key={p.id || "new"}
+              profile={p.id ? p : undefined}
+              signIn={() => signIn(p.id)}
+              manage={() => manage(p.id || undefined)}
+              choose={choose}
+              close={close}
+              refresh={refresh}
+              remove={remove}
+            />
+          ) : login ? (
+            <AccountLogin
+              key={[provider.id, login, p.id].join("/")}
+              profile={p.id ? p : undefined}
+              provider={provider}
+              source={login}
+              remove={remove}
+              onSaved={(id) => {
+                choose(id);
+                refresh();
+                close();
+                info("已连接 " + loginNames[login]);
+              }}
+            />
+          ) : (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void save();
+              }}
+            >
+              <div className="two">
+                <label>
+                  连接名称
+                  <input
+                    required
+                    maxLength={120}
+                    value={p.name}
+                    onChange={(e) => set({ ...p, name: e.target.value })}
+                  />
+                </label>
+                <label>
+                  协议
+                  <select
+                    value={p.protocol}
+                    disabled={!!p.id}
+                    onChange={(e) => {
+                      secret("");
+                      set({ ...p, envKey: 0, protocol: e.target.value });
+                    }}
+                  >
+                    <option value="chat">Chat Completions</option>
+                    <option value="responses">OpenAI Responses</option>
+                    <option value="claude">Claude Messages</option>
+                    <option value="gemini">Gemini</option>
+                  </select>
+                </label>
+              </div>
+              <label>
+                API 基础地址
+                <input
+                  required
+                  disabled={!!p.id}
+                  value={p.url}
+                  placeholder="https://…/v1"
+                  onBlur={() => {
+                    if (!p.id)
+                      set((old) => ({
+                        ...old,
+                        url: old.url
+                          .trim()
+                          .replace(
+                            /\/(?:chat\/completions|responses|messages)\/?$/,
+                            "",
+                          ),
+                      }));
+                  }}
+                  onChange={(e) => {
+                    set({ ...p, envKey: 0, url: e.target.value });
+                    secret("");
+                  }}
+                />
+              </label>
+              <label>
+                模型 ID
+                <input
+                  required
+                  value={p.model}
+                  placeholder="填写服务商提供的模型名称"
+                  onChange={(e) => set({ ...p, model: e.target.value })}
+                />
+              </label>
+              {["chat", "responses"].includes(p.protocol) && (
+                <>
+                  <div className="two">
+                    <label>
+                      服务速度
+                      <select
+                        value={p.serviceTier || ""}
+                        onChange={(e) =>
+                          set({ ...p, serviceTier: e.target.value })
+                        }
+                      >
+                        <option value="">服务默认</option>
+                        {["default", "auto", "priority", "flex"].map((t) => (
+                          <option key={t}>{t}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      思考强度
+                      <select
+                        value={p.reasoningEffort || ""}
+                        onChange={(e) =>
+                          set({ ...p, reasoningEffort: e.target.value })
+                        }
+                      >
+                        <option value="">模型默认</option>
+                        {[
+                          "disabled",
+                          "enabled",
+                          "low",
+                          "medium",
+                          "high",
+                          "xhigh",
+                          "max",
+                        ].map((t) => (
+                          <option key={t}>{t}</option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  {p.protocol === "chat" && (
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={
+                          !!p.requestStreamUsage || p.url === presets[0][2]
+                        }
+                        disabled={p.url === presets[0][2]}
+                        onChange={(e) =>
+                          set({ ...p, requestStreamUsage: +e.target.checked })
+                        }
+                      />
+                      请求返回流式用量
+                    </label>
+                  )}
+                  <small>
+                    请按模型支持的选项设置，部分网关不支持额外参数。
+                  </small>
+                </>
+              )}
+              <Catalog
+                key={[p.id, p.url, p.protocol].join("/")}
+                p={p}
+                secret={key}
+                onSelect={(model) => set({ ...p, model })}
+              />
+              <label>
+                API 密钥
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={key}
+                  disabled={clear}
+                  placeholder={
+                    p.id
+                      ? "留空沿用原密钥"
+                      : local || provider.id === "custom"
+                        ? "无需认证时可留空"
+                        : "填写服务商提供的 API 密钥"
+                  }
+                  onChange={(e) => secret(e.target.value)}
+                />
+              </label>
+              <div className="row">
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={!!p.remember}
+                    disabled={clear}
+                    onChange={(e) =>
+                      set({ ...p, remember: Number(e.target.checked) })
+                    }
+                  />
+                  在系统凭据库记住密钥
+                </label>
+                {p.id && (
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={clear}
+                      onChange={(e) => erase(e.target.checked)}
+                    />
+                    清除密钥
+                  </label>
+                )}
+              </div>
+              {presets.slice(0, 14).some((x) => x[2] === p.url) && (
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={!!p.envKey}
+                    onChange={(e) => set({ ...p, envKey: +e.target.checked })}
+                  />
+                  无密钥时读取官方服务的环境变量
+                </label>
+              )}
               <button
                 type="button"
-                className="danger"
+                disabled={busy || !p.model}
                 onClick={async () => {
-                  if (await confirm("移除该连接和保存的密钥？")) {
-                    await api("removeProfile", { id: p.id });
-                    refresh();
-                    edit(fresh());
+                  if (
+                    !p.id &&
+                    p.url === presets[0][2] &&
+                    !key.trim() &&
+                    !p.envKey
+                  ) {
+                    info(
+                      "尚未填写 API 密钥。使用会员额度请切换到「账号登录」。",
+                    );
+                    return;
+                  }
+                  if (
+                    !(await confirm(
+                      "向 " +
+                        p.url +
+                        " 的 " +
+                        p.model +
+                        " 发送一条 API 测试消息？可能产生费用。",
+                    ))
+                  )
+                    return;
+                  wait(true);
+                  try {
+                    info(
+                      "API 测试回复 · " +
+                        (await api<string>("testModel", { ...p, key, clear })),
+                    );
+                  } catch (e) {
+                    info(String(e));
+                  } finally {
+                    wait(false);
                   }
                 }}
               >
-                <Trash2 />
-                移除连接
+                {local ? "测试本地连接" : "测试 API 连接"}
               </button>
-            )}
-            <div className="grow" />
-            <button disabled={busy} className="primary" type="submit">
-              <Check />
-              保存并使用
-            </button>
-          </div>
-        </form>
+              <small>
+                {p.id
+                  ? "更换地址或协议请另建连接。"
+                  : "仅将对话和本轮附件发送到选定的模型地址。"}{" "}
+                未勾选时，密钥仅本次运行有效。
+              </small>
+              <div className="bar">
+                {p.id && (
+                  <button
+                    type="button"
+                    className="danger"
+                    onClick={() => void remove(p)}
+                  >
+                    <Trash2 />
+                    移除连接
+                  </button>
+                )}
+                <div className="grow" />
+                <button disabled={busy} className="primary" type="submit">
+                  <Check />
+                  保存并使用
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
       </div>
     </Modal>
   );
@@ -507,6 +934,7 @@ export function ChatEdit({
   close,
   removed,
 }: Shared & { chat: Chat; removed: () => void }) {
+  const [fixed, model] = useState(chat.fixedModel || "");
   const [name, set] = useState(chat.title),
     [folder, move] = useState(chat.folder || ""),
     [secondary, group] = useState(chat.secondary || "");
@@ -515,6 +943,12 @@ export function ChatEdit({
       <form
         onSubmit={async (e) => {
           e.preventDefault();
+          if (fixed !== (chat.fixedModel || ""))
+            await api(fixed.trim() ? "setSelection" : "clearSelection", {
+              id: chat.id,
+              profile: chat.profile,
+              model: fixed.trim(),
+            });
           await api("rename", { id: chat.id, name });
           await api("move", {
             id: chat.id,
@@ -538,6 +972,18 @@ export function ChatEdit({
             onChange={(e) => set(e.target.value)}
           />
         </label>
+        {chat.profile && (
+          <label>
+            此会话使用的模型 ID
+            <input
+              value={fixed}
+              placeholder={
+                meta.profiles.find((p) => p.id === chat.profile)?.model
+              }
+              onChange={(e) => model(e.target.value)}
+            />
+          </label>
+        )}
         <label>
           所属项目或分组
           <select value={folder} onChange={(e) => move(e.target.value)}>
@@ -789,6 +1235,7 @@ export function Tasks({
       q,
       id,
       kind,
+      paused: meta.paused,
       category,
       project,
       trash,
@@ -806,7 +1253,9 @@ export function Tasks({
         <input
           value={q}
           onChange={(e) => search(e.target.value)}
-          placeholder="搜索会话、模型或成果名称"
+          placeholder={
+            artifacts ? "搜索会话、模型或成果名称" : "搜索任务、模型或文件名"
+          }
         />
         <select value={kind} onChange={(e) => type(e.target.value)}>
           <option value="">所有类型</option>
@@ -814,11 +1263,13 @@ export function Tasks({
             <>
               <option value="favorites">我的收藏</option>
               <option value="snippet">代码片段</option>
+              <option value="analysisFile">分析文件</option>
             </>
           ) : (
             <>
               <option value="special">隐藏普通对话</option>
               <option value="scheduled">定时任务</option>
+              <option value="files">含文件</option>
             </>
           )}
           <option value="docs">文档</option>
@@ -850,6 +1301,17 @@ export function Tasks({
           </button>
         )}
         <div className="grow" />
+        {!artifacts && (q || id || kind) && (
+          <button
+            onClick={() => {
+              search("");
+              type("");
+              filter("");
+            }}
+          >
+            重置筛选
+          </button>
+        )}
         {!artifacts && (
           <select value={id} onChange={(e) => filter(e.target.value)}>
             <option value="">全部状态</option>
@@ -954,16 +1416,26 @@ export function Tasks({
           </div>
           <button
             className="taskbody"
+            disabled={!t.chat}
             onClick={() => (artifacts ? show(t.id) : open(t.chat))}
           >
             <b>{t.title}</b>
-            <span>{t.preview || t.notice || "正在等待回复…"}</span>
+            <span>
+              {(t.run && t.state !== "done" && t.notice) ||
+                t.preview ||
+                t.notice ||
+                "正在等待回复…"}
+            </span>
+            {t.fileNames && <small>{t.fileNames}</small>}
             <small>
               {when(t.created)} · {t.category ? t.category + " · " : ""}
+              {t.run ? "定时任务 · " : ""}
               {t.tool
                 ? t.tool === "snippet"
                   ? "代码片段"
-                  : toolLabels[t.tool]
+                  : t.tool === "analysisFile"
+                    ? "分析文件"
+                    : toolLabels[t.tool]
                 : t.workflow == null
                   ? "对话"
                   : workflows[t.workflow]}{" "}
@@ -987,39 +1459,87 @@ export function Tasks({
                 onClick={() =>
                   api(meta.paused.includes(t.chat) ? "resume" : "pause", {
                     id: t.chat,
+                    mid: t.id,
                   })
                 }
               >
                 {meta.paused.includes(t.chat) ? "继续" : "暂停"}
               </button>
-              <button onClick={() => api("stop", { id: t.chat })}>停止</button>
+              <button onClick={() => api("stop", { id: t.chat, mid: t.id })}>
+                停止
+              </button>
             </>
           )}
-          {!artifacts && (t.state === "failed" || t.state === "stopped") && (
-            <button
-              onClick={async () => {
-                if (t.job) {
-                  if (await confirm("使用当前计划重新执行一次？"))
-                    open(
-                      (await api<{ id: string }>("runJob", { id: t.job })).id,
-                    );
-                  return;
-                }
-                if (t.tool) {
-                  open(t.chat);
-                  info("请在原会话重新选择工具并核对附件");
-                  return;
-                }
-                if (await confirm("使用当前会话模型重试原请求，包括附件？")) {
-                  await api("retry", { mid: t.id });
-                  open(t.chat);
-                }
-              }}
-            >
-              重试
-            </button>
-          )}
-          <button title="打开会话" onClick={() => open(t.chat)}>
+          {!artifacts &&
+            !!t.latest &&
+            meta.jobs
+              .filter((j) => j.id === t.job)
+              .map((j) => (
+                <button
+                  key={j.id}
+                  disabled={
+                    !!j.locked ||
+                    (!j.enabled && j.repeat === "once" && j.at <= Date.now())
+                  }
+                  onClick={async () => {
+                    if (
+                      !j.enabled &&
+                      !(await confirm(
+                        "启用计划后仅执行未来的任务，可能产生费用。继续？",
+                      ))
+                    )
+                      return;
+                    await api("toggleJob", {
+                      id: j.id,
+                      expected: j.enabled,
+                      run: t.run,
+                    });
+                    refresh();
+                  }}
+                >
+                  {j.enabled ? "暂停计划" : "启用计划"}
+                </button>
+              ))}
+          {!artifacts &&
+            t.workflow != null &&
+            t.chat &&
+            (t.state === "done" || t.state === "partial") && (
+              <button onClick={() => show(t.id)}>查看成果</button>
+            )}
+          {!artifacts &&
+            t.tool !== "code" &&
+            (!t.run || meta.jobs.some((j) => j.id === t.job && !j.locked)) &&
+            (t.state === "failed" ||
+              t.state === "stopped" ||
+              t.state === "skipped") && (
+              <button
+                onClick={async () => {
+                  if (t.job) {
+                    if (await confirm("使用当前计划重新执行一次？"))
+                      open(
+                        (await api<{ id: string }>("runJob", { id: t.job })).id,
+                      );
+                    return;
+                  }
+                  if (t.tool) {
+                    open(t.chat);
+                    info("请在原会话重新选择工具并核对附件");
+                    return;
+                  }
+                  if (await confirm("使用当前会话模型重试原请求，包括附件？")) {
+                    await api("retry", { mid: t.id });
+                    open(t.chat);
+                  }
+                }}
+              >
+                重试
+              </button>
+            )}
+          <button
+            disabled={!t.chat}
+            title="打开会话"
+            onClick={() => open(t.chat)}
+          >
             <ArrowUpRight />
           </button>
         </div>
@@ -1037,6 +1557,7 @@ export function Result({
   close,
   open,
 }: Shared & { mid: number }) {
+  const [fileVersions, showFiles] = useState<Revision[]>([]);
   const [request, ask] = useState(""),
     [expanded, expand] = useState(false),
     [ai, modify] = useState(false);
@@ -1053,6 +1574,8 @@ export function Result({
       api<Revision[]>("versions", { mid }),
     ]).then(([[v], items]) => {
       set(v);
+      if (v?.tool === "analysisFile")
+        void api<Revision[]>("fileVersions", { mid }).then(showFiles);
       history(items);
       select(0);
       if (v)
@@ -1072,6 +1595,69 @@ export function Result({
       .replace(/^#+\s*/, "")
       .slice(0, 45) ||
     "工作文档";
+  if (msg.tool === "analysisFile" && msg.original) {
+    const name = msg.original,
+      suffix = name.split(".").pop()!.toLowerCase();
+    return (
+      <Modal title={title} close={close} wide>
+        <div className="bar wrap">
+          <label>
+            导入同格式新版本
+            <input
+              type="file"
+              accept={"." + suffix}
+              onChange={async (e) => {
+                const f = e.target.files?.[0];
+                if (!f) return;
+                if (
+                  f.name.split(".").pop()?.toLowerCase() !== suffix ||
+                  f.size > 32 * 1024 * 1024
+                )
+                  throw Error("请选同格式且不超过 32 MB 的文件");
+                await api("replaceFile", {
+                  mid,
+                  name,
+                  encoded: await (
+                    await import("./export")
+                  ).base64(new Uint8Array(await f.arrayBuffer())),
+                });
+                refresh();
+              }}
+            />
+          </label>
+          <select
+            value=""
+            onChange={async (e) => {
+              const revision = +e.target.value;
+              if (revision && (await confirm("将此版本恢复为新的当前版本？"))) {
+                await api("restoreFile", { mid, revision });
+                refresh();
+              }
+            }}
+          >
+            <option value="">版本 {fileVersions.length} · 恢复旧版</option>
+            {fileVersions.slice(1).map((v) => (
+              <option key={v.revision} value={v.revision}>
+                版本 {v.revision} · {when(v.created)}
+              </option>
+            ))}
+          </select>
+          <button onClick={() => api("bookmark", { mid }).then(refresh)}>
+            {msg.favorite ? "取消收藏" : "收藏"}
+          </button>
+          <button onClick={() => save()}>导出原件</button>
+        </div>
+        <div className="preview">
+          <ResultPreview
+            key={fileVersions.length}
+            msg={msg}
+            body={body}
+            ext="original"
+          />
+        </div>
+      </Modal>
+    );
+  }
   if (msg.tool === "snippet") {
     const perform = async (fn: () => Promise<void>) => {
       wait(true);
@@ -1128,9 +1714,66 @@ export function Result({
             导出 TXT
           </button>
         </div>
-        <pre className="snippetText">
-          <code>{body}</code>
-        </pre>
+        <div className="bar">
+          {!!versions.length && (
+            <select
+              value={index}
+              disabled={edit}
+              onChange={(e) => select(+e.target.value)}
+            >
+              {versions.map((v, i) => (
+                <option key={v.revision} value={i}>
+                  版本 {v.revision} · {when(v.created)}
+                </option>
+              ))}
+            </select>
+          )}
+          {index > 0 && !edit && (
+            <button
+              onClick={() =>
+                perform(async () => {
+                  await api("revise", { mid, body });
+                  refresh();
+                })
+              }
+            >
+              恢复此版本
+            </button>
+          )}
+          <button
+            onClick={() => {
+              write(body);
+              editing(!edit);
+            }}
+          >
+            {edit ? "取消" : "编辑片段"}
+          </button>
+          {edit && (
+            <button
+              disabled={busy}
+              onClick={() =>
+                perform(async () => {
+                  await api("revise", { mid, body: draft });
+                  editing(false);
+                  refresh();
+                })
+              }
+            >
+              保存新版本
+            </button>
+          )}
+        </div>
+        {edit ? (
+          <textarea
+            rows={18}
+            value={draft}
+            onChange={(e) => write(e.target.value)}
+          />
+        ) : (
+          <pre className="snippetText">
+            <code>{body}</code>
+          </pre>
+        )}
       </Modal>
     );
   }
@@ -1382,6 +2025,20 @@ export function Jobs({
       enabled: 1,
     });
   };
+  const [query, search] = useState(""),
+    [status, filter] = useState("");
+  const [timing, clarify] = useState("");
+  const state = (t: Job) =>
+    t.enabled
+      ? "已启用"
+      : !t.at || (t.repeat === "once" && t.at <= Date.now())
+        ? "已结束"
+        : "已暂停";
+  const shown = meta.jobs.filter(
+    (t) =>
+      (!status || state(t) === status) &&
+      t.name.toLowerCase().includes(query.trim().toLowerCase()),
+  );
   const j = editing;
   return (
     <div className="page">
@@ -1402,8 +2059,35 @@ export function Jobs({
           {batch ? "完成" : "批量管理"}
         </button>
       </div>
+      <div className="toolbar">
+        <input
+          placeholder="搜索计划名称"
+          value={query}
+          onChange={(e) => search(e.target.value)}
+        />
+        {["", "已启用", "已暂停", "已结束"].map((s) => (
+          <button
+            key={s}
+            aria-pressed={status === s}
+            className={status === s ? "primary" : ""}
+            onClick={() => {
+              filter(s);
+              pick([]);
+            }}
+          >
+            {s || "全部"} (
+            {meta.jobs.filter((t) => !s || state(t) === s).length})
+          </button>
+        ))}
+      </div>
       {history && (
-        <Runs meta={meta} tick={tick} close={() => runs(false)} open={open} />
+        <Runs
+          refresh={refresh}
+          meta={meta}
+          tick={tick}
+          close={() => runs(false)}
+          open={open}
+        />
       )}
       {batch && (
         <PlanBatch
@@ -1420,7 +2104,7 @@ export function Jobs({
           icon={<Play />}
         />
       )}
-      {meta.jobs.map((t) => (
+      {shown.map((t) => (
         <div className="task" key={t.id}>
           {batch && (
             <input
@@ -1442,18 +2126,15 @@ export function Jobs({
               {t.repeat === "interval"
                 ? "每 " + t.minutes + " 分钟"
                 : repeats[t.repeat]}{" "}
-              · {when(t.at)} ·{" "}
-              {t.enabled
-                ? "已启用"
-                : t.at <= Date.now()
-                  ? "待重新设置"
-                  : "已暂停"}
+              · {t.at ? when(t.at) : "无下次执行时间"} · {state(t)}{" "}
+              {t.locked ? " · 需确认模型" : ""}
             </small>
           </button>
           {t.last_chat && (
             <button onClick={() => open(t.last_chat)}>上次结果</button>
           )}
           <button
+            disabled={!!t.locked}
             title="立即运行"
             onClick={async () => {
               if (
@@ -1469,7 +2150,7 @@ export function Jobs({
           >
             <Play />
           </button>
-          {t.at > Date.now() && (
+          {state(t) !== "已结束" && !t.locked && (
             <button
               title={t.enabled ? "暂停" : "恢复"}
               onClick={async () => {
@@ -1518,7 +2199,7 @@ export function Jobs({
             }}
             onSubmit={async (e) => {
               e.preventDefault();
-              await api("job", j);
+              await api("job", { ...j, editing: !!j.id });
               if (fromChat) {
                 saved();
                 from(false);
@@ -1549,7 +2230,9 @@ export function Jobs({
                 模型连接
                 <select
                   value={j.profile}
-                  onChange={(e) => edit({ ...j, profile: e.target.value })}
+                  onChange={(e) =>
+                    edit({ ...j, profile: e.target.value, fixedModel: "" })
+                  }
                 >
                   {!meta.profiles.some((p) => p.id === j.profile) && (
                     <option value="">请选择有效连接</option>
@@ -1607,7 +2290,100 @@ export function Jobs({
                 </select>
               </label>
             </div>
+            {!j.at && (
+              <label>
+                希望什么时候执行？
+                <div className="bar">
+                  <input
+                    placeholder="明晚八点、每周一上午九点或每隔五分钟"
+                    value={timing}
+                    onChange={(e) => clarify(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const { at, repeat, minutes } = scheduleDraft(
+                        { body: timing, files: [], images: [], workflow: null },
+                        j.profile,
+                        j.delivery || "",
+                      );
+                      if (!at)
+                        return info(
+                          "请补充有效的未来时间，或直接选择首次执行日期",
+                        );
+                      edit({ ...j, at, repeat, minutes });
+                      clarify("");
+                    }}
+                  >
+                    填入时间
+                  </button>
+                </div>
+              </label>
+            )}
+            {!!j.locked && (
+              <small role="alert">
+                旧计划未能核实执行地址，请核对模型和搜索服务后再启用。
+              </small>
+            )}
+            <div className="two">
+              <label>
+                关联项目
+                <select
+                  value={j.project || ""}
+                  onChange={(e) => edit({ ...j, project: e.target.value })}
+                >
+                  <option value="">无</option>
+                  {meta.folders
+                    .filter((f) => f.kind === "project")
+                    .map((f) => (
+                      <option key={f.id} value={f.id}>
+                        {f.name}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <label>
+                固定模型 ID
+                <input
+                  value={j.fixedModel || ""}
+                  placeholder={
+                    meta.profiles.find((p) => p.id === j.profile)?.model
+                  }
+                  onChange={(e) => edit({ ...j, fixedModel: e.target.value })}
+                />
+              </label>
+            </div>
             <Dest j={j} edit={edit} />
+            {j.tool === "search" && (
+              <div className="two">
+                <label>
+                  搜索连接
+                  <select
+                    value={j.service || ""}
+                    onChange={(e) =>
+                      edit({ ...j, service: e.target.value, service_model: "" })
+                    }
+                  >
+                    <option value="">保存时采用工具设置</option>
+                    {meta.profiles.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  搜索模型 ID
+                  <input
+                    value={j.service_model || ""}
+                    placeholder="使用连接默认值"
+                    onChange={(e) =>
+                      edit({ ...j, service_model: e.target.value })
+                    }
+                  />
+                </label>
+              </div>
+            )}
             <small>
               保存后将自动向绑定模型发送任务，可能产生 API
               费用。每次使用独立会话。

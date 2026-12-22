@@ -1,3 +1,5 @@
+import { followup } from "./actions";
+import { connectionLabel } from "./providers";
 import { BindJobs, scheduleDraft, scheduleIntent } from "./schedule";
 import {
   CodePicker,
@@ -7,10 +9,11 @@ import {
   ToolSelect,
   Slash,
   prepare,
-  reviews,
+  finishReview,
+  registerReview,
   toolLabels,
 } from "./tools";
-import { Control, useBudget } from "./control";
+import { Control, useBudget, QuotaRing } from "./control";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -97,21 +100,84 @@ type Pop =
   | "code"
   | "voice"
   | "membership"
-  | { plans: "list" | "bind" | "remove" }
+  | { plans: "list" | "bind" | "remove"; previous?: string }
   | { folder: Folder }
   | { chat: Chat }
   | { mid: number }
   | { pictures: Picture[]; files: Attachment[] }
   | null;
 type Change = { id: string; mid: number; finished?: boolean };
+function FolderChats({
+  folder,
+  tick,
+  open,
+  manage,
+  active,
+}: {
+  folder: string;
+  tick: number;
+  open: (chat: Chat) => void;
+  manage: (chat: Chat) => void;
+  active: Chat | null;
+}) {
+  const [all, expand] = useState(false);
+  const {
+    rows,
+    more: hasMore,
+    load,
+  } = useRows<Chat>("chats", { id: folder }, tick);
+  const first = [
+    ...rows.filter((c) => c.pinned),
+    ...rows.filter((c) => !c.pinned).slice(0, 5),
+  ];
+  const entries = all ? [...rows] : first;
+  if (
+    active &&
+    (active.folder === folder || active.secondary === folder) &&
+    !entries.some((c) => c.id === active.id)
+  )
+    entries.push(active);
+  return (
+    <div style={{ paddingLeft: 18 }}>
+      {entries.map((c) => (
+        <div
+          key={c.id}
+          className={"entry " + (active?.id === c.id ? "active" : "")}
+        >
+          <button className="grow" title={c.title} onClick={() => open(c)}>
+            {c.pinned ? <Pin /> : <MessageSquare />}
+            <span>{c.title}</span>
+          </button>
+          <button onClick={() => manage(c)} title="管理会话">
+            <MoreHorizontal />
+          </button>
+        </div>
+      ))}
+      {!entries.length && <small className="hint">暂无会话</small>}
+      {all && hasMore && <button onClick={load}>加载更多会话</button>}
+      {(all || hasMore || rows.length > first.length) && (
+        <button onClick={() => expand(!all)}>
+          {all ? "收起会话" : "查看全部会话"}
+        </button>
+      )}
+    </div>
+  );
+}
 function App() {
+  const [expanded, expandFolder] = useState<string[]>(() => {
+    try {
+      return JSON.parse(localStorage.expandedFolders || "[]");
+    } catch {
+      return [];
+    }
+  });
+
   const [quick, plan] = useState<ReturnType<typeof scheduleDraft> | null>(null);
   const [page, go] = useState(0),
     [meta, metaSet] = useState(init),
     [tick, update] = useState(0);
   const [chat, current] = useState<Chat | null>(null),
-    [folder, group] = useState(""),
-    [filter, filterBy] = useState("");
+    [folder, group] = useState("");
   const [messages, loadMessages] = useState<Msg[]>([]),
     [hasOld, older] = useState(false),
     [first, setFirst] = useState(1000000);
@@ -134,7 +200,14 @@ function App() {
 
   const id = chat?.id || "",
     target = chat ? chat.folder : folder;
-  const profile = meta.profiles.find((p) => p.id === model);
+  const baseProfile = meta.profiles.find((p) => p.id === model);
+  const profile = React.useMemo(
+    () =>
+      baseProfile && chat?.profile === model && chat.fixedModel
+        ? { ...baseProfile, model: chat.fixedModel }
+        : baseProfile,
+    [baseProfile, model, chat?.profile, chat?.fixedModel],
+  );
   const budget = useBudget(tick, profile);
   function selectTool(tool: string) {
     if (tool === "settings") return show("control");
@@ -152,19 +225,68 @@ function App() {
     }));
     focus.current?.focus();
   }
-  const busy = messages.at(-1)?.state === "running";
+  const generating = messages.find((m) => m.state === "running");
+  const busy = !!generating;
   const paused = meta.paused.includes(id);
   const activeFolder = meta.folders.find((f) => f.id === target);
-  const { rows, more, load } = useRows<Chat>("chats", { q, id: filter }, tick);
+  const { rows, more, load } = useRows<Chat>(
+    "chats",
+    { q, personal: !q.trim() },
+    tick,
+  );
   const refresh = useCallback(() => update((v) => v + 1), []);
   const info = useCallback((s: string) => notice(s), []);
+  const [membershipId, targetMember] = useState("");
+  const [loginError, failLogin] = useState("");
+  const [connecting, setConnecting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   function close() {
+    if (loginError) {
+      failLogin("");
+      return;
+    }
+    if (connecting) {
+      if (!cancelling) {
+        setCancelling(true);
+        void api("cancelChatGPT").catch((e) => {
+          setCancelling(false);
+          info(String(e));
+        });
+      }
+      return;
+    }
     show(null);
+  }
+  const loginTarget = useRef("");
+  async function signIn(id = loginTarget.current) {
+    loginTarget.current = id;
+    if (connecting) return;
+    failLogin("");
+    setCancelling(false);
+    setConnecting(true);
+    try {
+      const result = await api<{ id: string; model: string }>("signInChatGPT", {
+        id,
+      });
+      choose(result.id);
+      refresh();
+      show(null);
+      info("已连接 ChatGPT · " + result.model + "，使用会员额度");
+      requestAnimationFrame(() => focus.current?.focus());
+    } catch (e) {
+      if (String(e) !== "已取消 ChatGPT 登录") failLogin(String(e));
+    } finally {
+      setConnecting(false);
+      setCancelling(false);
+    }
   }
   useEffect(() => {
     document.documentElement.dataset.mode = dark ? "dark" : "light";
     localStorage.dark = String(dark);
   }, [dark]);
+  useEffect(() => {
+    localStorage.expandedFolders = JSON.stringify(expanded);
+  }, [expanded]);
   useEffect(() => {
     if (model) localStorage.model = model;
   }, [model]);
@@ -181,7 +303,6 @@ function App() {
       choose((v: string) =>
         m.profiles.some((p) => p.id === v) ? v : m.profiles[0]?.id || "",
       );
-      if (filter && !m.folders.find((f) => f.id === filter)) filterBy("");
       if (folder && !m.folders.find((f) => f.id === folder)) group("");
     });
     if (id)
@@ -196,10 +317,10 @@ function App() {
     const seq = ++rev.current;
     const r = await api<Msg[]>("messages", { id: key });
     if (seq !== rev.current || key !== idRef.current) return;
-    if (r.at(-1)?.state === "running") {
-      const m = r.at(-1)!;
-      m.body = stream.current.get(m.id) || "";
-    }
+    for (const m of r)
+      if (m.state === "running") {
+        m.body = stream.current.get(m.id) || "";
+      }
     loadMessages((prev) =>
       prev.length > 40 && r.length
         ? [...prev.filter((m) => m.id < r[0].id), ...r]
@@ -208,9 +329,18 @@ function App() {
     older((old) => r.length === 40 || old);
   }, []);
   useEffect(() => {
+    const archive = () =>
+      import("./export").then((m) => m.originals(refresh, info));
+    void archive();
     const events = [
       listen<Change>("changed", ({ payload: p }) => {
-        if (p.finished) stream.current.delete(p.mid);
+        if (p.finished) {
+          stream.current.delete(p.mid);
+          if (p.mid) {
+            void archive();
+            void finishReview(p.mid, refresh);
+          }
+        }
         if (idRef.current === p.id) void reload(p.id);
         refresh();
       }),
@@ -219,19 +349,27 @@ function App() {
         stream.current.set(p.mid, value);
         if (p.id === idRef.current)
           loadMessages((prev) =>
-            prev.at(-1)?.id === p.mid
-              ? [...prev.slice(0, -1), { ...prev.at(-1)!, body: value }]
-              : prev,
+            prev.map((m) =>
+              m.id === p.mid && m.state === "running"
+                ? { ...m, body: value }
+                : m,
+            ),
           );
       }),
       listen<string>("workspace-error", ({ payload }) => info(payload)),
     ];
+    const savedFile = () => {
+      refresh();
+      info("已保存到成果库，可按分析文件筛选");
+    };
+    window.addEventListener("analysis-saved", savedFile);
     const fail = (e: PromiseRejectionEvent) => {
       e.preventDefault();
       info(String(e.reason));
     };
     window.addEventListener("unhandledrejection", fail);
     return () => {
+      window.removeEventListener("analysis-saved", savedFile);
       events.forEach((v) => void v.then((f) => f()));
       window.removeEventListener("unhandledrejection", fail);
     };
@@ -255,6 +393,8 @@ function App() {
     rev.current++;
     current(c);
     group(c?.folder || f);
+    if (c?.folder || f)
+      expandFolder((old) => [...new Set([...old, c?.folder || f])]);
     loadMessages([]);
     setFirst(1000000);
     older(false);
@@ -280,11 +420,11 @@ function App() {
   useEffect(() => {
     function keys(e: KeyboardEvent) {
       if (e.key === "Escape") {
-        if (pop) close();
+        if (pop || connecting || loginError) close();
         else if (q) search("");
         return;
       }
-      if (pop || !(e.ctrlKey || e.metaKey)) return;
+      if (pop || connecting || loginError || !(e.ctrlKey || e.metaKey)) return;
       switch (e.key.toLowerCase()) {
         case "k":
           toggle(false);
@@ -324,16 +464,41 @@ function App() {
     if (sending || busy) return;
     const intent =
       !draft.tool || draft.tool === "search"
-        ? scheduleIntent(draft.body)
+        ? scheduleIntent(draft.body, meta.jobs)
         : null;
+    if (
+      intent &&
+      intent !== "new" &&
+      (draft.images.length || draft.files.length)
+    )
+      return info("管理计划无需附件，请先移除附件。草稿已保留。");
     if (intent && intent !== "new") {
       show({ plans: intent });
       return;
     }
     if (intent === "new" && profile) {
-      if (draft.images.length || draft.files.length)
-        info("定时任务需在编辑器中重新选择资料库文件，本轮临时附件不会发送");
-      plan(scheduleDraft(draft, profile.id, id));
+      if (draft.images.length || draft.files.some((f) => !f.id))
+        return info(
+          "定时任务只支持资料库引用。请先移除截图、图片或临时附件，文档可导入资料库后重新引用。草稿已保留。",
+        );
+      if (
+        chat &&
+        chat.profile !== profile.id &&
+        !(await confirm(
+          "当前会话的连接与所选模型不同。将任务交给 " +
+            profile.url +
+            "（" +
+            profile.model +
+            "）执行？",
+        ))
+      )
+        return;
+      plan({
+        ...scheduleDraft(draft, profile.id, id),
+        originChat: id,
+        fixedModel: profile.model,
+        project: activeFolder?.kind === "project" ? activeFolder.id : "",
+      });
       go(4);
       return;
     }
@@ -359,15 +524,53 @@ function App() {
     }
     sendLock(true);
     try {
-      const ready = await prepare(draft, profile, meta.profiles, activeFolder);
-      if (!ready || idRef.current !== id) return;
+      let nextDraft: Draft = draft;
+      const last = messages.at(-1);
+      if (
+        !draft.tool &&
+        last?.tool === "code" &&
+        activeFolder?.root &&
+        followup(draft.body)
+      ) {
+        const [previous] = await api<
+          { paths: string; mode: string; body: string }[]
+        >("codeContext", { id, mid: last.id });
+        if (previous)
+          nextDraft = {
+            ...draft,
+            tool: "code",
+            previousRequest: previous.body,
+            continuation:
+              previous.mode === "inspect" && /^继续[。！!\s]*$/.test(draft.body)
+                ? "inspect"
+                : "preview",
+            paths: JSON.parse(previous.paths),
+          };
+      }
+      const ready = await prepare(
+        nextDraft,
+        profile,
+        meta.profiles,
+        activeFolder,
+      );
+      if (!ready) return;
+      const discard = async () => {
+        if (ready.review?.ticket)
+          await api("discardReview", { ticket: ready.review.ticket });
+      };
+      if (idRef.current !== id) return discard();
       const sent = await api<Change>("send", {
         ...ready.payload,
+        reviewId: ready.review?.reviewId,
         id,
         folder,
         profile: profile.id,
+      }).catch(async (e) => {
+        await discard();
+        throw e;
       });
-      if (ready.review) reviews.set(sent.mid, ready.review);
+      if (ready.review?.reviewId)
+        registerReview(sent.mid, ready.review, refresh);
       drafts.current.delete(id || "new:" + folder);
       if (idRef.current !== id) return;
       write(empty());
@@ -492,6 +695,13 @@ function App() {
           )}
           {m.state !== "running" && (
             <div className="tools">
+              {!!m.user && scheduleIntent(m.body, meta.jobs) === "bind" && (
+                <button
+                  onClick={() => show({ plans: "bind", previous: m.body })}
+                >
+                  绑定已有任务
+                </button>
+              )}
               {!!m.body && (
                 <button
                   title="复制"
@@ -508,7 +718,7 @@ function App() {
                   <button
                     title={m.favorite ? "取消收藏" : "收藏"}
                     onClick={async () => {
-                      await api("bookmark", { mid: m.id });
+                      await api("bookmark", { mid: m.source ?? m.id });
                       loadMessages((prev) =>
                         prev.map((x) =>
                           x.id === m.id
@@ -521,7 +731,7 @@ function App() {
                   >
                     <Bookmark fill={m.favorite ? "currentColor" : "none"} />
                   </button>
-                  <button onClick={() => show({ mid: m.id })}>
+                  <button onClick={() => show({ mid: m.source ?? m.id })}>
                     <FileText />
                     {m.workflow === null
                       ? "查看与导出"
@@ -559,13 +769,7 @@ function App() {
     );
   };
   const composer = (
-    <div className={"composeWrap " + (!id ? "welcome" : "")}>
-      {!id && (
-        <div className="hello">
-          <img src={logo} />
-          <h1>今天想完成什么？</h1>
-        </div>
-      )}
+    <div className={id ? "composeWrap" : "composeWrap newChat"}>
       {budget && (
         <button className="danger" onClick={() => show("usage")}>
           {budget}
@@ -719,6 +923,7 @@ function App() {
             </select>
             <ChevronDown />
           </label>
+          <QuotaRing id={model} tick={tick} open={() => show("control")} />
           <ToolSelect value={draft.tool || ""} onChange={selectTool} />
           <div className="grow" />
           {meta.profiles.length ? (
@@ -728,29 +933,37 @@ function App() {
                 value={model}
                 onChange={(e) => {
                   if (e.target.value === "manage") show("settings");
+                  else if (e.target.value === "reset")
+                    void api("clearSelection", { id }).then(refresh);
                   else choose(e.target.value);
                 }}
               >
                 {meta.profiles.map((p) => (
                   <option value={p.id} key={p.id}>
-                    {p.name} · {p.model}
+                    {p.name}
+                    {p.member || p.access
+                      ? "（" + connectionLabel(p) + "）"
+                      : ""}{" "}
+                    · {(chat?.profile === p.id && chat.fixedModel) || p.model}
                   </option>
                 ))}
+                {chat?.fixedModel && chat.profile === model && (
+                  <option value="reset">恢复连接默认模型</option>
+                )}
                 <option value="manage">管理连接…</option>
               </select>
               <ChevronDown />
             </label>
           ) : (
-            <button className="model" onClick={() => show("settings")}>
-              选择模型
-              <ChevronDown />
-            </button>
+            <span className="offlineLabel">尚未连接</span>
           )}
           {busy && (
             <button
               id="pause"
               title={paused ? "继续接收" : "暂停接收"}
-              onClick={() => api(paused ? "resume" : "pause", { id })}
+              onClick={() =>
+                api(paused ? "resume" : "pause", { id, mid: generating?.id })
+              }
             >
               {paused ? <Play /> : <Pause />}
             </button>
@@ -760,7 +973,9 @@ function App() {
             title={busy ? "停止生成" : "发送 · Enter"}
             disabled={sending}
             className="send"
-            onClick={() => (busy ? api("stop", { id }) : send())}
+            onClick={() =>
+              busy ? api("stop", { id, mid: generating?.id }) : send()
+            }
           >
             {busy ? <Square fill="currentColor" /> : <ArrowUp />}
           </button>
@@ -820,7 +1035,6 @@ function App() {
               value={q}
               onChange={(e) => {
                 search(e.target.value);
-                filterBy("");
               }}
             />
             {q ? (
@@ -832,62 +1046,79 @@ function App() {
             )}
           </div>
           <div className="sidelist">
-            {(["project", "group"] as const).map((kind) => (
-              <React.Fragment key={kind}>
-                <div className="heading">
-                  {kind === "project" ? "项目" : "分组"}
-                  <div className="grow" />
-                  <button
-                    title={kind === "project" ? "新建项目" : "新建分组"}
-                    onClick={() =>
-                      show({
-                        folder: { id: "", name: "", instructions: "", kind },
-                      })
-                    }
-                  >
-                    <Plus />
-                  </button>
-                </div>
-                {meta.folders
-                  .filter((f) => f.kind === kind && (!q || f.name.includes(q)))
-                  .map((f) => (
-                    <div
-                      className={"entry " + (filter === f.id ? "active" : "")}
-                      key={f.id}
+            {!q.trim() &&
+              (["project", "group"] as const).map((kind) => (
+                <React.Fragment key={kind}>
+                  <div className="heading">
+                    {kind === "project" ? "项目" : "分组"}
+                    <div className="grow" />
+                    <button
+                      title={kind === "project" ? "新建项目" : "新建分组"}
+                      onClick={() =>
+                        show({
+                          folder: { id: "", name: "", instructions: "", kind },
+                        })
+                      }
                     >
-                      <button
-                        className="grow"
-                        onClick={() => {
-                          filterBy(filter === f.id ? "" : f.id);
-                          search("");
-                        }}
-                      >
-                        {filter === f.id ? <ChevronDown /> : <ChevronRight />}
-                        <FolderClosed />
-                        <span>{f.name}</span>
-                      </button>
-                      <button title="在这里新建对话" onClick={() => home(f.id)}>
-                        <Plus />
-                      </button>
-                      <button title="编辑" onClick={() => show({ folder: f })}>
-                        <MoreHorizontal />
-                      </button>
-                    </div>
-                  ))}
-              </React.Fragment>
-            ))}
+                      <Plus />
+                    </button>
+                  </div>
+                  {meta.folders
+                    .filter((f) => f.kind === kind)
+                    .map((f) => (
+                      <React.Fragment key={f.id}>
+                        <div
+                          className={
+                            "entry " + (target === f.id && !id ? "active" : "")
+                          }
+                          key={f.id}
+                        >
+                          <button
+                            className="grow"
+                            onClick={() => {
+                              const next = expanded.includes(f.id)
+                                ? expanded.filter((k) => k !== f.id)
+                                : [...expanded, f.id];
+                              expandFolder(next);
+                              search("");
+                            }}
+                          >
+                            {expanded.includes(f.id) ? (
+                              <ChevronDown />
+                            ) : (
+                              <ChevronRight />
+                            )}
+                            <FolderClosed />
+                            <span>{f.name}</span>
+                          </button>
+                          <button
+                            title="在这里新建对话"
+                            onClick={() => home(f.id)}
+                          >
+                            <Plus />
+                          </button>
+                          <button
+                            title="编辑"
+                            onClick={() => show({ folder: f })}
+                          >
+                            <MoreHorizontal />
+                          </button>
+                        </div>
+                        {expanded.includes(f.id) && (
+                          <FolderChats
+                            folder={f.id}
+                            tick={tick}
+                            active={page === 0 ? chat : null}
+                            open={(c) => switchTo(c)}
+                            manage={(c) => show({ chat: c })}
+                          />
+                        )}
+                      </React.Fragment>
+                    ))}
+                </React.Fragment>
+              ))}
             <div className="heading recent">
-              {q
-                ? "搜索结果"
-                : filter
-                  ? meta.folders.find((f) => f.id === filter)?.name
-                  : "最近会话"}
-              <div className="grow" />
-              {filter && (
-                <button onClick={() => filterBy("")}>
-                  <X />
-                </button>
-              )}
+              {q.trim() ? "搜索结果" : "最近会话"}
             </div>
             {!rows.length && (
               <small className="hint">
@@ -1045,6 +1276,7 @@ function App() {
             initial={quick}
             consumed={() => plan(null)}
             saved={() => {
+              drafts.current.delete(id || "new:" + folder);
               write(empty());
               info("已创建定时任务");
             }}
@@ -1054,14 +1286,19 @@ function App() {
       {pop === "settings" ? (
         <Settings
           {...shared}
+          active={model}
+          signIn={signIn}
           choose={choose}
-          manage={() => show("membership")}
+          manage={(id) => {
+            targetMember(id || "");
+            show("membership");
+          }}
         />
       ) : pop === "usage" || pop === "control" || pop === "membership" ? (
         <Control
           {...shared}
           initial={pop === "membership" ? 4 : pop === "usage" ? 1 : 0}
-          model={model}
+          model={pop === "membership" ? membershipId || model : model}
         />
       ) : pop === "voice" ? (
         <Voice profiles={meta.profiles} p={profile} close={close} />
@@ -1081,15 +1318,22 @@ function App() {
         ("plans" in pop ? (
           <BindJobs
             jobs={meta.jobs}
+            folder={target}
             chat={id}
-            body={draft.body}
+            body={pop.previous ?? draft.body}
             mode={pop.plans}
             close={close}
-            done={(k) => {
-              write(empty());
+            done={async (k) => {
+              if (!pop.previous) {
+                drafts.current.delete(id || "new:" + folder);
+                write(empty());
+              }
               close();
               refresh();
-              if (k !== id) void open(k);
+              if (k !== id) {
+                const [next] = await api<Chat[]>("chat", { id: k });
+                if (next && idRef.current === id) switchTo(next, "", true);
+              }
               info("已更新计划");
             }}
           />
@@ -1124,6 +1368,44 @@ function App() {
             </div>
           </Modal>
         ))
+      )}
+      {(connecting || loginError) && (
+        <Modal title="使用 ChatGPT 登录" close={close}>
+          {connecting ? (
+            <>
+              <p role="status">
+                {cancelling
+                  ? "正在取消登录…"
+                  : "正在连接 Codex。如浏览器打开了登录页，请在页面上完成授权。"}
+              </p>
+              <small>
+                授权后自动选择可用模型，仅使用 ChatGPT 额度。此登录与本机其他
+                Codex 账号分开保存。
+              </small>
+              <div className="bar loginActions">
+                <button
+                  className="outline"
+                  disabled={cancelling}
+                  onClick={close}
+                >
+                  取消登录
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p role="alert" className="danger">
+                {loginError}
+              </p>
+              <div className="bar loginActions">
+                <button className="primary" onClick={() => void signIn()}>
+                  重新登录
+                </button>
+                <button onClick={close}>返回模型中心</button>
+              </div>
+            </>
+          )}
+        </Modal>
       )}
       {toast && (
         <button role="alert" className="toast" onClick={() => notice("")}>

@@ -18,7 +18,7 @@ type Row = {
   cost: number;
   priced: number;
 };
-type Rate = { input: number; cached: number; output: number };
+type Rate = { unit?: string; input: number; cached: number; output: number };
 type Currency = { unit: string; rate: number };
 type Windows = {
   usedPercent: number;
@@ -40,7 +40,116 @@ type Proxy = {
   domestic: boolean;
   saved?: boolean;
 };
-type Balance = { path: string; field: string };
+type Balance = {
+  path: string;
+  field: string;
+  unit?: string;
+  multiplier?: number;
+};
+type Budget = number | { amount: number; unit: string };
+const providerKey = (label: string) =>
+  (
+    ({
+      openai: "api.openai.com",
+      deepseek: "api.deepseek.com",
+      anthropic: "api.anthropic.com",
+      claude: "api.anthropic.com",
+      gemini: "generativelanguage.googleapis.com",
+      google: "generativelanguage.googleapis.com",
+      kimi: "api.moonshot.cn",
+      openrouter: "openrouter.ai",
+      qwen: "dashscope.aliyuncs.com",
+      glm: "open.bigmodel.cn",
+      minimax: "api.minimax.cn",
+      siliconflow: "api.siliconflow.cn",
+      xai: "api.x.ai",
+      mistral: "api.mistral.ai",
+      doubao: "ark.cn-beijing.volces.com",
+      hunyuan: "tokenhub.tencentmaas.com",
+    }) as Record<string, string>
+  )[label.toLowerCase()] || label;
+const dollars = (v: Budget, rate: number) =>
+  typeof v === "number" ? v : v.amount / (v.unit === "CNY" ? rate : 1);
+const quotas = new Map<string, Quota>();
+export function QuotaRing({
+  id,
+  open,
+  tick,
+}: {
+  id: string;
+  open: () => void;
+  tick: number;
+}) {
+  const [gateway, read] = useState<number>();
+  useEffect(() => {
+    let live = true;
+    read(undefined);
+    if (id)
+      void api<{ windows?: { used?: number; reset?: number }[] } | null>(
+        "limits",
+        { id },
+      ).then((snapshot) => {
+        const values = (snapshot?.windows || [])
+          .filter(
+            (w) =>
+              w.used != null &&
+              Number.isFinite(w.used) &&
+              (!w.reset || w.reset > Date.now()),
+          )
+          .map((w) => w.used!);
+        if (live && values.length) read(Math.max(...values));
+      });
+    return () => {
+      live = false;
+    };
+  }, [id, tick]);
+  const [, redraw] = useState(0);
+  useEffect(() => {
+    const render = () => redraw((n) => n + 1);
+    window.addEventListener("quota-updated", render);
+    return () => window.removeEventListener("quota-updated", render);
+  }, []);
+  const limits = quotas.get(id)?.limits.rateLimits;
+  const windows = [limits?.primary, limits?.secondary].filter(
+    (w): w is Windows =>
+      !!w &&
+      Number.isFinite(w.usedPercent) &&
+      (!w.resetsAt || w.resetsAt * 1000 > Date.now()),
+  );
+  if (!windows.length && gateway == null) return null;
+  const left = Math.max(
+    0,
+    Math.round(
+      100 -
+        (windows.length
+          ? Math.max(...windows.map((w) => w.usedPercent))
+          : gateway!),
+    ),
+  );
+  return (
+    <button
+      title={
+        "上次读取的" +
+        (windows.length ? "会员额度" : "API 限额") +
+        "剩余 " +
+        left +
+        "%"
+      }
+      onClick={open}
+    >
+      <span
+        style={{
+          borderRadius: "50%",
+          width: 17,
+          height: 17,
+          background: "conic-gradient(currentColor " + left + "%,#9994 0)",
+          mask: "radial-gradient(circle,transparent 44%,black 46%)",
+        }}
+      />
+      {left}%
+    </button>
+  );
+}
 const month = (d = new Date()) =>
   d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
 const save = (id: string, value: unknown) => api("savePref", { id, value });
@@ -58,17 +167,23 @@ export function useBudget(tick: number, p?: Profile) {
   useEffect(() => {
     let ok = true;
     set("");
-    void get<MapOf<number>>("budgets").then(async (budgets) => {
+    void get<MapOf<Budget>>("budgets").then(async (budgets) => {
       if (!budgets || !ok) return;
       const rows = await api<Row[]>("ledger", range(month()));
       const host = p ? new URL(p.url).hostname : "";
       const messages: string[] = [];
-      for (const [key, budget] of Object.entries(budgets)) {
+      const rate = (await get<Currency>("currency"))?.rate || blank.rate;
+      for (const [raw, value] of Object.entries(budgets)) {
+        const key = providerKey(raw),
+          budget = dollars(value, rate);
         if (!budget || !(key === "all" || key === host || key === p?.id))
           continue;
         const total = rows
           .filter(
-            (x) => key === "all" || x.provider === key || x.profile === key,
+            (x) =>
+              key === "all" ||
+              providerKey(x.provider) === key ||
+              x.profile === key,
           )
           .reduce((s, x) => s + (x.cost || 0), 0);
         if (total >= budget * 0.8)
@@ -254,7 +369,7 @@ export function Control({
     [approval, approve] = useState("ask"),
     [prices, fees] = useState<MapOf<Rate>>({}),
     [currency, convert] = useState<Currency>(blank),
-    [budgets, limit] = useState<MapOf<number>>({}),
+    [budgets, limit] = useState<MapOf<Budget>>({}),
     [billing, bill] = useState<Billing>({}),
     [service, services] = useState<MapOf<Balance>>({});
   const [proxy, change] = useState<Proxy>({
@@ -268,6 +383,14 @@ export function Control({
     [pending, wait] = useState(false),
     [result, note] = useState(""),
     [quota, account] = useState<Quota>();
+  const [memberModels, setMemberModels] = useState<string[]>([]);
+  useEffect(() => {
+    setMemberModels([]);
+    if (id && quota) {
+      quotas.set(id, quota);
+      window.dispatchEvent(new Event("quota-updated"));
+    }
+  }, [quota]);
   const [priceModel, name] = useState(p?.model || ""),
     [scope, scopeSet] = useState("all"),
     [date, setDate] = useState(month()),
@@ -291,6 +414,12 @@ export function Control({
   const symbol = currency.unit === "CNY" ? "¥" : "$";
   const priceKey = id + "/" + priceModel;
   const f = service[id] || balanceDefaults(p);
+  const priceScale =
+    scale / (prices[priceKey]?.unit === "CNY" ? currency.rate : 1);
+  const displayedRate = (key: "input" | "output" | "cached") =>
+    prices[priceKey]?.[key] == null
+      ? undefined
+      : +(prices[priceKey][key] * priceScale).toFixed(8);
   const filtered = rows.filter(
     (x) => scope === "all" || x.profile === scope || x.provider === scope,
   );
@@ -300,7 +429,7 @@ export function Control({
       get<string>("approval"),
       get<MapOf<Rate>>("prices"),
       get<Currency>("currency"),
-      get<MapOf<number>>("budgets"),
+      get<MapOf<Budget>>("budgets"),
       get<Proxy>("proxy"),
       get<Billing>("billing"),
       get<MapOf<Balance>>("services"),
@@ -309,7 +438,12 @@ export function Control({
       if (a) approve(a);
       if (r) fees(r);
       if (c) convert(c);
-      if (b) limit(b);
+      if (b)
+        limit(
+          Object.fromEntries(
+            Object.entries(b).map(([k, v]) => [providerKey(k), v]),
+          ),
+        );
       if (n) change(n);
       if (m) bill(m);
       if (s) services(s);
@@ -320,15 +454,19 @@ export function Control({
     if (tab !== 1 || !date) return;
     let ok = true;
     void api<Row[]>("ledger", range(date, unit === "month")).then((r) => {
-      if (ok) data(r);
+      if (ok) data(r.map((x) => ({ ...x, provider: providerKey(x.provider) })));
     });
     return () => {
       ok = false;
     };
   }, [date, tab, unit, tick]);
   useEffect(() => {
-    input(budgets[scope] ? String(+(budgets[scope] * scale).toFixed(6)) : "");
-  }, [scope, budgets, scale]);
+    input(
+      budgets[scope]
+        ? String(+(dollars(budgets[scope], currency.rate) * scale).toFixed(6))
+        : "",
+    );
+  }, [scope, budgets, scale, currency.rate]);
   const stats = useMemo(() => {
     const chart: MapOf<number> = {},
       models: MapOf<number> = {};
@@ -608,7 +746,10 @@ export function Control({
                 {button(async () => {
                   const next = {
                     ...budgets,
-                    [scope]: Math.max(0, Number(amount) || 0) / scale,
+                    [scope]: {
+                      amount: Math.max(0, Number(amount) || 0),
+                      unit: currency.unit,
+                    },
                   };
                   await save("budgets", next);
                   limit(next);
@@ -622,7 +763,7 @@ export function Control({
             <>
               <small>
                 按每百万 Token
-                计价。对部分官方模型沿用旧版静态费率，手动填写优先。汇率为手动参考值，保存时折算为美元。修改单价不会改变已有账目。
+                计价。对部分官方模型沿用旧版静态费率，手动填写优先。单价保留填写时的币种，每次调用按当时设置的汇率折算为美元。修改单价不会改变已有账目。
               </small>
               {changeUnit}
               <button
@@ -654,17 +795,16 @@ export function Control({
                       type="number"
                       step="any"
                       min="0"
-                      value={
-                        prices[priceKey]?.[key] != null
-                          ? +(prices[priceKey][key] * scale).toFixed(8)
-                          : ""
-                      }
+                      value={displayedRate(key) ?? ""}
                       onChange={(e) =>
                         fees({
                           ...prices,
                           [priceKey]: {
-                            ...prices[priceKey],
-                            [key]: Math.max(0, Number(e.target.value)) / scale,
+                            unit: currency.unit,
+                            input: displayedRate("input")!,
+                            cached: displayedRate("cached")!,
+                            output: displayedRate("output")!,
+                            [key]: Math.max(0, Number(e.target.value)),
                           },
                         })
                       }
@@ -780,7 +920,12 @@ export function Control({
           {tab === 4 && (
             <>
               {provider}
-              {p && (
+              {p?.protocol === "acp" && (
+                <small>
+                  当前连接的账号、权限和额度由官方客户端管理。请在模型中心测试连接，或在客户端查看余额。
+                </small>
+              )}
+              {p && p.protocol !== "acp" && (
                 <>
                   <ApiLimits key={id} id={id} tick={tick} />
                   <h3>账户余额</h3>
@@ -845,196 +990,303 @@ export function Control({
                       }
                     />
                   </div>
+                  <div className="two">
+                    <label>
+                      余额单位
+                      <input
+                        maxLength={12}
+                        value={f.unit || ""}
+                        onChange={(e) =>
+                          services({
+                            ...service,
+                            [id]: { ...f, unit: e.target.value },
+                          })
+                        }
+                      />
+                    </label>
+                    <label>
+                      换算乘数
+                      <input
+                        type="number"
+                        step="any"
+                        value={f.multiplier ?? 1}
+                        onChange={(e) =>
+                          services({
+                            ...service,
+                            [id]: { ...f, multiplier: +e.target.value },
+                          })
+                        }
+                      />
+                    </label>
+                  </div>
                   <div className="bar">
                     {button(async () => {
-                      const value = await api("balance", { id, ...f });
+                      if ((f.multiplier ?? 1) <= 0)
+                        throw Error("请填写正的换算乘数");
+                      const value = await api<number>("balance", { id, ...f });
                       await save("services", { ...service, [id]: f });
-                      note("余额字段返回 " + value);
+                      note(
+                        "余额 " +
+                          (+value * (f.multiplier ?? 1)).toLocaleString() +
+                          " " +
+                          (f.unit || ""),
+                      );
                     }, "查询并保存")}
                   </div>
                 </>
               )}
-              <WebsiteUsage
-                key={[
-                  id,
-                  localProfile,
-                  quota?.account.email,
-                  billing[id]?.email,
-                ].join("-")}
-                expected={quota?.account.email || billing[id]?.email || ""}
-              />
-              <h3>ChatGPT 会员 · Codex</h3>
-              {p?.url === "https://api.openai.com/v1" && (
-                <label className="check">
-                  <input
-                    type="checkbox"
-                    disabled={pending}
-                    checked={!!localProfile}
-                    onChange={(e) => {
-                      account(undefined);
-                      setSeparate(e.target.checked);
-                    }}
+              {!p?.access && (
+                <>
+                  <WebsiteUsage
+                    key={[
+                      id,
+                      localProfile,
+                      quota?.account.email,
+                      billing[id]?.email,
+                    ].join("-")}
+                    expected={quota?.account.email || billing[id]?.email || ""}
                   />
-                  此连接使用独立的 Codex 登录目录，便于切换账号
-                </label>
-              )}
-              {localProfile ? (
-                <small>
-                  只影响当前连接的独立登录。移除连接前可在下方退出。
-                </small>
-              ) : (
-                <small>
-                  当前使用本机默认 Codex 账号。登录会改变本机 CLI 的登录状态。
-                </small>
-              )}
-              <small>
-                使用本机 Codex CLI
-                登录。请在官方浏览器页面完成授权。会员会话通过 Codex
-                发送，使用独立的临时线程。搜索、绘图、语音等工具仍按 API
-                服务计费。
-              </small>
-              <div className="bar">
-                {button(async () => {
-                  account(await api<Quota>("login", { localProfile }));
-                  rekey(crypto.randomUUID());
-                }, "使用 ChatGPT 继续")}
-                <button
-                  disabled={pending}
-                  onClick={() =>
-                    void run(async () => {
-                      account(await api<Quota>("quota", { localProfile }));
-                      rekey(crypto.randomUUID());
-                    })
-                  }
-                >
-                  读取当前账号额度
-                </button>
-                {localProfile && (
-                  <button
-                    disabled={pending}
-                    onClick={() =>
-                      void run(async () => {
-                        if (
-                          await confirm("仅退出当前连接的独立 Codex 登录？")
-                        ) {
-                          await api("memberLogout", {
-                            localProfile,
-                            confirmed: true,
-                          });
-                          account(undefined);
-                          note("已退出此连接的独立登录");
-                        }
-                      })
-                    }
-                  >
-                    退出独立登录
-                  </button>
-                )}
-              </div>
-              {quota && (
-                <>
-                  <b>
-                    {quota.account.email} · {quota.account.planType}
-                  </b>
-                  {[
-                    quota.limits.rateLimits?.primary,
-                    quota.limits.rateLimits?.secondary,
-                  ].map(
-                    (x, i) =>
-                      x && (
-                        <div key={i}>
-                          <small>
-                            {x.windowDurationMins
-                              ? x.windowDurationMins + " 分钟周期"
-                              : "额度"}{" "}
-                            · 已用 {x.usedPercent}%{" "}
-                            {x.resetsAt
-                              ? " · " +
-                                new Date(1000 * x.resetsAt).toLocaleString() +
-                                " 重置"
-                              : ""}
-                          </small>
-                          <progress value={x.usedPercent} max={100} />
-                        </div>
-                      ),
-                  )}
-                  {!!quota.limits.rateLimitResetCredits?.availableCount && (
-                    <div className="bar">
-                      <small>
-                        可用重置{" "}
-                        {quota.limits.rateLimitResetCredits.availableCount} 次
-                      </small>
-                      <button
-                        disabled={pending}
-                        onClick={() =>
-                          void run(async () => {
-                            if (
-                              await confirm(
-                                "确定为 " +
-                                  quota.account.email +
-                                  " 消耗 1 次重置额度？此操作无法撤回。",
-                              )
-                            ) {
-                              await api("resetQuota", {
-                                localProfile,
-                                account: quota.account,
-                                snapshot: quota.limits,
-                                requestId: resetKey,
-                                confirm: true,
-                              });
+                  {(!p || p.url === "https://api.openai.com/v1") && (
+                    <>
+                      <h3>ChatGPT 会员 · Codex</h3>
+                      {p?.url === "https://api.openai.com/v1" && (
+                        <label className="check">
+                          <input
+                            type="checkbox"
+                            disabled={pending}
+                            checked={!!localProfile}
+                            onChange={(e) => {
                               account(undefined);
-                              note("已申请重置，请重新读取额度");
+                              setSeparate(e.target.checked);
+                            }}
+                          />
+                          此连接使用独立的 Codex 登录目录，便于切换账号
+                        </label>
+                      )}
+                      {localProfile ? (
+                        <small>
+                          只影响当前连接的独立登录。移除连接前可在下方退出。
+                        </small>
+                      ) : (
+                        <small>
+                          当前使用本机默认 Codex 账号。登录会改变本机 CLI
+                          的登录状态。
+                        </small>
+                      )}
+                      <small>
+                        使用本机 Codex CLI
+                        登录。请在官方浏览器页面完成授权。会员会话通过 Codex
+                        发送，使用独立的临时线程。单独搜索可使用会员连接。绘图、语音和跨连接工具按
+                        API 服务计费。
+                      </small>
+                      <div className="bar">
+                        {button(async () => {
+                          account(await api<Quota>("login", { localProfile }));
+                          rekey(crypto.randomUUID());
+                        }, "使用 ChatGPT 继续")}
+                        <button
+                          disabled={pending}
+                          onClick={() =>
+                            void run(async () => {
+                              account(
+                                await api<Quota>("quota", { localProfile }),
+                              );
+                              rekey(crypto.randomUUID());
+                            })
+                          }
+                        >
+                          读取当前账号额度
+                        </button>
+                        {localProfile && (
+                          <button
+                            disabled={pending}
+                            onClick={() =>
+                              void run(async () => {
+                                if (
+                                  await confirm(
+                                    "仅退出当前连接的独立 Codex 登录？",
+                                  )
+                                ) {
+                                  await api("memberLogout", {
+                                    localProfile,
+                                    confirmed: true,
+                                  });
+                                  account(undefined);
+                                  quotas.delete(id);
+                                  window.dispatchEvent(
+                                    new Event("quota-updated"),
+                                  );
+                                  note("已退出此连接的独立登录");
+                                }
+                              })
                             }
-                          })
-                        }
-                      >
-                        使用 1 次重置
-                      </button>
-                    </div>
+                          >
+                            退出独立登录
+                          </button>
+                        )}
+                      </div>
+                      {quota && (
+                        <>
+                          <div className="bar">
+                            {button(
+                              async () =>
+                                setMemberModels(
+                                  await api<string[]>("memberModels", {
+                                    localProfile,
+                                    account: quota.account,
+                                  }),
+                                ),
+                              "读取会员模型",
+                            )}
+                            {!!memberModels.length && (
+                              <select
+                                aria-label="会员模型"
+                                value=""
+                                onChange={async (e) => {
+                                  const model = e.target.value;
+                                  if (
+                                    model &&
+                                    p &&
+                                    (await confirm(
+                                      "将连接 " +
+                                        p.name +
+                                        " 的默认模型改为 " +
+                                        model +
+                                        "？",
+                                    ))
+                                  ) {
+                                    await api("saveProfile", {
+                                      ...p,
+                                      remember: !!p.remember,
+                                      model,
+                                    });
+                                    saved();
+                                  }
+                                }}
+                              >
+                                <option value="">选择会员模型</option>
+                                {memberModels.map((m) => (
+                                  <option key={m}>{m}</option>
+                                ))}
+                              </select>
+                            )}
+                          </div>
+                          <b>
+                            {quota.account.email} · {quota.account.planType}
+                          </b>
+                          {[
+                            quota.limits.rateLimits?.primary,
+                            quota.limits.rateLimits?.secondary,
+                          ].map(
+                            (x, i) =>
+                              x && (
+                                <div key={i}>
+                                  <small>
+                                    {x.windowDurationMins
+                                      ? x.windowDurationMins + " 分钟周期"
+                                      : "额度"}{" "}
+                                    · 已用 {x.usedPercent}%{" "}
+                                    {x.resetsAt
+                                      ? " · " +
+                                        new Date(
+                                          1000 * x.resetsAt,
+                                        ).toLocaleString() +
+                                        " 重置"
+                                      : ""}
+                                  </small>
+                                  <progress value={x.usedPercent} max={100} />
+                                </div>
+                              ),
+                          )}
+                          {!!quota.limits.rateLimitResetCredits
+                            ?.availableCount && (
+                            <div className="bar">
+                              <small>
+                                可用重置{" "}
+                                {
+                                  quota.limits.rateLimitResetCredits
+                                    .availableCount
+                                }{" "}
+                                次
+                              </small>
+                              <button
+                                disabled={pending}
+                                onClick={() =>
+                                  void run(async () => {
+                                    if (
+                                      await confirm(
+                                        "确定为 " +
+                                          quota.account.email +
+                                          " 消耗 1 次重置额度？此操作无法撤回。",
+                                      )
+                                    ) {
+                                      await api("resetQuota", {
+                                        localProfile,
+                                        account: quota.account,
+                                        snapshot: quota.limits,
+                                        requestId: resetKey,
+                                        confirm: true,
+                                      });
+                                      account(undefined);
+                                      note("已申请重置，请重新读取额度");
+                                    }
+                                  })
+                                }
+                              >
+                                使用 1 次重置
+                              </button>
+                            </div>
+                          )}
+                        </>
+                      )}
+                      {p?.url === "https://api.openai.com/v1" && (
+                        <>
+                          <small>
+                            已绑定账号 {billing[id]?.email || "无"}
+                            。切换会员前先读取当前账号额度。
+                          </small>
+                          <select
+                            value={billing[id]?.mode || "api"}
+                            onChange={(e) =>
+                              bill({
+                                ...billing,
+                                [id]: {
+                                  mode: e.target.value,
+                                  email: quota?.account.email || "",
+                                  isolated: !!localProfile,
+                                },
+                              })
+                            }
+                          >
+                            <option value="api">仅 API</option>
+                            <option value="member">仅使用会员对话</option>
+                            <option value="fallback">
+                              API 余额用尽后使用会员
+                            </option>
+                          </select>
+                          <div className="bar">
+                            {button(async () => {
+                              const mode = billing[id]?.mode || "api";
+                              if (mode !== "api" && !quota)
+                                throw Error("请先读取当前会员账号");
+                              const b = {
+                                ...billing,
+                                [id]: {
+                                  mode,
+                                  email:
+                                    mode === "api" ? "" : quota!.account.email,
+                                  isolated: !!localProfile,
+                                },
+                              };
+                              await save("billing", b);
+                              bill(b);
+                              saved();
+                            }, "保存额度来源")}
+                          </div>
+                        </>
+                      )}
+                    </>
                   )}
-                </>
-              )}
-              {p?.url === "https://api.openai.com/v1" && (
-                <>
-                  <small>
-                    已绑定账号 {billing[id]?.email || "无"}
-                    。切换会员前先读取当前账号额度。
-                  </small>
-                  <select
-                    value={billing[id]?.mode || "api"}
-                    onChange={(e) =>
-                      bill({
-                        ...billing,
-                        [id]: {
-                          mode: e.target.value,
-                          email: quota?.account.email || "",
-                          isolated: !!localProfile,
-                        },
-                      })
-                    }
-                  >
-                    <option value="api">仅 API</option>
-                    <option value="member">仅使用会员对话</option>
-                    <option value="fallback">API 余额用尽后使用会员</option>
-                  </select>
-                  <div className="bar">
-                    {button(async () => {
-                      const mode = billing[id]?.mode || "api";
-                      if (mode !== "api" && !quota)
-                        throw Error("请先读取当前会员账号");
-                      const b = {
-                        ...billing,
-                        [id]: {
-                          mode,
-                          email: mode === "api" ? "" : quota!.account.email,
-                          isolated: !!localProfile,
-                        },
-                      };
-                      await save("billing", b);
-                      bill(b);
-                      saved();
-                    }, "保存额度来源")}
-                  </div>
                 </>
               )}
             </>

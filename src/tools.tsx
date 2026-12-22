@@ -1,3 +1,11 @@
+import {
+  automaticCandidate,
+  codeMode,
+  declinesWeb,
+  wantsCode,
+  wantsPage,
+  type CodeMode,
+} from "./actions";
 import { track } from "./activity";
 import { useEffect, useState, useRef } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
@@ -26,13 +34,16 @@ export const toolLabels: Record<string, string> = {
 };
 export type Tools = Record<string, { id: string; model: string }>;
 export type Review = {
+  reviewId: string;
   ticket: string;
   files: Attachment[];
   id: string;
   applied: Record<string, boolean>;
   mode: string;
+  intent: CodeMode;
 };
-export const reviews = new Map<number, Review>();
+const reviews = new Map<string, Review>();
+const pending = new Map<number, Review>();
 const pref = <T,>(id: string) => api<T>("pref", { id });
 const initialImage = (p: Profile, editing: boolean) => {
   const url = p.url;
@@ -59,6 +70,7 @@ export function suggest(paths: string[], body: string) {
     .split(/[^a-z0-9_.\-\u4e00-\u9fff]+/)
     .filter((w) => w.length > 1);
   return paths
+    .filter(automaticCandidate)
     .map((path) => {
       const name = path.split("/").pop()!.toLowerCase();
       return {
@@ -81,31 +93,54 @@ export async function prepare(
   project?: Folder,
 ) {
   let tool = d.tool || "";
-  if (
-    !tool &&
-    /https?:\/\//.test(d.body) &&
-    /(读取|分析|总结|看看|提取|阅读).*(网页|链接|网站|https?:)/.test(d.body)
-  )
-    tool = "web";
-  if (
-    !tool &&
-    project?.root &&
-    /(修改|重构|修复|分析|检查|优化).*(代码|源码|项目|文件|\.[a-z]{1,5}\b)/i.test(
-      d.body,
-    )
-  )
-    tool = "code";
+  if (declinesWeb(d.body) && ["web", "search"].includes(tool))
+    throw Error("要求中已禁止联网，请取消联网工具。");
+  if (!tool && wantsPage(d.body)) tool = "web";
+  if (!tool && project?.root && wantsCode(d.body)) tool = "code";
+  if (tool === "auto" && declinesWeb(d.body)) tool = "";
   const tools = (await pref<Tools>("tools")) || {};
   const mode = (await pref<string>("approval")) || "ask";
-  const route =
+  let secondary: { id: string; model: string } | undefined;
+  if (
     tool === "auto" &&
     !tools.auto?.id &&
     !tools.auto?.model &&
-    (tools.compute?.id || tools.search?.id)
-      ? /计算|统计|分析|图表|求和|平均|绘制|排序|[+÷×=]/.test(d.body)
-        ? tools.compute
-        : tools.search
-      : tools[tool];
+    (tools.compute?.id ||
+      tools.search?.id ||
+      tools.compute?.model ||
+      tools.search?.model)
+  ) {
+    if (
+      !(await confirm(
+        "允许将本轮要求交给 " +
+          p.url +
+          " 判断是否需要搜索、计算或两者？可能产生一次额外调用，工具执行前会列出接收方。",
+      ))
+    )
+      return;
+    const selected = await api<string[] | null>("routeTools", {
+      id: p.id,
+      body: d.body,
+    });
+    const search = selected
+      ? selected.includes("search")
+      : /查找|查阅|搜索|查询|上网|联网|最新|今年/.test(d.body);
+    const compute = selected
+      ? selected.includes("compute")
+      : /计算|统计|分析|图表|求和|平均|绘制|排序|[+÷×=]/.test(d.body);
+    tool = search ? "search" : compute ? "compute" : "";
+    if (search && compute) {
+      const target = tools.compute?.id
+        ? profiles.find((x) => x.id === tools.compute.id)
+        : p;
+      if (!target) throw Error("计算服务已移除，请重新绑定");
+      secondary = {
+        id: target.id,
+        model: tools.compute?.model || target.model,
+      };
+    }
+  }
+  const route = tools[tool];
   const service = route?.id ? profiles.find((x) => x.id === route.id) : p;
   if (!service) throw Error("此工具绑定的连接已移除，请在工具与计价重新设置");
   const serviceModel =
@@ -116,6 +151,9 @@ export async function prepare(
   const payload = {
     ...d,
     files: [...d.files],
+    transient: [] as Attachment[],
+    codeMode: tool === "code" ? d.continuation || codeMode(d.body) : "",
+    secondary,
     tool,
     workflow:
       tool === "code" || tool === "image"
@@ -128,9 +166,36 @@ export async function prepare(
   if (tool === "code") {
     if (!project?.root)
       throw Error("请先进入项目对话并在项目设置中绑定代码目录");
-    const paths = d.paths?.length
-      ? d.paths
-      : suggest(await api<string[]>("scan", { id: project.id }), d.body);
+    let paths = d.paths || [];
+    if (!paths.length) {
+      const names = (await api<string[]>("scan", { id: project.id })).filter(
+        automaticCandidate,
+      );
+      paths = suggest(names, d.body);
+      if (names.length <= 4) paths = names;
+      else if (
+        !paths.some((path) =>
+          d.body.toLowerCase().includes(path.split("/").pop()!.toLowerCase()),
+        ) &&
+        (await confirm(
+          "允许将候选文件相对路径和本轮要求发给 " +
+            p.url +
+            "，让模型辅助选文件？会产生一次额外调用。取消则使用本机推荐。",
+        ))
+      ) {
+        const candidates = Array.from(new Set([...paths, ...names])).slice(
+          0,
+          400,
+        );
+        const selection = await api<string[] | null>("selectSources", {
+          id: p.id,
+          paths: candidates,
+          body: d.body,
+        });
+        if (selection?.length)
+          paths = selection.filter((p) => candidates.includes(p));
+      }
+    }
     if (!paths.length)
       throw Error("未找到相关文件，请点代码工作区选择要分析的文件");
     if (
@@ -140,25 +205,38 @@ export async function prepare(
           "（" +
           p.model +
           "）。请确认不含私密信息。\n\n" +
-          paths.join("\n"),
+          paths.join("\n") +
+          (d.previousRequest
+            ? "\n\n同时发送上一轮要求\n" + d.previousRequest
+            : ""),
       ))
     )
       return;
-    const snap = await api<{ ticket: string; files: Attachment[] }>("source", {
+    const snap = await api<{
+      reviewId: string;
+      ticket: string;
+      files: Attachment[];
+    }>("source", {
       id: project.id,
+      readOnly: payload.codeMode === "inspect",
       paths,
     });
     review = {
       ...snap,
       id: project.id,
       applied: {},
-      mode: /只分析|先看|预览|不要修改|只读/.test(d.body) ? "ask" : mode,
+      intent: d.continuation || codeMode(d.body),
+      mode:
+        payload.codeMode === "apply" && paths.every(automaticCandidate)
+          ? mode
+          : "ask",
     };
-    payload.files.push(...snap.files);
+    payload.transient.push(...snap.files);
   } else if (tool === "web") {
     const links = [
       ...new Set(d.body.match(/https?:\/\/[^\s<>"'，。！？、）)]+/g) || []),
-    ].slice(0, 2);
+    ];
+    if (links.length > 2) throw Error("每轮最多读取两个网页");
     if (!links.length) throw Error("请在正文加入要读取的公开链接");
     if (
       (mode === "ask" ||
@@ -170,13 +248,15 @@ export async function prepare(
     )
       return;
     for (const url of links)
-      payload.files.push({
+      payload.transient.push({
         name: url,
         text: await api<string>("web", { url }),
       });
   } else if (tool) {
     if (
-      (mode === "ask" ||
+      (secondary ||
+        (d.tool === "auto" && tool !== "auto") ||
+        mode === "ask" ||
         (mode === "assist" &&
           (service.id !== p.id ||
             d.images.length ||
@@ -184,17 +264,26 @@ export async function prepare(
             project))) &&
       !(await confirm(
         "允许本次" +
-          toolLabels[tool] +
+          (secondary ? "搜索并计算" : toolLabels[tool]) +
           "？\n服务地址  " +
           service.url +
           "\n模型  " +
           serviceModel +
+          (secondary
+            ? "\n计算服务  " +
+              profiles.find((v) => v.id === secondary.id)?.url +
+              " · " +
+              secondary.model +
+              "\n计算服务会收到本轮提问、附件及搜索结果，主模型将收到两项结果。"
+            : "") +
           "\n" +
-          (tool === "image"
-            ? "仅发送本轮提示词与图片。"
-            : service.id !== p.id || serviceModel !== p.model
-              ? "仅发送本轮提问和附件，结果交给主模型。"
-              : "使用当前会话上下文。") +
+          (secondary
+            ? ""
+            : tool === "image"
+              ? "仅发送本轮提示词与图片。"
+              : service.id !== p.id || serviceModel !== p.model
+                ? "仅发送本轮提问和附件，结果交给主模型。"
+                : "使用当前会话上下文。") +
           "\n服务商可能收费。",
       ))
     )
@@ -289,37 +378,76 @@ function changes(body: string, review: Review) {
     return [];
   }
 }
-const autoStarted = new Set<number>();
+async function writeChange(review: Review, mid: number, c: Change) {
+  if (review.intent === "inspect") return;
+  const applied = review.applied[c.path];
+  await api(applied ? "undoFile" : "applyFile", {
+    id: review.id,
+    ticket: review.ticket,
+    mid,
+    path: c.path,
+    content: c.content,
+  });
+  review.applied[c.path] = !applied;
+}
+
+// Rendering history must never start a write. Consume the generation once,
+// including when the completion event arrives before the send response.
+export async function finishReview(mid: number, refresh: () => void) {
+  const review = pending.get(mid);
+  if (!review) return;
+  const [msg] = await api<Msg[]>("result", { mid });
+  if (pending.get(mid) !== review || msg?.state === "running") return;
+  pending.delete(mid);
+  if (msg?.reviewId !== review.reviewId || msg.state !== "done") {
+    reviews.delete(review.reviewId);
+    return;
+  }
+  const edits = changes(msg.body, review);
+  if (!edits.length) {
+    reviews.delete(review.reviewId);
+    await api("discardReview", { ticket: review.ticket });
+    return;
+  }
+  if (review.intent !== "apply" || review.mode === "ask") return;
+  const current = await pref<string>("approval");
+  if (current !== "full" && current !== "assist") return;
+  for (const c of edits) {
+    const risky =
+      !c.content.trim() ||
+      /(\.(sh|ps1|cmd|js|ts|py|toml|json|xml|yaml|yml|gradle|mjs|sql)|build\.rs)$/i.test(
+        c.path,
+      ) ||
+      /https?:\/\//i.test(c.content);
+    if ((current === "full" && review.mode === "full") || !risky) {
+      await writeChange(review, mid, c);
+      refresh();
+    }
+  }
+}
+export function registerReview(
+  mid: number,
+  review: Review,
+  refresh: () => void,
+) {
+  reviews.set(review.reviewId, review);
+  pending.set(mid, review);
+  void finishReview(mid, refresh);
+}
 export function ReviewPanel({ msg }: { msg: Msg }) {
-  const review = reviews.get(msg.id);
+  const review =
+    msg.reviewId && msg.state === "done"
+      ? reviews.get(msg.reviewId)
+      : undefined;
   const [show, open] = useState(false),
     [, update] = useState(0);
-  const edits = review ? changes(msg.body, review) : [];
+  const edits =
+    review && review.intent !== "inspect" ? changes(msg.body, review) : [];
   async function apply(c: Change) {
     if (!review) return;
-    const applied = review.applied[c.path];
-    await api(applied ? "undoFile" : "applyFile", {
-      id: review.id,
-      ticket: review.ticket,
-      ...c,
-    });
-    review.applied[c.path] = !applied;
+    await writeChange(review, msg.id, c);
     update((v) => v + 1);
   }
-  useEffect(() => {
-    if (!review || autoStarted.has(msg.id) || msg.state !== "done") return;
-    autoStarted.add(msg.id);
-    for (const c of edits) {
-      const risky =
-        !c.content.trim() ||
-        /(\.(sh|ps1|cmd|js|ts|py|toml|json|xml|yaml|yml|gradle|mjs|sql)|build\.rs)$/i.test(
-          c.path,
-        ) ||
-        /https?:\/\//i.test(c.content);
-      if (review.mode === "full" || (review.mode === "assist" && !risky))
-        void apply(c);
-    }
-  }, [msg.id, msg.state]);
   if (!review || !edits.length) return null;
   return (
     <>
@@ -438,19 +566,50 @@ export function Media({
           </div>
         </div>
       ))}
-      {files.map((f) => (
-        <button
-          key={[f.id, f.container, f.file].join("/")}
-          onClick={async () => {
-            const encoded = await track("下载分析文件 · " + f.name, () =>
-              api<string>("download", { id, ...f }),
-            );
-            const ext = f.name?.split(".").pop()?.toLowerCase();
-            await api("export", { name: f.name, ext, encoded });
-          }}
+      {files.map((f, ordinal) => (
+        <div
+          className="bar wrap"
+          key={[f.id, f.container, f.file, ordinal].join("/")}
         >
-          {f.cached ? "导出本地缓存" : "下载分析文件"} · {f.name}
-        </button>
+          <button
+            onClick={async () => {
+              const encoded = await track("下载分析文件 · " + f.name, () =>
+                api<string>("download", { id, ...f }),
+              );
+              const ext = f.name?.split(".").pop()?.toLowerCase();
+              await api("export", {
+                name: f.name.replace(/\.[^.]+$/, ""),
+                ext,
+                encoded,
+              });
+            }}
+          >
+            {f.cached ? "导出本地缓存" : "下载分析文件"} · {f.name}
+          </button>
+          <button
+            onClick={async () => {
+              if (
+                !f.cached &&
+                !(await confirm("下载此文件并作为独立成果保存在本机？"))
+              )
+                return;
+              const child = await track("归档 · " + f.name, async () => {
+                const encoded = await api<string>("download", { id, ...f });
+                return api<number>("saveAnalysis", {
+                  mid,
+                  ordinal,
+                  file: f,
+                  encoded,
+                });
+              });
+              window.dispatchEvent(
+                new CustomEvent("analysis-saved", { detail: child }),
+              );
+            }}
+          >
+            单独归档
+          </button>
+        </div>
       ))}
     </>
   );
@@ -537,7 +696,15 @@ export function Voice({
         void audio.play();
       };
       const events = pc.createDataChannel("oai-events");
-      events.onopen = () => set("通话中");
+      events.onopen = () => {
+        if (session.current?.pc === pc) set("等待说话");
+      };
+      events.onclose = () => {
+        if (session.current?.pc === pc) {
+          stop();
+          set("语音连接已断开");
+        }
+      };
       events.onmessage = (e) => {
         if (session.current?.pc !== pc) return;
         const v = JSON.parse(e.data);
@@ -551,6 +718,25 @@ export function Voice({
             cached: u.input_token_details?.cached_tokens,
           });
         }
+        if (v.type === "input_audio_buffer.speech_started") set("正在听…");
+        if (
+          v.type === "input_audio_buffer.speech_stopped" ||
+          v.type === "response.created"
+        )
+          set("正在思考…");
+        if (
+          v.type === "response.done" &&
+          ["failed", "incomplete", "cancelled"].includes(v.response?.status)
+        ) {
+          session.current.talking = false;
+          sync();
+          set(
+            v.response.status === "failed"
+              ? "语音回复失败，请重试"
+              : "语音回复未完成",
+          );
+          return;
+        }
         if (v.type === "error") {
           stop();
           set("语音服务返回错误");
@@ -561,6 +747,7 @@ export function Voice({
           v.type === "output_audio_buffer.stopped"
         ) {
           session.current.talking = v.type.endsWith("started");
+          set(session.current.talking ? "正在回答…" : "等待说话");
           sync();
         }
         if (v.type === "conversation.item.input_audio_transcription.completed")

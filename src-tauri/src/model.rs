@@ -13,6 +13,7 @@ pub struct Profile {
     pub protocol: String,
     pub url: String,
     pub key: String,
+    pub options: V,
 }
 pub fn vault(k: &str) -> Result<keyring::Entry> {
     keyring::Entry::new("com.leysenaai.desktop2", k)
@@ -31,6 +32,54 @@ pub fn valid_url(input: &str) -> Result<String> {
         return Err("仅允许 HTTPS 地址或本机 HTTP 地址，不能带查询参数或账号".into());
     }
     Ok(u.as_str().trim_end_matches('/').into())
+}
+pub fn valid_model(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 200 && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+pub fn options(a: &V, local: bool) -> V {
+    let mut out = json!({});
+    for (key, valid) in [
+        ("serviceTier", &["default", "priority", "auto", "flex"][..]),
+        (
+            "reasoningEffort",
+            &[
+                "enabled", "disabled", "low", "medium", "high", "xhigh", "max",
+            ][..],
+        ),
+    ] {
+        if valid.contains(&text(a, key)) {
+            out[key] = a[key].clone();
+        }
+    }
+    if a["requestStreamUsage"] == true || a["requestStreamUsage"] == 1 {
+        out["requestStreamUsage"] = true.into();
+    }
+    if local && (a["envKey"] == true || a["envKey"] == 1) {
+        out["envKey"] = true.into();
+    }
+    out
+}
+fn env_var(url: &str, protocol: &str) -> Option<&'static str> {
+    Some(match (url, protocol) {
+        ("https://api.openai.com/v1", "responses" | "chat") => "OPENAI_API_KEY",
+        ("https://api.anthropic.com/v1", "claude") => "ANTHROPIC_API_KEY",
+        ("https://generativelanguage.googleapis.com/v1beta", "gemini") => "GEMINI_API_KEY",
+        ("https://api.deepseek.com" | "https://api.deepseek.com/v1", "chat" | "responses") => {
+            "DEEPSEEK_API_KEY"
+        }
+        ("https://dashscope.aliyuncs.com/compatible-mode/v1", "chat") => "DASHSCOPE_API_KEY",
+        ("https://api.moonshot.cn/v1", "chat") => "MOONSHOT_API_KEY",
+        ("https://api.x.ai/v1", "chat" | "responses") => "XAI_API_KEY",
+        ("https://openrouter.ai/api/v1", "chat") => "OPENROUTER_API_KEY",
+        ("https://tokenhub.tencentmaas.com/v1", "chat") => "TOKENHUB_API_KEY",
+        ("https://api.hunyuan.cloud.tencent.com/v1", "chat") => "HUNYUAN_API_KEY",
+        ("https://open.bigmodel.cn/api/paas/v4", "chat") => "ZHIPUAI_API_KEY",
+        ("https://ark.cn-beijing.volces.com/api/v3", "chat") => "ARK_API_KEY",
+        ("https://api.minimax.cn/v1", "chat") => "MINIMAX_API_KEY",
+        ("https://api.mistral.ai/v1", "chat") => "MISTRAL_API_KEY",
+        ("https://api.siliconflow.cn/v1", "chat") => "SILICONFLOW_API_KEY",
+        _ => return None,
+    })
 }
 pub fn configure(db: &Connection, keys: &Secrets, a: &V) -> Result<V> {
     let orig = text(a, "id");
@@ -51,7 +100,7 @@ pub fn configure(db: &Connection, keys: &Secrets, a: &V) -> Result<V> {
         if text(a, "op") == "removeProfile" {
             if db
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM jobs WHERE profile=?)",
+                    "SELECT EXISTS(SELECT 1 FROM jobs j LEFT JOIN bindings b ON b.job=j.id WHERE j.profile=?1 OR b.service=?1)",
                     [&k],
                     |r| r.get::<_, bool>(0),
                 )
@@ -67,6 +116,25 @@ pub fn configure(db: &Connection, keys: &Secrets, a: &V) -> Result<V> {
             cache.remove(&k);
             return Ok(V::Null);
         }
+        let access:Option<String>=db.query_row("SELECT (SELECT json_extract(options,'$.access') FROM profile_options WHERE profile=?)",[&k],|r|r.get(0)).map_err(err)?;
+        if access.is_some() {
+            let selected = text(a, "model");
+            let label = name(a)?;
+            if text(a, "op") != "saveProfile"
+                || !valid_model(selected)
+                || url != text(a, "url")
+                || protocol != text(a, "protocol")
+                || !text(a, "key").is_empty()
+                || a["clear"] == true
+                || a["envKey"] == true
+            {
+                return Err("账号连接的授权来源不可修改，请另建连接".into());
+            }
+            if db.execute("UPDATE profiles SET model=?1,name=?2 WHERE id=?3 AND (model=?1 OR NOT EXISTS(SELECT 1 FROM jobs WHERE profile=?3 AND enabled=1))",params![selected,label,k]).map_err(err)?!=1{
+                return Err("请先暂停使用此连接的定时计划".into());
+            }
+            return Ok(k.into());
+        }
         if url != valid_url(text(a, "url"))? || protocol != text(a, "protocol") {
             return Err("请新建连接以更改地址或协议，防止原密钥外发".into());
         }
@@ -76,12 +144,12 @@ pub fn configure(db: &Connection, keys: &Secrets, a: &V) -> Result<V> {
     let protocol = text(a, "protocol");
     let model = text(a, "model").trim();
     let url = valid_url(text(a, "url"))?;
-    if !matches!(protocol, "responses" | "chat" | "claude" | "gemini")
-        || model.is_empty()
-        || model.len() > 200
-        || model.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
+    if !matches!(protocol, "responses" | "chat" | "claude" | "gemini") || !valid_model(model) {
         return Err("请检查协议和模型 ID".into());
+    }
+    let opts = options(a, true);
+    if opts["envKey"] == true && env_var(&url, protocol).is_none() {
+        return Err("当前地址或协议不支持从环境变量读取密钥".into());
     }
     let mut key = text(a, "key").trim().to_string();
     if key.len() > 1500 || key.chars().any(|c| !c.is_ascii_graphic()) {
@@ -89,7 +157,7 @@ pub fn configure(db: &Connection, keys: &Secrets, a: &V) -> Result<V> {
     }
     let mut remember = a["remember"] == true;
     if !orig.is_empty() && a["clear"] != true && key.is_empty() {
-        let old = load(db, &cache, &k)?;
+        let old = stored(db, &cache, &k)?;
         key = old.key;
     }
     if a["clear"] == true {
@@ -110,6 +178,11 @@ pub fn configure(db: &Connection, keys: &Secrets, a: &V) -> Result<V> {
         forget(&k)?
     }
     db.execute("INSERT INTO profiles VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,model=excluded.model,remember=excluded.remember",params![k,label,protocol,url,model,remember]).map_err(err)?;
+    db.execute(
+        "INSERT OR REPLACE INTO profile_options VALUES(?,?)",
+        params![k, opts.to_string()],
+    )
+    .map_err(err)?;
     if remember {
         cache.remove(&k);
     } else {
@@ -124,6 +197,11 @@ pub fn forget(k: &str) -> Result<()> {
     }
 }
 pub fn load(db: &Connection, cache: &HashMap<String, String>, k: &str) -> Result<Profile> {
+    let mut p = stored(db, cache, k)?;
+    p.environment();
+    Ok(p)
+}
+pub(crate) fn stored(db: &Connection, cache: &HashMap<String, String>, k: &str) -> Result<Profile> {
     let (model, protocol, url, remember): (String, String, String, bool) = db
         .query_row(
             "SELECT model,protocol,url,remember FROM profiles WHERE id=?",
@@ -138,10 +216,38 @@ pub fn load(db: &Connection, cache: &HashMap<String, String>, k: &str) -> Result
     } else {
         cache.get(k).cloned().unwrap_or_default()
     };
+    let opts: String = db
+        .query_row(
+            "SELECT coalesce((SELECT options FROM profile_options WHERE profile=?),'{}')",
+            [k],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    let options: V = serde_json::from_str(&opts).map_err(err)?;
+    let access = text(&options, "access");
+    let url = if protocol == "acp" {
+        crate::acp::command(access)?;
+        if url != format!("acp://{access}") || access != text(&options, "family") || !key.is_empty()
+        {
+            return Err("请重新添加客户端连接".into());
+        }
+        url
+    } else {
+        if !access.is_empty()
+            && (access != "openrouter"
+                || url != crate::openrouter::BASE
+                || protocol != "chat"
+                || key.is_empty())
+        {
+            return Err("请在模型中心重新添加 OpenRouter 账号连接".into());
+        }
+        valid_url(&url)?
+    };
     Ok(Profile {
+        options,
         model,
         protocol,
-        url: valid_url(&url)?,
+        url,
         key,
     })
 }
@@ -191,7 +297,68 @@ fn parts(m: &V, p: &str) -> V {
     V::Array(out)
 }
 impl Profile {
+    pub fn environment(&mut self) {
+        if self.key.is_empty() && self.options["envKey"] == true {
+            if let Some(name) = env_var(&self.url, &self.protocol) {
+                let key = std::env::var(name).unwrap_or_default();
+                let key = key.trim();
+                if key.len() <= 1500 && key.bytes().all(|b| b.is_ascii_graphic()) {
+                    self.key = key.into();
+                }
+            }
+        }
+    }
+    pub fn select(&mut self, model: &str, selection: &V) -> Result<()> {
+        if !model.is_empty() {
+            if !valid_model(model) {
+                return Err("模型 ID 无效".into());
+            }
+            self.model = model.to_string();
+        }
+        if selection.is_object() {
+            for k in ["serviceTier", "reasoningEffort"] {
+                self.options[k] = selection[k].clone();
+            }
+        }
+        Ok(())
+    }
     pub fn payload(&self, history: &[V], sys: &str) -> (String, V) {
+        let (path, mut body) = self.base_payload(history, sys);
+        if !matches!(self.protocol.as_str(), "responses" | "chat") {
+            return (path, body);
+        }
+        let opts = &self.options;
+        let effort = text(opts, "reasoningEffort");
+        let u = Url::parse(&self.url).ok();
+        let host = u.as_ref().and_then(|s| s.host_str()).unwrap_or("");
+        if !text(opts, "serviceTier").is_empty() {
+            body["service_tier"] = opts["serviceTier"].clone();
+        }
+        if !effort.is_empty() {
+            match host {
+                "dashscope.aliyuncs.com" | "api.siliconflow.cn" | "api.siliconflow.com" => {
+                    body["enable_thinking"] = (effort == "enabled").into()
+                }
+                "open.bigmodel.cn"
+                | "api.z.ai"
+                | "tokenhub.tencentmaas.com"
+                | "ark.cn-beijing.volces.com" => body["thinking"] = json!({"type":effort}),
+                _ if self.protocol == "responses" || host == "openrouter.ai" => {
+                    body["reasoning"] = json!({"effort":if effort=="disabled"{"none"}else{effort}})
+                }
+                "api.deepseek.com" => {
+                    body["thinking"] =
+                        json!({"type":if effort=="disabled"{"disabled"}else{"enabled"}});
+                    if !matches!(effort, "enabled" | "disabled") {
+                        body["reasoning_effort"] = effort.into();
+                    }
+                }
+                _ => body["reasoning_effort"] = effort.into(),
+            }
+        }
+        (path, body)
+    }
+    fn base_payload(&self, history: &[V], sys: &str) -> (String, V) {
         let p = self.protocol.as_str();
         let model = &self.model;
         let mut msgs = history
@@ -251,8 +418,14 @@ impl Profile {
         output: &mut Reply,
         mut update: impl FnMut(&str),
     ) -> Result<()> {
+        if self.protocol == "acp" {
+            return Err("官方客户端连接不支持 API 请求".into());
+        }
         let (path, mut payload) = self.payload(history, sys);
-        if self.protocol == "chat" && self.url == "https://api.openai.com/v1" {
+        if self.protocol == "chat"
+            && (self.url == "https://api.openai.com/v1"
+                || self.options["requestStreamUsage"] == true)
+        {
             payload["stream_options"] = json!({"include_usage":true})
         }
         let mut req = http
@@ -368,6 +541,7 @@ pub struct Reply {
     pub cached: Option<i64>,
     pub media: Vec<V>,
     pub downloads: Vec<V>,
+    pub tool_cost: f64,
     pub limits: Option<V>,
     done: bool,
 }

@@ -12,8 +12,10 @@ import {
   type Doc,
   formats,
 } from "./core";
+import { track } from "./activity";
 import { Modal } from "./views";
 type Run = {
+  mid: number | null;
   id: number;
   job: string;
   title: string;
@@ -182,7 +184,7 @@ export function Dest({ j, edit }: { j: Job; edit: (j: Job) => void }) {
         <label>
           筛选接收会话
           <input
-            placeholder="搜索历史标题"
+            placeholder="搜索会话、项目或分组"
             value={q}
             onChange={(e) => search(e.target.value)}
           />
@@ -225,11 +227,13 @@ export function Dest({ j, edit }: { j: Job; edit: (j: Job) => void }) {
 export function Runs({
   meta,
   tick,
+  refresh,
   close,
   open,
 }: {
   meta: Meta;
   tick: number;
+  refresh: () => void;
   close: () => void;
   open: (id: string) => void;
 }) {
@@ -237,7 +241,7 @@ export function Runs({
     [id, job] = useState(""),
     [state, filter] = useState("");
   useEffect(() => {
-    void api<Run[]>("runs", { id }).then(set);
+    void api<Run[]>("runs", { id, paused: meta.paused }).then(set);
   }, [id, tick]);
   return (
     <Modal title="运行记录" close={close} wide>
@@ -281,6 +285,27 @@ export function Runs({
                 查看结果
               </button>
             )}
+            {r.state !== "running" && r.state !== "paused" && (
+              <button
+                onClick={async () => {
+                  if (
+                    !(await confirm(
+                      "移除这次运行记录？计划、对话和成果会保留。",
+                    ))
+                  )
+                    return;
+                  await api("removeRun", {
+                    id: r.job,
+                    run: r.id,
+                    mid: r.mid,
+                    started: r.started,
+                  });
+                  refresh();
+                }}
+              >
+                移除记录
+              </button>
+            )}
           </div>
         ))}
       {!rows.length && <p>暂无运行记录</p>}
@@ -319,13 +344,22 @@ export function PlanBatch({
                   selected.length +
                   " 项计划？" +
                   (mode === "resume"
-                    ? "仅启用已有连接且时间有效的计划，可能产生费用。"
+                    ? "过期单次计划将跳过，周期计划从下一次开始。启用后可能产生费用。"
                     : "保留已有运行记录。"),
               ))
             )
               return;
             try {
-              await api("jobBatch", { ids: selected, mode });
+              const { skipped } = await api<{ skipped: string[] }>("jobBatch", {
+                ids: selected,
+                mode,
+              });
+              if (skipped.length)
+                info(
+                  "跳过 " +
+                    skipped.length +
+                    " 个过期单次计划，请重新设置时间。",
+                );
             } catch (e) {
               info(String(e));
               return;
@@ -366,52 +400,23 @@ export function Organize({
   async function download() {
     wait(true);
     try {
-      const { default: Zip } = await import("jszip");
-      const zip = new Zip();
-      for (const mid of ids) {
-        const [task] = await api<Task[]>("result", { mid });
-        const [edit] = await api<{ body: string }[]>("versions", { mid });
-        const name =
-          (task.title || rows.find((x) => x.id === mid)?.title || "成果")
-            .replace(/[\\/:*?"<>|]/g, "_")
-            .slice(0, 60) +
-          "-" +
-          mid;
-        if (task.tool === "snippet") {
-          const suffix =
-            task.filename?.match(/\.([a-z0-9]+(?:\.txt)?)$/i)?.[1] || "txt";
-          zip.file(name + "." + suffix, task.body);
-        } else if (task.tool === "image") {
-          const [row] = await api<{ media: string }[]>("media", { mid });
-          for (const img of JSON.parse(row.media))
-            zip.file(name + "." + img.name.split(".").pop(), img.data, {
-              base64: true,
-            });
-        } else if (task.original && !edit) {
-          zip.file(
-            name + "." + task.original.split(".").pop(),
-            await api<string>("original", { mid }),
-            { base64: true },
-          );
-        } else {
-          const ext = formats[task.workflow ?? 0];
-          const format = ext || "md";
-          zip.file(
-            name + "." + format,
-            await (
-              await import("./export")
-            ).encode(edit?.body || task.body, format),
-          );
-        }
-      }
-      if (
-        await api<boolean>("export", {
-          name: "LeysenaAI 成果",
-          ext: "zip",
-          encoded: await zip.generateAsync({ type: "base64" }),
-        })
-      )
-        info("已导出所选成果");
+      await track(
+        "批量导出成果",
+        async (stopped) => {
+          const encoded = await bundle(ids, rows, stopped, confirm);
+          if (!encoded) return null;
+          if (
+            await api<boolean>("export", {
+              name: "LeysenaAI 成果",
+              ext: "zip",
+              encoded,
+            })
+          )
+            info("已导出所选成果");
+          else return null;
+        },
+        true,
+      );
     } catch (e) {
       info(String(e));
     } finally {
@@ -458,4 +463,93 @@ export function Organize({
       </button>
     </div>
   );
+}
+
+export async function bundle(
+  ids: number[],
+  rows: Task[],
+  stopped: () => boolean,
+  approve: (message: string) => Promise<boolean>,
+) {
+  const { default: Zip } = await import("jszip");
+  const zip = new Zip();
+  let allowed = false;
+  for (const mid of ids) {
+    if (stopped()) return null;
+    const [task] = await api<Task[]>("result", { mid });
+    const [edit] = await api<{ body: string }[]>("versions", { mid });
+    const name =
+      (task.title || rows.find((x) => x.id === mid)?.title || "成果")
+        .replace(/[\\/:*?"<>|]/g, "_")
+        .slice(0, 60) +
+      "-" +
+      mid;
+    if (task.tool === "compute" || task.tool === "auto") {
+      const [media] = await api<{ downloads: string; profile: string }[]>(
+        "media",
+        { mid },
+      );
+      const files = JSON.parse(media?.downloads || "[]") as {
+        name: string;
+        id?: string;
+        container: string;
+        file: string;
+        cached?: boolean;
+        origin?: string;
+      }[];
+      if (!allowed && files.some((f) => !f.cached)) {
+        allowed = await approve(
+          "所选成果含分析文件，允许向各文件的原始服务请求本地未缓存的文件并加入 ZIP？",
+        );
+        if (!allowed) return null;
+      }
+      for (const [i, f] of files.entries()) {
+        if (stopped()) return null;
+        const bytes = await api<string>("download", {
+          id: media.profile,
+          ...f,
+        });
+        const base = (f.name || "文件")
+          .split(/[\\/]/)
+          .pop()!
+          .replace(/[\u0000-\u001f:*?"<>|]/g, "_")
+          .slice(-140);
+        zip.file(name + "/" + (i + 1) + "-" + base, bytes, { base64: true });
+      }
+    }
+    if (task.tool === "snippet") {
+      const suffix =
+        task.filename?.match(/\.([a-z0-9]+(?:\.txt)?)$/i)?.[1] || "txt";
+      zip.file(name + "." + suffix, edit?.body ?? task.body);
+    } else if (task.tool === "image") {
+      const [row] = await api<{ media: string }[]>("media", { mid });
+      for (const [i, img] of JSON.parse(row.media).entries())
+        zip.file(
+          name + "-" + (i + 1) + "." + img.name.split(".").pop(),
+          img.data,
+          {
+            base64: true,
+          },
+        );
+    } else if (task.original && !edit) {
+      zip.file(
+        name + "." + task.original.split(".").pop(),
+        await api<string>("original", { mid }),
+        { base64: true },
+      );
+    } else {
+      const ext = formats[task.workflow ?? 0];
+      const format = ext || "md";
+      zip.file(
+        name + "." + format,
+        await (
+          await import("./export")
+        ).encode(edit?.body || task.body, format),
+      );
+    }
+  }
+  if (stopped()) return null;
+  const encoded = await zip.generateAsync({ type: "base64" });
+  if (stopped()) return null;
+  return encoded;
 }

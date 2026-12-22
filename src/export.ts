@@ -1,4 +1,4 @@
-import { api } from "./core";
+import { api, formats } from "./core";
 import { excelBytes, csvBytes, unwrap } from "./sheets";
 async function pdfBytes(body: string): Promise<Uint8Array> {
   const worker = new Worker(new URL("./pdf.worker.ts", import.meta.url), {
@@ -87,15 +87,41 @@ export async function save(
   openFile = false,
 ) {
   const bytes = await encode(body, ext);
-  const encoded = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(",")[1]);
-    reader.onerror = () => reject(Error("文件编码失败"));
-    reader.readAsDataURL(new Blob([Uint8Array.from(bytes)]));
-  });
+  const encoded = await base64(bytes);
   if (openFile) {
     await api("openDocument", { ext, encoded });
     return false;
   }
   return api<boolean>("export", { name, ext, encoded });
+}
+export function base64(bytes: Uint8Array) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1]);
+    reader.onerror = () => reject(Error("文件编码失败"));
+    reader.readAsDataURL(new Blob([Uint8Array.from(bytes)]));
+  });
+}
+const archiving = new Set<number>();
+export async function originals(
+  refresh: () => void,
+  info: (s: string) => void,
+) {
+  const rows =
+    await api<{ id: number; workflow: number; body: string }[]>(
+      "pendingOriginals",
+    );
+  for (const { id: mid, workflow, body } of rows) {
+    if (archiving.has(mid)) continue;
+    archiving.add(mid);
+    try {
+      const encoded = await base64(await encode(body, formats[workflow]));
+      await api("saveOriginal", { mid, body, workflow, encoded });
+      refresh();
+    } catch (e) {
+      info("办公原件生成失败，已保留正文 · " + String(e));
+    } finally {
+      archiving.delete(mid);
+    }
+  }
 }

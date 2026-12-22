@@ -1,14 +1,21 @@
 import { sheetText, readSheets } from "./sheets";
 import { invoke } from "@tauri-apps/api/core";
 export const api = <T = void>(op: string, params: object = {}) =>
-  invoke<T>("action", { a: { op, ...params } });
+  invoke<T>("action", { a: { ...params, op } });
 export type Profile = {
+  member?: number;
+  access?: import("./providers").Access;
+  family?: string;
   id: string;
   name: string;
   protocol: string;
   url: string;
   model: string;
   remember: number;
+  serviceTier?: string;
+  reasoningEffort?: string;
+  requestStreamUsage?: number;
+  envKey?: number;
 };
 export type Folder = {
   id: string;
@@ -28,6 +35,7 @@ export type Chat = {
   folder: string;
   profile: string;
   folderName?: string;
+  fixedModel?: string;
 };
 export type Job = {
   id: string;
@@ -39,6 +47,12 @@ export type Job = {
   repeat: string;
   enabled: number;
   last_chat: string;
+  originChat?: string;
+  project?: string;
+  locked?: number;
+  fixedModel?: string;
+  service?: string;
+  service_model?: string;
   minutes?: number;
   delivery?: string;
   docs?: string;
@@ -57,9 +71,10 @@ export type Doc = {
   length: number;
   created: number;
 };
-export type Attachment = { name: string; text: string };
+export type Attachment = { id?: string; name: string; text: string };
 export type Picture = { name: string; mediaType: string; data: string };
 export type Msg = {
+  reviewId?: string;
   id: number;
   user: number;
   body: string;
@@ -67,6 +82,7 @@ export type Msg = {
   model: string;
   state: string;
   notice: string;
+  source?: number;
   workflow: number | null;
   favorite: number;
   input: number | null;
@@ -80,6 +96,9 @@ export type Msg = {
   original?: string;
 };
 export type Task = Msg & {
+  run?: number;
+  latest?: number;
+  fileNames?: string;
   filename?: string;
   chat: string;
   title: string;
@@ -88,6 +107,8 @@ export type Task = Msg & {
 export type Draft = {
   tool?: string;
   paths?: string[];
+  previousRequest?: string;
+  continuation?: "preview" | "inspect";
   body: string;
   files: Attachment[];
   images: Picture[];
@@ -101,6 +122,9 @@ export const empty = (): Draft => ({
 });
 export const labels: Record<string, string> = {
   running: "进行中",
+  paused: "已暂停",
+  partial: "部分完成",
+  skipped: "已跳过",
   done: "已完成",
   stopped: "已停止",
   failed: "失败",
@@ -149,33 +173,7 @@ export const examples = [
   "本周完成新版首页方案和内部评审。\n已整理 8 条用户反馈，其中 3 条进入设计排期。\n风险：埋点口径仍待数据团队确认。\n下周计划完成试用入口、补充引导文案并安排走查。",
   "面向采购团队负责人介绍采购智能体。用 6 页说明采购痛点、需求归类、比价与审批、人工复核和试点计划。",
 ];
-export const presets = [
-  ["OpenAI", "responses", "https://api.openai.com/v1"],
-  ["DeepSeek", "chat", "https://api.deepseek.com"],
-  [
-    "通义千问 · 百炼",
-    "chat",
-    "https://dashscope.aliyuncs.com/compatible-mode/v1",
-  ],
-  ["Kimi · 月之暗面", "chat", "https://api.moonshot.cn/v1"],
-  ["混元 · 腾讯云", "chat", "https://tokenhub.tencentmaas.com/v1"],
-  ["智谱 GLM", "chat", "https://open.bigmodel.cn/api/paas/v4"],
-  ["豆包 · 火山方舟", "chat", "https://ark.cn-beijing.volces.com/api/v3"],
-  ["MiniMax", "chat", "https://api.minimax.cn/v1"],
-  ["硅基流动", "chat", "https://api.siliconflow.cn/v1"],
-  ["Anthropic Claude", "claude", "https://api.anthropic.com/v1"],
-  [
-    "Google Gemini",
-    "gemini",
-    "https://generativelanguage.googleapis.com/v1beta",
-  ],
-  ["OpenRouter", "chat", "https://openrouter.ai/api/v1"],
-  ["Grok · xAI", "chat", "https://api.x.ai/v1"],
-  ["Mistral", "chat", "https://api.mistral.ai/v1"],
-  ["Ollama", "chat", "http://localhost:11434/v1"],
-  ["LM Studio", "chat", "http://localhost:1234/v1"],
-  ["自定义 API", "chat", ""],
-];
+export { presets } from "./providers";
 export const docsAccept = ".txt,.md,.docx,.xlsx,.pptx,.csv,.tsv,.pdf";
 export async function readFile(f: File): Promise<Attachment> {
   const ext = f.name.split(".").at(-1)?.toLowerCase();

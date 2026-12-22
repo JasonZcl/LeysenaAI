@@ -11,7 +11,7 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
     time::{timeout, Duration},
 };
-struct Session {
+pub(super) struct Session {
     _process: Child,
     _cwd: tempfile::TempDir,
     input: ChildStdin,
@@ -19,24 +19,113 @@ struct Session {
     seq: i32,
 }
 use std::path::{Path, PathBuf};
+pub(super) fn member_root(db: &Path) -> Result<PathBuf> {
+    let root = db.with_file_name("MemberProfiles");
+    if root.is_symlink() {
+        return Err("账号目录不能指向链接".into());
+    }
+    std::fs::create_dir_all(&root).map_err(err)?;
+    Ok(root)
+}
 pub fn scope(db: &Path, id: &str) -> Result<Option<PathBuf>> {
     if id.is_empty() {
         return Ok(None);
     }
     let uuid = uuid::Uuid::parse_str(id).map_err(|_| "无效的连接编号")?;
-    let dir = db.with_file_name("MemberProfiles").join(uuid.to_string());
-    if dir.is_symlink() || dir.parent().is_some_and(|v| v.is_symlink()) {
+    let dir = member_root(db)?.join(uuid.to_string());
+    if dir.is_symlink() {
         return Err("账号目录不能指向链接".into());
     }
     std::fs::create_dir_all(&dir).map_err(err)?;
     Ok(Some(dir))
 }
+// Finder-launched apps do not inherit the terminal's nvm/Homebrew PATH.
+// Keep the npm launcher and its node runtime together without running a shell.
+#[cfg(all(target_os = "macos", any(test, not(feature = "smoke"))))]
+fn mac_cli(path: &std::ffi::OsStr, home: Option<&Path>, program: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<_> = std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .collect();
+    if let Some(home) = home {
+        let versions = home.join(".nvm/versions/node");
+        let mut installed: Vec<_> = std::fs::read_dir(versions)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let version = name
+                    .to_str()?
+                    .strip_prefix('v')?
+                    .split('.')
+                    .map(str::parse::<u32>)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .ok()?;
+                let bin = entry.path().join("bin");
+                (version.len() == 3 && bin.join("node").is_file()).then_some((version, bin))
+            })
+            .collect();
+        installed.sort_by(|a, b| b.0.cmp(&a.0));
+        dirs.extend(installed.into_iter().map(|(_, bin)| bin));
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".antigravity/bin"));
+    }
+    dirs.extend(
+        [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/Applications/Codex.app/Contents/Resources",
+        ]
+        .map(PathBuf::from),
+    );
+    dirs.into_iter()
+        .map(|d| d.join(program))
+        .find(|p| p.is_file())
+}
+#[cfg(not(feature = "smoke"))]
+pub(super) fn installed(program: &str) -> Command {
+    #[cfg(all(target_os = "macos", not(feature = "smoke")))]
+    {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let bin = mac_cli(&path, std::env::home_dir().as_deref(), program)
+            .unwrap_or_else(|| PathBuf::from(program));
+        let mut cmd = Command::new(&bin);
+        if let Some(dir) = bin.parent().filter(|d| d.is_absolute()) {
+            if let Ok(full) = std::env::join_paths(
+                std::iter::once(dir.to_owned()).chain(std::env::split_paths(&path)),
+            ) {
+                cmd.env("PATH", full);
+            }
+        }
+        cmd
+    }
+    #[cfg(windows)]
+    {
+        Command::new(format!("{program}.exe"))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Command::new(program)
+    }
+}
 fn codex(home: Option<&Path>) -> Command {
-    let mut cmd = Command::new(if cfg!(windows) { "codex.exe" } else { "codex" });
+    #[cfg(not(feature = "smoke"))]
+    let mut cmd = installed("codex");
+    #[cfg(feature = "smoke")]
+    let mut cmd = {
+        let mut cmd = Command::new("node");
+        cmd.args([
+            "--input-type=commonjs",
+            "-e",
+            include_str!("../../tests/mock-codex.cjs"),
+            "--",
+        ]);
+        cmd
+    };
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
     if let Some(path) = home {
-        cmd.env("CODEX_HOME", path);
+        cmd.env("CODEX_HOME", path).env_remove("CODEX_ACCESS_TOKEN");
     }
     cmd.kill_on_drop(true)
         .stderr(Stdio::null())
@@ -45,7 +134,7 @@ fn codex(home: Option<&Path>) -> Command {
     cmd
 }
 impl Session {
-    async fn open(home: Option<&Path>) -> Result<Self> {
+    pub(super) async fn open(home: Option<&Path>) -> Result<Self> {
         let dir = tempfile::tempdir().map_err(err)?;
         let mut child = codex(home)
             .args([
@@ -81,7 +170,7 @@ impl Session {
             .await
             .map_err(err)
     }
-    async fn read(&mut self) -> Result<V> {
+    pub(super) async fn read(&mut self) -> Result<V> {
         let line = self
             .lines
             .next_line()
@@ -90,7 +179,7 @@ impl Session {
             .ok_or("Codex 已结束，请检查版本和登录状态")?;
         serde_json::from_str(&line).map_err(|_| "Codex 返回格式不兼容".into())
     }
-    async fn request(&mut self, method: &str, params: V) -> Result<V> {
+    pub(super) async fn request(&mut self, method: &str, params: V) -> Result<V> {
         self.seq += 1;
         self.write(json!({"id":self.seq,"method":method,"params":params}))
             .await?;
@@ -104,7 +193,36 @@ impl Session {
             }
         }
     }
-    async fn account(&mut self) -> Result<V> {
+    // Keep the server's visible default first. Older CLI versions may omit isDefault.
+    pub(super) async fn models(&mut self) -> Result<Vec<String>> {
+        let mut models = Vec::new();
+        let mut cursor = V::Null;
+        for _ in 0..10 {
+            let page = self
+                .request("model/list", json!({"limit":100,"cursor":cursor}))
+                .await?;
+            for item in page["data"].as_array().into_iter().flatten() {
+                let name = text(item, "model");
+                if item["hidden"] == true
+                    || !crate::model::valid_model(name)
+                    || models.iter().any(|s| s == name)
+                {
+                    continue;
+                }
+                if item["isDefault"] == true {
+                    models.insert(0, name.to_owned())
+                } else {
+                    models.push(name.to_owned())
+                }
+            }
+            cursor = page["nextCursor"].clone();
+            if !cursor.is_string() || cursor == "" {
+                break;
+            }
+        }
+        Ok(models)
+    }
+    pub(super) async fn account(&mut self) -> Result<V> {
         let r = self
             .request("account/read", json!({"refreshToken":false}))
             .await?;
@@ -155,6 +273,12 @@ pub async fn account(a: &V, path: &Path) -> Result<V> {
     timeout(Duration::from_secs(40), async {
         let mut s = Session::open(home.as_deref()).await?;
         let user = s.account().await?;
+        if a["op"] == "memberModels" {
+            if user != a["account"] {
+                return Err("会员账号已更改，请重新读取额度".into());
+            }
+            return Ok(json!(s.models().await?));
+        }
         let limits = s.request("account/rateLimits/read", json!({})).await?;
         if text(a, "op") == "resetQuota" {
             if user != a["account"]
@@ -183,6 +307,7 @@ pub async fn account(a: &V, path: &Path) -> Result<V> {
 pub async fn chat(
     home: Option<&Path>,
     expected: &str,
+    search: bool,
     model: &str,
     history: &[V],
     system: &str,
@@ -193,7 +318,8 @@ pub async fn chat(
  let mut s=Session::open(home).await?;
  let account=s.account().await?;
  if expected.is_empty()||text(&account,"email")!=expected{return Err("ChatGPT 账号已变化，请在模型中心重新绑定".into())}
- let r=s.request("thread/start",json!({"model":model,"sandbox":"read-only","approvalPolicy":"never","ephemeral":true,"developerInstructions":format!("仅返回文本回答，禁止调用任何工具、读取文件或执行命令。{system}")})).await?;
+ let instruction=if search{"仅使用联网搜索工具检索并附来源，禁止其他工具、读取本地文件或执行命令。"}else{"仅返回文本回答，禁止调用任何工具、读取文件或执行命令。"};
+ let r=s.request("thread/start",json!({"model":model,"sandbox":"read-only","approvalPolicy":"never","ephemeral":true,"config":{"web_search":if search{"live"}else{"disabled"},"features.shell_tool":false},"developerInstructions":format!("{instruction}{system}")})).await?;
  let thread=&r["thread"]["id"];
  let mut input=vec![];
  for m in history{
@@ -221,6 +347,26 @@ pub async fn chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finder_can_locate_codex_in_nvm() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".nvm/versions/node");
+        for version in ["v18.2.0", "v24.9.1", "v24.22.2"] {
+            let bin = dir.join(version).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("node"), "").unwrap();
+            std::fs::write(bin.join("codex"), "").unwrap();
+        }
+        assert_eq!(
+            mac_cli(
+                std::ffi::OsStr::new("/usr/bin:/bin"),
+                Some(home.path()),
+                "codex"
+            ),
+            Some(dir.join("v24.22.2/bin/codex"))
+        );
+    }
     #[test]
     fn isolated_signin_scope_is_derived_only_from_uuids() {
         let temp = tempfile::tempdir().unwrap();

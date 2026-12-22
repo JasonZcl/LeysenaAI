@@ -2,83 +2,12 @@ import { api, type Job, type Draft, when, repeats } from "./core";
 import { useState } from "react";
 import { Modal } from "./views";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { matchingJobs } from "./intent";
+import { bindingJobs, matchingJobs } from "./intent";
 export { scheduleIntent } from "./intent";
-function number(raw: string) {
-  if (!raw) return 0;
-  if (/^\d+$/.test(raw)) return Number(raw);
-  const digits = "零一二三四五六七八九";
-  raw = raw.replace("两", "二");
-  if (raw.includes("十")) {
-    const [a, b] = raw.split("十");
-    return (a ? digits.indexOf(a) : 1) * 10 + (b ? digits.indexOf(b) : 0);
-  }
-  return Math.max(0, digits.indexOf(raw));
-}
-export function scheduleDraft(
-  d: Draft,
-  model: string,
-  chat: string,
-  now = new Date(),
-): Job {
-  const b = d.body.trim();
-  const interval = b.match(
-    /每(?:隔)?\s*(\d+|[一二三四五六七八九十两]+)\s*(分钟|小时)/,
-  );
-  const repeat = interval
-    ? "interval"
-    : /工作日/.test(b)
-      ? "weekdays"
-      : /每周/.test(b)
-        ? "weekly"
-        : /每天|每日/.test(b)
-          ? "daily"
-          : "once";
-  const minutes = interval
-    ? Math.max(1, number(interval[1])) * (interval[2] === "小时" ? 60 : 1)
-    : 5;
-  const clock = b.match(
-    /(上午|下午|晚上|早上|中午)?\s*(\d{1,2}|[一二三四五六七八九十两]+)\s*(?:点|:|：)(\d\d?|半)?/,
-  );
-  const t = new Date(now);
-  let hr = clock ? number(clock[2]) : 9;
-  if (clock?.[1] && ["下午", "晚上", "中午"].includes(clock[1]) && hr < 12)
-    hr += 12;
-  t.setHours(hr, clock?.[3] === "半" ? 30 : Number(clock?.[3] || 0), 0, 0);
-  const week = b.match(/(?:每周|下周)([一二三四五六日天])/);
-  if (week) {
-    const target = "日一二三四五六".indexOf(week[1].replace("天", "日"));
-    const diff = (7 + target - t.getDay()) % 7;
-    t.setDate(t.getDate() + (diff || (+t <= +now ? 7 : 0)));
-  } else if (+t <= +now || b.includes("明天")) t.setDate(t.getDate() + 1);
-  if (repeat === "weekdays")
-    while ([6, 0].includes(t.getDay())) t.setDate(t.getDate() + 1);
-  const prompt = b
-    .replace(
-      /^(?:请|帮我|请帮我)?(?:创建|新增|添加|设置|安排)?(?:一个)?(?:定时任务|定时提醒)?[：:,，\s]*/,
-      "",
-    )
-    .replace(interval?.[0] || "", "")
-    .replace(/^(每天|每日|每个工作日|工作日|每周[一二三四五六日天]|明天)/, "")
-    .replace(clock?.[0] || "", "")
-    .replace(/^[，,：:\s]+/, "");
-  return {
-    id: "",
-    name: prompt.slice(0, 32) || "定时任务",
-    at: interval ? +now + minutes * 60000 : +t,
-    prompt,
-    profile: model,
-    repeat,
-    minutes,
-    delivery: chat,
-    workflow: d.workflow,
-    tool: d.tool === "search" ? "search" : "",
-    enabled: 1,
-    last_chat: "",
-  };
-}
+export { scheduleDraft } from "./timing";
 export function BindJobs({
   jobs,
+  folder,
   chat,
   body,
   mode,
@@ -86,22 +15,24 @@ export function BindJobs({
   done,
 }: {
   jobs: Job[];
+  folder: string;
   chat: string;
   body: string;
   mode: "list" | "bind" | "remove";
   close: () => void;
   done: (chat: string) => void;
 }) {
-  const list = mode === "remove" ? matchingJobs(jobs, chat, body) : jobs;
+  const [list] = useState(() =>
+    mode === "remove" ? matchingJobs(jobs, chat, body) : jobs,
+  );
   const [error, notice] = useState("");
-  const [ids, pick] = useState(
-    list
-      .filter((j) =>
-        mode === "remove"
-          ? list.length === 1
-          : body.includes(j.name) || list.length === 1 || body.includes("全部"),
-      )
-      .map((j) => j.id),
+  const [ids, pick] = useState(() =>
+    (mode === "bind"
+      ? bindingJobs(list, body)
+      : mode === "remove" && list.length === 1
+        ? list
+        : []
+    ).map((j) => j.id),
   );
   return (
     <Modal
@@ -134,7 +65,7 @@ export function BindJobs({
           <span>
             {j.name}
             <small>
-              {repeats[j.repeat]} · {when(j.at)}{" "}
+              {repeats[j.repeat]} · {j.at ? when(j.at) : "已结束"}{" "}
               {j.delivery === chat && chat ? "已绑定" : ""}
             </small>
           </span>
@@ -157,7 +88,16 @@ export function BindJobs({
             try {
               const target = await api<string>("bindPlans", {
                 id: chat,
+                folder,
                 ids,
+                expected: Object.fromEntries(
+                  list
+                    .filter((j) => ids.includes(j.id))
+                    .map((j) => [
+                      j.id,
+                      { name: j.name, delivery: j.delivery || "" },
+                    ]),
+                ),
                 remove: mode === "remove",
               });
               done(target);

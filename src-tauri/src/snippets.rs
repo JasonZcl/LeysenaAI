@@ -148,6 +148,46 @@ pub fn index(db: &Connection, mid: i64, body: &str, legacy: Option<(&V, &V, &str
     }
     Ok(())
 }
+pub fn reports(db: &Connection, mid: i64, body: &str, files: &[V]) -> Result<()> {
+    let Some(raw) = body
+        .find('{')
+        .zip(body.rfind('}'))
+        .and_then(|(i, j)| body.get(i..=j))
+    else {
+        return Ok(());
+    };
+    let Ok(v) = serde_json::from_str::<V>(raw) else {
+        return Ok(());
+    };
+    let mut items = vec![];
+    for (i, file) in files.iter().enumerate() {
+        let path = text(file, "name");
+        if let Some(value) = v["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|item| item["path"] == path && item["content"].is_string())
+        {
+            let before = text(file, "text");
+            let after = text(value, "content");
+            if before == after {
+                continue;
+            }
+            let name = path.rsplit(['/', '\\']).next().unwrap_or("文件");
+            let left = before
+                .lines()
+                .zip(after.lines())
+                .take_while(|(a, b)| a == b)
+                .count();
+            items.push(serde_json::json!({"name":format!("{}-{name}-改动.md",i+1),"text":format!("# {path}\n\n模型建议，实际写回请核对项目文件。\n\n原文件 {} 行，建议版本 {} 行。首处差异在第 {} 行。",before.lines().count(),after.lines().count(),left+1)}));
+        }
+    }
+    if !items.is_empty() {
+        let msg = serde_json::json!({"isCodeSuggestion":true,"codeArtifacts":items});
+        index(db, mid, "", Some((&msg, &V::Null, "")))?;
+    }
+    Ok(())
+}
 pub fn upgrade(db: &Connection) -> Result<()> {
     if store::pref(db, "snippetIndex")? == true {
         return Ok(());

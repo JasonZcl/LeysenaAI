@@ -61,6 +61,7 @@ fn open(app: &AppHandle, back: bool) -> Result<()> {
     }
     let db = store::connect(&app.state::<Workspace>().path)?;
     let proxy = store::pref(&db, "proxy")?;
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut builder = WebviewWindowBuilder::new(app, SITE, WebviewUrl::External(url))
         .title("ChatGPT 用量 · 请在主窗口点击「读取当前页」")
         .inner_size(900., 720.)

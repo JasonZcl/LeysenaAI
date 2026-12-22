@@ -1,6 +1,11 @@
 import http from "node:http";
 let n = 0;
 const server = http.createServer((req, res) => {
+  if (req.url === "/v1/containers/c1/files/f1/content") {
+    res.writeHead(200);
+    res.end("item,quantity\nA,18");
+    return;
+  }
   if (req.url === "/v1/models" || req.url === "/v1/api/balance") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(
@@ -53,6 +58,16 @@ const server = http.createServer((req, res) => {
                   text: compute ? "计算完成" : "检索完成",
                   annotations: [
                     { type: "url_citation", url: "https://example.org/docs" },
+                    ...(compute
+                      ? [
+                          {
+                            type: "container_file_citation",
+                            container_id: "c1",
+                            file_id: "f1",
+                            filename: "results.csv",
+                          },
+                        ]
+                      : []),
                   ],
                 },
               ],
@@ -74,7 +89,26 @@ const server = http.createServer((req, res) => {
   req.on("end", () => {
     const data = JSON.parse(bytes);
     n++;
+    const current = data.messages?.at(-1)?.content || "";
+    const all = JSON.stringify(data.messages);
     if (
+      (current.includes("基于资料起草周报") &&
+        (data.messages.length !== 2 || all.includes("本地验证"))) ||
+      (current.includes("校验隔离修改") &&
+        (data.messages.length !== 2 ||
+          all.includes("这是项目指令") ||
+          !all.includes("单独修改文档"))) ||
+      (current === "校验普通历史" &&
+        [
+          "临时文件标记",
+          "校验隔离修改",
+          "单独修改文档",
+          "定时投递",
+          "基于资料起草周报",
+          "计划结果标记",
+        ].some((s) => all.includes(s))) ||
+      (current.includes("核对组合分析") &&
+        (!current.includes("计算完成") || !current.includes("检索完成"))) ||
       (data.messages?.at(-1)?.content === "核对项目上下文" &&
         (!data.messages[0].content.includes("这是项目指令") ||
           !data.messages[0].content.includes("模拟回复"))) ||
@@ -94,14 +128,33 @@ const server = http.createServer((req, res) => {
     });
     const delta = (content) =>
       "data: " + JSON.stringify({ choices: [{ delta: { content } }] }) + "\n\n";
-    res.write(delta("模拟"));
+    res.write(
+      delta(
+        current.includes("校验写回确认")
+          ? ""
+          : current.includes("基于资料起草周报")
+            ? "计划结果标记"
+            : "模拟",
+      ),
+    );
     setTimeout(
       () =>
         res.end(
           delta(
-            data.messages?.at(-1)?.content === "片段归档测试"
-              ? "回复\n~~~py\nprint(123)\n~~~"
-              : "回复",
+            current.includes("校验写回确认")
+              ? JSON.stringify({
+                  changes: [
+                    {
+                      path: "demo.rs",
+                      content: "after",
+                      id: "untrusted",
+                      op: "invalid",
+                    },
+                  ],
+                })
+              : data.messages?.at(-1)?.content === "片段归档测试"
+                ? "回复\n~~~py\nprint(123)\n~~~"
+                : "回复",
           ) +
             'data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":2}}}\n\ndata: [DONE]\n\n',
         ),

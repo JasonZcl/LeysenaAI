@@ -94,29 +94,86 @@ export function matchingJobs<T extends { name: string; delivery?: string }>(
     ? []
     : jobs.filter((j) => j.delivery === chat && (!name || j.name === name));
 }
+function bindingTarget(body: string) {
+  const quoted = [
+    ...body.matchAll(/[「“"《『【]([^」”"》』】]+)[」”"》』】]/g),
+  ];
+  if (quoted.length)
+    return {
+      name: quoted.length === 1 ? quoted[0][1].trim() : "",
+      all: false,
+      generic: false,
+    };
+  const subject = body
+    .trim()
+    .replace(/^(?:(?:请你?|麻烦你?|你?帮我|给我|把|将|让)\s*)+/, "")
+    .split(
+      /(?:绑定|改绑|关联|迁移|转移|接入|发送到|投递|转发到|转到|推送到|同步到)/,
+    )[0]
+    .replace(/(?:的(?:结果|输出|消息|报告))?(?:都|一起)?\s*$/, "")
+    .trim();
+  const name = subject
+    .replace(/^(?:之前|已有|原来|当前|刚才|上次|以前)的?/, "")
+    .replace(
+      /^(?:定时任务|计划任务|定时计划|自动化任务|定时提醒|任务)\s*|(?:定时任务|计划任务|定时计划|自动化任务|定时提醒|任务)$/g,
+      "",
+    )
+    .trim();
+  return {
+    name,
+    all: /^(?:所有|全部|每一个|每个)的?$/.test(name) && name !== subject,
+    generic: !name,
+  };
+}
+export function bindingJobs<T extends { name: string }>(
+  jobs: T[],
+  body: string,
+): T[] {
+  const target = bindingTarget(body);
+  if (target.all) return jobs;
+  const found = target.generic
+    ? jobs
+    : jobs.filter(
+        (j) => j.name.trim().toLowerCase() === target.name.toLowerCase(),
+      );
+  return found.length === 1 ? found : [];
+}
 export function scheduleIntent(
   body: string,
+  jobs: { name: string }[] = [],
 ): "list" | "bind" | "remove" | "new" | null {
   const b = body.trim();
   if (removalName(body) !== null) return "remove";
   if (
-    /删除|删掉|删去|删了|移除|解绑|不要|禁止|如何|怎么|[?？]$/.test(b) &&
-    !/^每/.test(b)
-  )
-    return null;
-  if (
-    /(?:绑定|发送到|投递).*(会话|对话|这里)|(?:绑定|接收).{0,8}(定时任务|计划)|(?:任务|计划).*绑定/.test(
+    /^(?:(?:请|帮我|给我|麻烦|你|能不能|可以)\s*)*(?:列出|显示|查看|看看|查询|查查|看一下|打开)?(?:一下|我|有|之前|已有|现在|当前|创建过?的|全部|所有|哪些|的|\s)*(?:定时任务|计划任务|定时计划|自动化任务)(?:列表|有哪些|有几个|是什么|吗|呢|[ ？?。！!])*$/.test(
       b,
     )
   )
-    return "bind";
-  if (/^(?:请|帮我|我想)?(?:查看|查询|列出|显示|看看).{0,8}定时任务/.test(b))
+    return "list";
+  if (/删除|删掉|删去|删了|移除|解绑|不要|禁止|如何|怎么|[?？]$/.test(b))
+    return null;
+  const request = b.replace(/^(?:(?:请你?|帮我|给我|从今天起)\s*)+/, "");
+  if (/^(?:查看|查询|列出|显示|看看).{0,8}定时任务/.test(request))
     return "list";
   if (
-    /^(?:(?:请|帮我|给我|请你|请帮我|从今天起)\s*)*(?:(?:创建|新增|添加|设置|安排).{0,8}(?:定时任务|定时提醒)|定时任务|每(?:隔|天|周|个工作日|工作日|日|\d+分钟)|明天.{0,7}(?:点|:|：).*(?:提醒|发送|生成))/.test(
-      b,
+    /^(?:创建|新建|新增|添加|设置|安排).{0,55}?(?:定时任务|定时提醒|计划任务|定时计划|自动化任务)(?!的(?:教程|示例|步骤|方法))|^提醒我/.test(
+      request,
+    ) ||
+    /^(?:每(?:隔|天|周|星期|个工作日|工作日|日|[一二三四五六七八九十两\d]+\s*(?:分钟|小时))|明天|明早|明晚|后天|今天|今晚|下周).*(?:提醒|发送|生成|推送|执行|运行|播报|通知|汇报|汇总|查询|检查|报告|分钟|小时)/.test(
+      request,
     )
   )
     return "new";
-  return null;
+  const bare = bindingTarget(b).name.toLowerCase();
+  const cmd = b.replace(/[「“"《『【][^」”"》』】]+[」”"》』】]/g, "「名称」");
+  if (
+    !/别|取消|停止|解除|是否|可以|如果|支持|示例|教程|解释|说明/.test(cmd) &&
+    (/任务|计划|定时提醒|「名称」/.test(cmd) ||
+      jobs.some((j) => j.name.toLowerCase() === bare)) &&
+    /(?:绑定|改绑|关联|迁移|转移|接入|发送到|投递|转发到|转到|推送到|同步到).*(会话|对话|聊天|这里|这儿|这边)|(?:绑定|接收).{0,8}(定时任务|计划)|(?:任务|计划).*绑定/.test(
+      cmd,
+    )
+  )
+    return "bind";
+  return /^定时任务/.test(request) ? "new" : null;
 }

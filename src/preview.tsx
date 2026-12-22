@@ -174,6 +174,7 @@ function Original({ task }: { task: Task }) {
   const [pdf, setPdf] = useState<Uint8Array>(),
     [sheets, grid] = useState<Sheet[]>(),
     [pages, slides] = useState<string[]>(),
+    [image, picture] = useState(""),
     [plain, text] = useState(""),
     [error, fail] = useState("");
   const word = useRef<HTMLDivElement>(null);
@@ -184,6 +185,11 @@ function Original({ task }: { task: Task }) {
       if (gone) return;
       const bytes = Uint8Array.from(atob(data), (s) => s.charCodeAt(0)),
         ext = task.original!.split(".").pop()!.toLowerCase();
+      if (["png", "jpg", "webp"].includes(ext))
+        return picture(
+          "data:image/" + (ext === "jpg" ? "jpeg" : ext) + ";base64," + data,
+        );
+      if (ext === "zip") return text("压缩文件请导出后查看");
       if (ext === "pdf") return setPdf(bytes);
       if (ext === "xlsx") return grid(await readSheets(bytes.buffer));
       if (ext === "docx") {
@@ -237,6 +243,9 @@ function Original({ task }: { task: Task }) {
     <>
       {error && <small className="danger">{error} · 可导出原件</small>}
       <div className="md imported" ref={word} />
+      {image && (
+        <img style={{ maxWidth: "100%" }} src={image} alt={task.original} />
+      )}
       {pdf ? (
         <Pdf data={pdf} />
       ) : sheets ? (

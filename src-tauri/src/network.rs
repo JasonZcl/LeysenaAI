@@ -14,6 +14,9 @@ use std::{
 use tauri::{AppHandle, Manager};
 
 pub fn client(settings: &V, pass: &str, endpoint: &str) -> Result<Client> {
+    builder(settings, pass, endpoint)?.build().map_err(err)
+}
+fn builder(settings: &V, pass: &str, endpoint: &str) -> Result<reqwest::ClientBuilder> {
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(18))
         .redirect(reqwest::redirect::Policy::none());
@@ -64,13 +67,16 @@ pub fn client(settings: &V, pass: &str, endpoint: &str) -> Result<Client> {
             }
         }
     }
-    builder.build().map_err(err)
+    Ok(builder)
 }
 pub fn http(ws: &Workspace, db: &Connection, endpoint: &str) -> Result<Client> {
     let v = store::pref(db, "proxy")?;
     if v.is_null() {
         return Ok(ws.http.clone());
     }
+    client(&v, &proxy_password(&v)?, endpoint)
+}
+fn proxy_password(v: &V) -> Result<String> {
     let pass = if v["saved"] == true {
         model::vault("proxy")?
             .get_password()
@@ -78,7 +84,7 @@ pub fn http(ws: &Workspace, db: &Connection, endpoint: &str) -> Result<Client> {
     } else {
         String::new()
     };
-    client(&v, &pass, endpoint)
+    Ok(pass)
 }
 fn public(ip: IpAddr) -> bool {
     match ip {
@@ -115,7 +121,7 @@ pub async fn bounded(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
-pub async fn fetch(url: &str, image: bool) -> Result<Vec<u8>> {
+pub async fn fetch(url: &str, image: bool, workspace: &std::path::Path) -> Result<Vec<u8>> {
     let u = Url::parse(url).map_err(|_| "链接格式错误")?;
     if !(u.scheme() == "https" || (!image && u.scheme() == "http"))
         || u.port().is_some()
@@ -133,8 +139,14 @@ pub async fn fetch(url: &str, image: bool) -> Result<Vec<u8>> {
     if addrs.is_empty() || addrs.iter().any(|a| !public(a.ip())) {
         return Err("不读取本机、保留地址或内网地址".into());
     }
-    let c = Client::builder()
-        .no_proxy()
+    let proxy = store::pref(&store::connect(workspace)?, "proxy")?;
+    // Only an explicitly configured proxy may resolve a public URL remotely.
+    let client = if proxy["mode"] == "custom" {
+        builder(&proxy, &proxy_password(&proxy)?, url)?
+    } else {
+        Client::builder().no_proxy()
+    };
+    let c = client
         .resolve_to_addrs(host, &addrs)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(24))
@@ -302,7 +314,7 @@ pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
         return Ok(json!(rate));
     }
     if op == "web" {
-        let data = fetch(text(a, "url"), false).await?;
+        let data = fetch(text(a, "url"), false, &ws.path).await?;
         let value = article(&data);
         if value.is_empty() {
             return Err("没有可提取的正文".into());
@@ -360,42 +372,180 @@ pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
     let (p, c) = {
         let db = store::connect(&ws.path)?;
         let keys = ws.keys.lock().map_err(err)?;
+        if matches!(op, "testModel" | "catalog")
+            && !text(a, "id").is_empty()
+            && store::pref(&db, "billing")?[text(a, "id")]["mode"] == "member"
+        {
+            return Err("请在模型中心的账号登录页检查会员连接".into());
+        }
         let mut p = if text(a, "id").is_empty() {
             Profile {
+                options: model::options(a, true),
                 url: model::valid_url(text(a, "url"))?,
                 protocol: text(a, "protocol").into(),
                 key: String::new(),
                 model: text(a, "model").into(),
             }
         } else {
-            model::load(&db, &keys, text(a, "id"))?
+            if matches!(op, "testModel" | "catalog") && a["url"].is_string() {
+                let mut p = model::stored(&db, &keys, text(a, "id"))?;
+                p.options = model::options(a, true);
+                p
+            } else {
+                model::load(&db, &keys, text(a, "id"))?
+            }
         };
+        if p.protocol == "acp" {
+            return Err("请在模型中心检查客户端连接，该连接不支持 API 工具".into());
+        }
+        if matches!(op, "testModel" | "catalog") && !text(a, "url").is_empty() {
+            if model::valid_url(text(a, "url"))? != p.url || text(a, "protocol") != p.protocol {
+                return Err("请重新选择模型连接".into());
+            }
+            if op == "testModel" {
+                p.options = model::options(a, true);
+                p.select(text(a, "model"), &V::Null)?;
+            }
+        }
+        if a["clear"] == true {
+            p.key.clear();
+        }
+        p.environment();
         if !text(a, "key").is_empty() {
             p.key = text(a, "key").to_owned()
+        }
+        if matches!(op, "testModel" | "catalog")
+            && p.url == "https://api.openai.com/v1"
+            && p.key.trim().is_empty()
+        {
+            return Err(
+                "没有可用的 OpenAI API 密钥。可在模型中心选择 OpenAI 的「账号登录」。".into(),
+            );
         }
         let c = http(&ws, &db, &p.url)?;
         (p, c)
     };
     let base = &p.url;
     match op {
-        "catalog" => {
-            let v = json_req(auth(&p, c.get(format!("{base}/models")))).await?;
-            let raw = v["data"]
-                .as_array()
-                .or(v["models"].as_array())
-                .or(v.as_array())
-                .ok_or("此接口没有可读取的模型列表")?;
-            let mut names: Vec<_> = raw
-                .iter()
-                .filter_map(|m| m["id"].as_str().or(m["name"].as_str()).or(m.as_str()))
-                .map(|n| n.trim_start_matches("models/"))
-                .filter(|s| !s.is_empty())
-                .collect();
-            let day = chrono::Utc::now().format("%F").to_string();
-            names.retain(|n| available(base, n, &day));
-            names.sort();
-            names.dedup();
+        "testModel" | "selectSources" | "routeTools" => {
+            let mut out = model::Reply::default();
+            let (sys,body)=match op {
+                "selectSources"=>("只从以下候选中选出与任务最相关的至多四个文件。仅输出相对路径的 JSON 数组。",json!({"request":a["body"],"paths":a["paths"]}).to_string()),
+                "routeTools"=>("判断完成用户任务需要哪些工具。只返回 JSON 数组，可选 search 代表搜索新信息，compute 代表执行计算。可同时选择，也可以返回空数组。",text(a,"body").to_owned()),
+                _=>("仅回答 OK。","连接测试".into())
+            };
+            if !model::valid_model(&p.model) || body.len() > 256000 {
+                return Err("请检查模型 ID 和输入长度".into());
+            }
+            if op != "testModel" {
+                let bill =
+                    store::pref(&store::connect(&ws.path)?, "billing")?[text(a, "id")].clone();
+                if bill["mode"] == "member" || bill["mode"] == "fallback" && p.key.is_empty() {
+                    return Ok(V::Null);
+                }
+            }
+            p.request(
+                &c,
+                &[json!({"user":true,"body":body})],
+                sys,
+                &mut out,
+                |_| {},
+            )
+            .await?;
+            if !text(a, "id").is_empty() {
+                crate::runner::ledger(
+                    &store::connect(&ws.path)?,
+                    0,
+                    text(a, "id"),
+                    &p.model,
+                    op,
+                    &out,
+                )?;
+            }
+            if op == "testModel" {
+                return Ok(out.body.chars().take(100).collect::<String>().into());
+            }
+            let allowed = if op == "routeTools" {
+                json!(["search", "compute"])
+            } else {
+                a["paths"].clone()
+            };
+            let parsed = out
+                .body
+                .find('[')
+                .zip(out.body.rfind(']'))
+                .and_then(|(i, j)| out.body.get(i..=j))
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok());
+            let Some(items) = parsed else {
+                return Ok(V::Null);
+            };
+            let mut names = vec![];
+            for path in items {
+                if allowed
+                    .as_array()
+                    .is_some_and(|paths| paths.iter().any(|p| p == &path))
+                    && !names.contains(&path)
+                {
+                    names.push(path);
+                }
+                if names.len() == 4 {
+                    break;
+                }
+            }
             Ok(json!(names))
+        }
+        "catalog" => {
+            let mut paths = vec![format!("{base}/models")];
+            if !base.ends_with("/v1") {
+                paths.push(format!("{base}/v1/models"))
+            } else if let Some(root) = base.strip_suffix("/v1") {
+                paths.push(format!("{root}/models"))
+            }
+            let day = chrono::Utc::now().format("%F").to_string();
+            let mut last = "此接口没有可读取的模型列表".to_string();
+            for url in paths {
+                let v = match json_req(auth(&p, c.get(url))).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        last = e;
+                        continue;
+                    }
+                };
+                let Some(raw) = v["data"]
+                    .as_array()
+                    .or(v["models"].as_array())
+                    .or(v.as_array())
+                else {
+                    continue;
+                };
+                let mut names = std::collections::BTreeMap::new();
+                for m in raw {
+                    if matches!(
+                        text(m, "status").to_ascii_lowercase().as_str(),
+                        "retired"
+                            | "deprecated"
+                            | "deleted"
+                            | "disabled"
+                            | "offline"
+                            | "unavailable"
+                    ) || m["active"] == false
+                        || m["deprecated"] == true
+                    {
+                        continue;
+                    }
+                    let Some(name) = m["id"].as_str().or(m["name"].as_str()).or(m.as_str()) else {
+                        continue;
+                    };
+                    let name = name.trim_start_matches("models/");
+                    if model::valid_model(name) && available(base, name, &day) {
+                        names.entry(name.to_lowercase()).or_insert(name);
+                    }
+                }
+                if !names.is_empty() {
+                    return Ok(json!(names.into_values().collect::<Vec<_>>()));
+                }
+            }
+            Err(last)
         }
         "providerPlan" => {
             let parsed = Url::parse(base).map_err(err)?;
@@ -436,7 +586,7 @@ pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
                 "" => "gpt-realtime-2.1-mini",
                 m => m,
             };
-            let session = json!({"type":"realtime","model":model,"audio":{"input":{"transcription":{"model":"gpt-4o-mini-transcribe"}}}});
+            let session = json!({"type":"realtime","model":model,"instructions":"请使用自然、简洁的中文对话。听不清时请先询问，不要猜测。","audio":{"input":{"transcription":{"model":"gpt-4o-mini-transcribe"},"turn_detection":{"type":"server_vad","silence_duration_ms":650,"interrupt_response":false}},"output":{"voice":"marin"}}});
             let form = reqwest::multipart::Form::new()
                 .part(
                     "sdp",

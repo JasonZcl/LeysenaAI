@@ -12,6 +12,7 @@ use tauri_plugin_dialog::DialogExt;
 #[derive(Default)]
 pub struct Reviews(pub Mutex<HashMap<String, Review>>);
 pub struct Review {
+    receipt: String,
     project: String,
     root: PathBuf,
     files: HashMap<String, (String, Option<String>)>,
@@ -171,6 +172,10 @@ fn write_checked(root: &Path, name: &str, expected: &str, after: &str) -> Result
 pub fn handle(app: &tauri::AppHandle, db: &Connection, reviews: &Reviews, a: &V) -> Result<V> {
     let project = text(a, "id");
     let op = text(a, "op");
+    if op == "discardReview" {
+        reviews.0.lock().map_err(err)?.remove(text(a, "ticket"));
+        return Ok(V::Null);
+    }
     if op == "bind" {
         let path = if a["clear"] == true {
             String::new()
@@ -233,26 +238,41 @@ pub fn handle(app: &tauri::AppHandle, db: &Connection, reviews: &Reviews, a: &V)
             docs.push(json!({"name":path,"text":body}));
             files.insert(path.to_owned(), (body, None));
         }
+        // Inspection never grants a write capability.
+        if a["readOnly"] == true {
+            return Ok(json!({"ticket":"","reviewId":"","files":docs}));
+        }
         let k = id();
+        let receipt = id();
         let mut cache = reviews.0.lock().map_err(err)?;
+        if cache.len() >= 48 {
+            cache.retain(|_,r| db.query_row("SELECT EXISTS(SELECT 1 FROM code_reviews c JOIN messages m ON m.id=c.mid WHERE c.receipt=? AND m.state IN ('running','done'))",[&r.receipt],|row|row.get::<_,bool>(0)).unwrap_or(true));
+        }
         if cache.len() >= 48 {
             return Err("本次打开的审阅过多，请重启应用后再试".into());
         }
         cache.insert(
             k.clone(),
             Review {
+                receipt: receipt.clone(),
                 project: project.into(),
                 root,
                 files,
             },
         );
-        return Ok(json!({"ticket":k,"files":docs}));
+        return Ok(json!({"ticket":k,"reviewId":receipt,"files":docs}));
     }
     let mut cache = reviews.0.lock().map_err(err)?;
     let review = cache
         .get_mut(text(a, "ticket"))
         .filter(|r| r.root == root && r.project == project)
         .ok_or("该次审阅已失效")?;
+    check_receipt(
+        db,
+        a["mid"].as_i64().ok_or("缺少原始回复")?,
+        project,
+        &review.receipt,
+    )?;
     let path = text(a, "path");
     let (before, applied) = review.files.get_mut(path).ok_or("仅能修改本轮所选文件")?;
     if op == "undoFile" {
@@ -270,9 +290,51 @@ pub fn handle(app: &tauri::AppHandle, db: &Connection, reviews: &Reviews, a: &V)
     }
     Ok(V::Null)
 }
+fn check_receipt(db: &Connection, mid: i64, project: &str, receipt: &str) -> Result<()> {
+    let valid=db.query_row("SELECT EXISTS(SELECT 1 FROM code_reviews r JOIN code_context x ON x.mid=r.mid
+    JOIN messages m ON m.id=r.mid JOIN chats c ON c.id=m.chat
+    WHERE r.mid=?1 AND r.receipt=?2 AND x.project=?3 AND c.folder=?3 AND x.mode IN ('apply','preview') AND m.state='done')",
+    params![mid,receipt,project],|r|r.get::<_,bool>(0)).map_err(err)?;
+    if !valid {
+        return Err("原始审阅已失效，请重新读取并检查文件".into());
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn review_must_match_completed_reply_and_original_project() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        crate::store::setup(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO chats(id,folder) VALUES('c','project');
+          INSERT INTO messages(id,chat,user,state) VALUES(1,'c',0,'running');
+          INSERT INTO code_context VALUES(1,'project','preview','[]');
+          INSERT INTO code_reviews VALUES(1,'first')",
+        )
+        .unwrap();
+        assert!(check_receipt(&db, 1, "project", "first").is_err());
+        db.execute_batch("UPDATE messages SET state='done'")
+            .unwrap();
+        check_receipt(&db, 1, "project", "first").unwrap();
+        db.execute_batch("UPDATE chats SET folder='elsewhere'")
+            .unwrap();
+        assert!(check_receipt(&db, 1, "project", "first").is_err());
+        db.execute_batch(
+            "DELETE FROM chats; INSERT INTO chats(id,folder) VALUES('c','project');
+          INSERT INTO messages(id,chat,user,state) VALUES(1,'c',0,'done');
+          INSERT INTO code_context VALUES(1,'project','inspect','[]');
+          INSERT INTO code_reviews VALUES(1,'second')",
+        )
+        .unwrap();
+        assert!(check_receipt(&db, 1, "project", "second").is_err());
+        db.execute_batch("UPDATE code_context SET mode='apply'")
+            .unwrap();
+        assert!(check_receipt(&db, 1, "project", "first").is_err());
+        check_receipt(&db, 1, "project", "second").unwrap();
+    }
     #[test]
     fn bounded_conflict_and_undo() {
         let d = tempfile::tempdir().unwrap();

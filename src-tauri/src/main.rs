@@ -1,14 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod account;
+mod acp;
 #[cfg(test)]
 mod checks;
 mod code;
+mod connections;
 mod import;
 mod limits;
 mod media;
 mod model;
 mod network;
+mod openrouter;
 mod runner;
+mod signin;
 mod snippets;
 mod stock;
 mod store;
@@ -26,6 +30,8 @@ struct Workspace {
     active: Mutex<HashMap<String, runner::Generation>>,
     limits: Mutex<HashMap<String, (i64, V)>>,
     reviews: code::Reviews,
+    sign_in: signin::SignIn,
+    accounts: connections::Accounts,
     _lock: std::fs::File,
 }
 #[tauri::command]
@@ -33,12 +39,39 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
     if window.label() != "main" {
         return Err("此窗口无权访问工作区".into());
     }
+    if matches!(text(&a, "op"), "signInChatGPT" | "cancelChatGPT") {
+        let ws = app.state::<Workspace>();
+        return if a["op"] == "cancelChatGPT" {
+            ws.sign_in.cancel()
+        } else {
+            ws.sign_in.start(&ws.path, text(&a, "id")).await
+        };
+    }
+    match text(&a, "op") {
+        "connectAccount" => {
+            let ws = app.state::<Workspace>();
+            return ws.accounts.start(&ws, &a).await;
+        }
+        "discardAccount" => {
+            return app
+                .state::<Workspace>()
+                .accounts
+                .discard(text(&a, "ticket"))
+        }
+        "checkAccount" => {
+            return connections::check(&app.state::<Workspace>(), text(&a, "id")).await
+        }
+        _ => {}
+    }
+    if text(&a, "op") == "checkMember" {
+        return signin::check_member(&app.state::<Workspace>().path, text(&a, "id")).await;
+    }
     if text(&a, "op") == "website" {
         return website::handle(&app, &a).await;
     }
     if matches!(
         text(&a, "op"),
-        "login" | "quota" | "resetQuota" | "memberLogout"
+        "login" | "quota" | "resetQuota" | "memberLogout" | "memberModels"
     ) {
         return account::account(&a, &app.state::<Workspace>().path).await;
     }
@@ -49,6 +82,9 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
             | "testProxy"
             | "publicModels"
             | "catalog"
+            | "testModel"
+            | "selectSources"
+            | "routeTools"
             | "balance"
             | "providerPlan"
             | "voice"
@@ -61,6 +97,14 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
         let ws = app.state::<Workspace>();
         let mut db = connect(&ws.path)?;
         match text(&a, "op") {
+            #[cfg(feature="smoke")]
+            "seedCode"=>{
+              let dir=ws.path.with_file_name("code");
+              std::fs::create_dir(&dir).map_err(err)?;
+              std::fs::write(dir.join("demo.rs"),"before").map_err(err)?;
+              db.execute("UPDATE projects SET root=? WHERE id='test-project'",[dir.canonicalize().map_err(err)?.to_string_lossy().to_string()]).map_err(err)?;
+              Ok(V::Null)
+            }
             #[cfg(feature="smoke")]
             "seedLong"=>{
               let tx=db.transaction().map_err(err)?;
@@ -83,8 +127,9 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
             }
             #[cfg(feature="smoke")]
             "testExit"=>{app.exit(0); Ok(V::Null)}
-            "bind"|"scan"|"source"|"applyFile"|"undoFile"=>code::handle(&app,&db,&ws.reviews,&a),
+            "bind"|"scan"|"source"|"applyFile"|"undoFile"|"discardReview"=>code::handle(&app,&db,&ws.reviews,&a),
             "limits" => Ok(ws.limits.lock().map_err(err)?.get(text(&a,"id")).map(|(_,v)|v.clone()).unwrap_or(V::Null)),
+            "saveAccount" => ws.accounts.save(&mut db,&ws.keys,&a),
             "saveProfile" | "removeProfile" => {
                 let value=model::configure(&db, &ws.keys, &a)?;
                 let id=text(&a,"id");
@@ -102,6 +147,7 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
                 let id=text(&a,"id");
                 let active=ws.active.lock().map_err(err)?;
                 if let Some(run) = active.get(id) {
+                    if a["mid"].as_i64().is_some_and(|mid|mid!=run.mid){return Err("这一轮已结束".into())}
                     match text(&a,"op"){
                         "stop"=>run.stop.cancel(),
                         state=>{run.pause.send_replace(state=="pause");}
@@ -236,6 +282,8 @@ fn main() {
                 http,
                 limits: Mutex::default(),
                 reviews: Default::default(),
+                sign_in: Default::default(),
+                accounts: Default::default(),
                 _lock: lock,
             });
             let handle = app.handle().clone();

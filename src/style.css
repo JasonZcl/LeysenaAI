@@ -370,23 +370,21 @@ main {
   width: min(790px, calc(100% - 66px));
   margin: 0 auto 22px;
 }
-.welcome {
+.newChat {
   margin: auto;
-  transform: translateY(-30px);
   max-height: calc(100vh - 132px);
   overflow: auto;
   padding: 26px;
   width: min(830px, calc(100% - 28px));
 }
-.hello {
-  text-align: center;
-  margin: 0 auto 26px;
+.offlineLabel {
+  font-size: 13px;
+  padding: 6px 9px;
+  color: var(--muted);
 }
-.hello img {
-  width: 49px;
-  height: 49px;
-  margin-bottom: 10px;
-  filter: drop-shadow(0 4px 8px #5425bb13);
+.loginActions {
+  margin-top: 20px;
+  justify-content: flex-end;
 }
 .composer {
   background: var(--paper);
@@ -411,7 +409,7 @@ main {
   min-height: 58px;
   display: block;
 }
-.welcome textarea {
+.newChat textarea {
   min-height: 86px;
 }
 .composeTools {
@@ -815,6 +813,7 @@ pre {
   border: 1px solid var(--line);
   border-radius: 18px;
   max-height: 91vh;
+  scrollbar-gutter: stable;
   overflow: auto;
   box-shadow: 0 25px 100px #16063833;
 }
@@ -860,8 +859,146 @@ input[type="checkbox"] {
 }
 .settings {
   display: grid;
-  grid-template-columns: 190px 1fr;
+  grid-template-columns: 190px minmax(0, 1fr);
   gap: 22px;
+}
+.providerFields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+  gap: 16px;
+  margin-bottom: 16px;
+}
+.providerFields > label,
+.providerFields > div {
+  display: grid;
+  grid-template-rows: auto 42px;
+  gap: 7px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--muted);
+  font-weight: 500;
+}
+.providerFields select,
+.methodSummary {
+  height: 42px;
+  width: 100%;
+  min-width: 0;
+  font-size: 14px;
+  color: var(--text);
+}
+.methodSummary,
+.accountSources {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.methodSummary {
+  background: var(--shade);
+  border-radius: 10px;
+  padding: 0 12px;
+}
+.accountSources {
+  flex-wrap: wrap;
+  margin: 0 0 14px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.accountSources button {
+  font-size: 13px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 6px 12px;
+}
+.accountSources button[aria-pressed="true"] {
+  background: var(--active);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.connectionHint {
+  margin-bottom: 14px;
+}
+.modelConfig {
+  min-width: 0;
+}
+.settings aside .truncate small {
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.connectionModes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  background: var(--shade);
+  padding: 4px;
+  border-radius: 12px;
+  gap: 4px;
+}
+.connectionModes button {
+  color: var(--muted);
+  padding: 5px 4px;
+  gap: 4px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.connectionModes button[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--paper);
+  box-shadow: 0 1px 4px #34236120;
+}
+.memberConnection {
+  display: grid;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.memberIntro {
+  text-align: center;
+  padding: 19px 20px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+}
+.memberIcon {
+  margin: 0 auto 12px;
+  width: 44px;
+  height: 44px;
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  background: var(--active);
+  color: var(--accent);
+}
+.memberIcon svg {
+  width: 24px;
+  height: 24px;
+}
+.memberIntro h3 {
+  margin: 0;
+  font-size: 20px;
+}
+.memberIntro p {
+  margin: 8px auto 0;
+  max-width: 340px;
+  font-size: 14px;
+  line-height: 1.75;
+  color: var(--muted);
+}
+.memberIntro .primary {
+  margin-top: 20px;
+  padding: 11px 24px;
+}
+.memberDetails {
+  padding: 8px 5px;
+}
+.memberDetails small {
+  margin-top: 5px;
+}
+.memberConnection label:not(.check) {
+  display: grid;
+  gap: 7px;
+}
+.memberConnection .bar {
+  flex-wrap: wrap;
 }
 .settings aside {
   border-right: 1px solid var(--line);
@@ -924,19 +1061,6 @@ input[type="checkbox"] {
   nav button {
     padding-top: 6px;
     padding-bottom: 6px;
-  }
-  .welcome {
-    transform: translateY(-14px);
-  }
-  .hello {
-    margin-bottom: 14px;
-  }
-  .hello img {
-    width: 40px;
-    height: 40px;
-  }
-  .hello h1 {
-    font-size: 26px;
   }
 }
 @media (max-width: 970px) {
@@ -1002,6 +1126,7 @@ input[type="checkbox"] {
 /* Tools, settings and document readers */
 .panel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   min-width: 0;
   margin: 20px 0 4px;
@@ -1093,6 +1218,7 @@ input[type="checkbox"] {
   flex-wrap: wrap;
 }
 .panel .bar > * {
+  min-width: 0;
   max-width: 100%;
   flex: 0 1 auto;
 }

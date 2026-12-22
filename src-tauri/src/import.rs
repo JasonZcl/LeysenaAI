@@ -57,7 +57,13 @@ fn reply_identity(
 }
 // Explicit repair is separate from ordinary import. Match the entire original
 // prefix before committing any additions. Later messages stay untouched.
-fn repair_chat(tx: &Transaction, p: &Path, root: &Path, index: &V) -> Result<bool> {
+fn repair_chat(
+    tx: &Transaction,
+    p: &Path,
+    root: &Path,
+    index: &V,
+    metadata_only: bool,
+) -> Result<bool> {
     let v = read(p)?;
     let id = guid(&v)?;
     if !id
@@ -94,10 +100,22 @@ fn repair_chat(tx: &Transaction, p: &Path, root: &Path, index: &V) -> Result<boo
         {
             return Ok(false);
         }
-        if !user {
+        let mid: i64 = row.get(0).map_err(err)?;
+        scope(tx, m, mid)?;
+        if matches!(state(m), "skipped" | "partial") {
+            tx.execute(
+                "UPDATE messages SET state=? WHERE id=?",
+                params![state(m), mid],
+            )
+            .map_err(err)?;
+        }
+        if !user && !metadata_only {
             let identity = reply_identity(m, &id, index, &mut ordinals);
             restore_artifact(tx, root, index, m, &identity, row.get(0).map_err(err)?)?;
         }
+    }
+    if metadata_only {
+        restore_selection(tx, &id, &v)?;
     }
     Ok(true)
 }
@@ -114,7 +132,7 @@ pub fn repair(db: &mut Connection, root: &Path) -> Result<V> {
             continue;
         }
         let tx = db.transaction().map_err(err)?;
-        if matches!(repair_chat(&tx, &p, root, &index), Ok(true)) {
+        if matches!(repair_chat(&tx, &p, root, &index, false), Ok(true)) {
             tx.commit().map_err(err)?;
             matched += 1;
         } else {
@@ -122,6 +140,59 @@ pub fn repair(db: &mut Connection, root: &Path) -> Result<V> {
         }
     }
     Ok(json!({"matched":matched,"skipped":skipped}))
+}
+fn state(m: &V) -> &'static str {
+    match m["state"].as_i64().unwrap_or(0) {
+        0 => "done",
+        1 | 3 => "stopped",
+        4 => "skipped",
+        5 => "partial",
+        _ => "failed",
+    }
+}
+fn scope(tx: &Connection, m: &V, mid: i64) -> Result<()> {
+    let run = Uuid::parse_str(text(m, "scheduledRunId"))
+        .ok()
+        .map(|u| u.to_string());
+    let kind = if run.is_some() {
+        "run"
+    } else if m["isScheduleNote"] == true
+        || m["scheduledJobId"].is_string()
+        || m["scheduleBatchIds"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    {
+        "note"
+    } else if m["artifactEditId"].is_string() {
+        "revision"
+    } else if m["isCodeSuggestion"] == true {
+        "private"
+    } else {
+        return Ok(());
+    };
+    tx.execute(
+        "INSERT INTO message_scope(mid,kind,legacy_run) VALUES(?,?,?)
+        ON CONFLICT(mid) DO UPDATE SET kind='run',legacy_run=excluded.legacy_run
+        WHERE excluded.legacy_run IS NOT NULL AND message_scope.legacy_run IS NULL",
+        params![mid, kind, run],
+    )
+    .map_err(err)?;
+    if kind == "private" || kind == "revision" {
+        tx.execute("INSERT OR IGNORE INTO message_scope(mid,kind) SELECT id,?2 FROM messages WHERE id=?1-1 AND user=1 AND chat=(SELECT chat FROM messages WHERE id=?1)",params![mid,kind]).map_err(err)?;
+    }
+    Ok(())
+}
+fn restore_selection(tx: &Connection, id: &str, v: &V) -> Result<()> {
+    let model = text(v, "modelId");
+    if !model.is_empty() && tx.execute("UPDATE chats SET profile=?1 WHERE id=?2 AND profile='' AND EXISTS(SELECT 1 FROM temp_models WHERE id=?1)",params![model,id]).map_err(err)?==1 {
+        let s=&v["modelSelection"];
+        if crate::model::valid_model(text(s,"model")) {
+           let mut selection=crate::model::options(s,false);
+           selection["model"]=s["model"].clone();
+           tx.execute("INSERT OR IGNORE INTO chat_options VALUES(?,?)",params![id,selection.to_string()]).map_err(err)?;
+        }
+    }
+    Ok(())
 }
 fn insert(tx: &Transaction, p: &Path, kind: &str, root: &Path, index: &V) -> Result<bool> {
     let v = read(p)?;
@@ -158,13 +229,10 @@ fn insert(tx: &Transaction, p: &Path, kind: &str, root: &Path, index: &V) -> Res
     tx.execute("INSERT INTO chats VALUES(?,?,?,?,COALESCE((SELECT id FROM folders WHERE id=?), (SELECT folder FROM temp_links WHERE chat=?),''),'')",
  params![id,title,date(&v,"updatedAt"),v["isPinned"]==true,project,id]).map_err(err)?;
     tx.execute("INSERT OR IGNORE INTO groups SELECT ?1,folder FROM temp_links WHERE chat=?1 AND folder<>(SELECT folder FROM chats WHERE id=?1)",[&id]).map_err(err)?;
+    restore_selection(tx, &id, &v)?;
     let mut ordinals = std::collections::HashMap::<i64, usize>::new();
     for m in msgs {
-        let state = match m["state"].as_i64().unwrap_or(0) {
-            0 => "done",
-            1 | 3 | 5 => "stopped",
-            _ => "failed",
-        };
+        let state = state(m);
         let b = m["text"].as_str().ok_or("缺少正文")?;
         let imgs = array(&m["images"]);
         if imgs.as_array().unwrap().iter().any(|i| {
@@ -176,6 +244,7 @@ fn insert(tx: &Transaction, p: &Path, kind: &str, root: &Path, index: &V) -> Res
         tx.execute("INSERT INTO messages(chat,user,body,created,model,state,notice,workflow,files,images,elapsed) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
    params![id,m["isUser"]==true,b,date(m,"createdAt"),text(m,"modelLabel"),state,text(m,"notice"),m["workflow"].as_i64(),array(&m["attachments"]).to_string(),imgs.to_string(),m["elapsedMilliseconds"].as_i64()]).map_err(err)?;
         let mid = tx.last_insert_rowid();
+        scope(tx, m, mid)?;
         if m["isUser"] != true {
             let identity = reply_identity(m, &id, index, &mut ordinals);
             restore_artifact(tx, root, index, m, &identity, mid)?;
@@ -255,6 +324,7 @@ pub fn workspace(db: &mut Connection, root: &Path) -> Result<V> {
     } else {
         read(&root.join("ArtifactCatalog/index.json")).unwrap_or(V::Null)
     };
+    let profiles = models(db, root)?;
     for kind in ["Conversations", "Library"] {
         let folder = root.join(kind);
         if !folder.is_dir() || folder.is_symlink() {
@@ -271,12 +341,19 @@ pub fn workspace(db: &mut Connection, root: &Path) -> Result<V> {
                     tx.commit().map_err(err)?;
                     added += 1
                 }
-                Ok(false) => duplicates += 1,
+                Ok(false) => {
+                    if kind == "Conversations"
+                        && matches!(repair_chat(&tx, &p, root, &index, true), Ok(true))
+                    {
+                        tx.commit().map_err(err)?;
+                    }
+                    duplicates += 1
+                }
                 Err(_) => skipped += 1,
             }
         }
     }
-    let extra = settings(db, root)?;
+    let extra = settings(db, root, profiles)?;
     Ok(
         json!({"extra":extra,"added":added,"folders":folders,"duplicates":duplicates,"skipped":skipped}),
     )
@@ -421,7 +498,14 @@ fn restore_artifact(
 ) -> Result<()> {
     let mut media = vec![];
     let mut title = String::new();
-    let mut tool = "";
+    let mut tool = match m["tool"].as_i64() {
+        Some(1) => "search",
+        Some(2) => "compute",
+        Some(3) => "auto",
+        Some(4) => "image",
+        Some(5) => "voice",
+        _ => "",
+    };
     let key = if let Ok(doc) = guid(&m["artifact"]) {
         let name = text(&m["artifact"], "fileName");
         title = name.into();
@@ -462,7 +546,12 @@ fn restore_artifact(
     if !files.is_empty() && tool.is_empty() {
         tool = "compute";
     }
-    if index.is_null() && title.is_empty() && media.is_empty() && files.is_empty() {
+    if tool.is_empty()
+        && index.is_null()
+        && title.is_empty()
+        && media.is_empty()
+        && files.is_empty()
+    {
         return crate::snippets::index(tx, mid, text(m, "text"), Some((m, index, "")));
     }
     let primary = digest(key.as_bytes());
@@ -537,9 +626,13 @@ fn restore_artifact(
     }
     Ok(())
 }
-fn settings(db: &mut Connection, root: &Path) -> Result<V> {
+fn models(db: &mut Connection, root: &Path) -> Result<usize> {
     let tx = db.transaction().map_err(err)?;
-    let (mut profiles, mut plans, mut usage) = (0, 0, 0);
+    let mut profiles = 0;
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS temp_models(id TEXT PRIMARY KEY);DELETE FROM temp_models;",
+    )
+    .map_err(err)?;
     if let Ok(raw) = read(&root.join("models.json")) {
         for item in raw["items"].as_array().into_iter().flatten() {
             let p = &item["profile"];
@@ -558,14 +651,50 @@ fn settings(db: &mut Connection, root: &Path) -> Result<V> {
             } else {
                 text(p, "name")
             };
-            profiles += tx
+            let added = tx
                 .execute(
                     "INSERT OR IGNORE INTO profiles VALUES(?,?,?,?,?,0)",
                     params![k, name, protocol, url, text(p, "model")],
                 )
                 .map_err(err)?;
+            profiles += added;
+            tx.execute("INSERT OR IGNORE INTO temp_models SELECT id FROM profiles WHERE id=? AND url=? AND protocol=?",params![k,url,protocol]).map_err(err)?;
+            if added != 0 {
+                tx.execute(
+                    "INSERT INTO profile_options VALUES(?,?)",
+                    params![k, crate::model::options(p, false).to_string()],
+                )
+                .map_err(err)?;
+            }
         }
     }
+    tx.commit().map_err(err)?;
+    Ok(profiles)
+}
+fn settings(db: &mut Connection, root: &Path, profiles: usize) -> Result<V> {
+    let tx = db.transaction().map_err(err)?;
+    let (mut plans, mut usage) = (0, 0);
+    let compatible = |binding: &V| -> Option<(String, String)> {
+        let id = binding["connectionId"].as_str()?;
+        let (protocol, url): (String, String) = tx
+            .query_row("SELECT protocol,url FROM profiles WHERE id=?", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .ok()?;
+        let provider = match protocol.as_str() {
+            "responses" => "OpenAI",
+            "chat" => "Compatible",
+            "claude" => "Claude",
+            "gemini" => "Gemini",
+            _ => return None,
+        };
+        if !digest(format!("{provider}\n{url}").as_bytes())
+            .eq_ignore_ascii_case(text(binding, "endpoint"))
+        {
+            return None;
+        }
+        Some((id.into(), text(binding, "model").into()))
+    };
     if let Ok(raw) = read(&root.join("schedules.json")) {
         for item in raw["jobs"].as_array().into_iter().flatten() {
             let Ok(k) = guid(item) else { continue };
@@ -576,9 +705,39 @@ fn settings(db: &mut Connection, root: &Path) -> Result<V> {
                 Some(4) => "interval",
                 _ => "once",
             };
-            let count=tx.execute("INSERT OR IGNORE INTO jobs(id,name,prompt,profile,workflow,repeat,at,enabled) VALUES(?,?,?,?,?,?,?,0)",params![k,text(item,"name"),text(item,"prompt"),text(item,"modelId"),item["workflow"].as_i64(),repeat,date(item,"nextRunAt")]).map_err(err)?;
-            if count != 0 {
-                plans += 1;
+            let count=tx.execute("INSERT OR IGNORE INTO jobs(id,name,prompt,profile,workflow,repeat,at,enabled) VALUES(?,?,?,?,?,?,?,0)",params![k,text(item,"name"),text(item,"prompt"),text(item,"modelId"),item["workflow"].as_i64(),repeat,if item["nextRunAt"].is_string(){date(item,"nextRunAt")}else{0}]).map_err(err)?;
+            // Only repair unbound, paused plans from a prior import with matching identity.
+            let repair=count==0&&tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs j JOIN job_context x ON x.job=j.id LEFT JOIN bindings b ON b.job=j.id WHERE j.id=? AND j.enabled=0 AND b.job IS NULL AND x.locked=1 AND j.profile=? AND j.name=? AND j.prompt=? AND j.repeat=?)",params![k,text(item,"modelId"),text(item,"name"),text(item,"prompt"),repeat],|r|r.get::<_,bool>(0)).map_err(err)?;
+            if count != 0 || repair {
+                plans += count;
+                let selection = &item["modelSelection"];
+                let profile = text(item, "modelId");
+                let binding = json!({"connectionId":profile,"endpoint":item["executionEndpoint"],"model":selection["model"]});
+                let main = compatible(&binding).filter(|(_, m)| crate::model::valid_model(m));
+                let service = if item["webSearch"] == true {
+                    compatible(&item["searchService"]).filter(|(_, m)| crate::model::valid_model(m))
+                } else {
+                    main.clone()
+                };
+                let locked = !(crate::stock::matches(text(item, "prompt"))
+                    || main.is_some() && service.is_some());
+                tx.execute(
+                    "INSERT OR REPLACE INTO job_context VALUES(?,?,?,?)",
+                    params![
+                        k,
+                        text(item, "projectId"),
+                        locked,
+                        crate::model::options(selection, false).to_string()
+                    ],
+                )
+                .map_err(err)?;
+                if let (Some((_, m)), Some((service, sm))) = (main, service) {
+                    tx.execute(
+                        "INSERT INTO bindings VALUES(?,?,?,?)",
+                        params![k, m, service, sm],
+                    )
+                    .map_err(err)?;
+                }
                 tx.execute(
                     "INSERT OR IGNORE INTO plans VALUES(?,?,?,?,?)",
                     params![
@@ -599,7 +758,39 @@ fn settings(db: &mut Connection, root: &Path) -> Result<V> {
         for item in raw["runs"].as_array().into_iter().flatten() {
             let started = date(item, "startedAt");
             let job = text(item, "jobId");
-            tx.execute("INSERT INTO runs(job,title,started,mid,error) SELECT ?1,?2,?3,(SELECT id FROM messages WHERE user=0 AND chat=?4 ORDER BY id DESC LIMIT 1),?5 WHERE NOT EXISTS(SELECT 1 FROM runs WHERE job=?1 AND started=?3)",params![job,text(item,"jobName"),started,text(item,"conversationId"),text(item,"notice")]).map_err(err)?;
+            let Ok(legacy) = guid(item) else { continue };
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM message_scope WHERE legacy_run=? AND kind='removed_run')",[&legacy],|r|r.get::<_,bool>(0)).map_err(err)? {continue}
+            let elapsed = if item["finishedAt"].is_string() {
+                Some((date(item, "finishedAt") - started).max(0))
+            } else {
+                None
+            };
+            let mid:Option<i64>=tx.query_row("SELECT CASE WHEN count(*)=1 THEN min(id) END FROM (SELECT m.id FROM message_scope s JOIN messages m ON m.id=s.mid WHERE s.legacy_run=?1 AND m.user=0 UNION ALL SELECT m.id FROM messages m WHERE m.chat=?1 AND m.user=0 AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=m.id OR legacy_run=?1))",[&legacy],|r|r.get(0)).map_err(err)?;
+            // Earlier imports associated each run with the last reply in the destination.
+            let existing:Option<i64>=tx.query_row("SELECT min(r.id) FROM runs r LEFT JOIN run_info i ON i.run=r.id WHERE i.legacy_id=?1 OR (i.run IS NULL AND r.job=?2 AND r.started=?3 AND r.error IS NOT NULL)",params![legacy,job,started],|r|r.get(0)).map_err(err)?;
+            let run = if let Some(run) = existing {
+                tx.execute("UPDATE runs SET mid=? WHERE id=?", params![mid, run])
+                    .map_err(err)?;
+                run
+            } else {
+                tx.execute(
+                    "INSERT INTO runs(job,title,started,mid,error) VALUES(?,?,?,?,?)",
+                    params![
+                        job,
+                        text(item, "jobName"),
+                        started,
+                        mid,
+                        text(item, "notice")
+                    ],
+                )
+                .map_err(err)?;
+                tx.last_insert_rowid()
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO run_info VALUES(?,?,?,?)",
+                params![run, legacy, state(item), elapsed],
+            )
+            .map_err(err)?;
         }
     }
     for path in fs::read_dir(root).map_err(err)?.flatten().map(|e| e.path()) {
@@ -664,38 +855,13 @@ fn settings(db: &mut Connection, root: &Path) -> Result<V> {
                     continue;
                 };
                 if let Some(amount) = value["amount"].as_f64() {
-                    budgets[key] = (if value["yuan"] == true {
-                        amount / currency
-                    } else {
-                        amount
-                    })
-                    .into()
+                    budgets[key] =
+                        json!({"amount":amount,"unit":if value["yuan"]==true{"CNY"}else{"USD"}});
                 }
             }
             crate::store::save_pref(&tx, "budgets", &budgets)?
         }
     }
-    let compatible = |binding: &V| -> Option<(String, String)> {
-        let id = binding["connectionId"].as_str()?;
-        let (protocol, url): (String, String) = tx
-            .query_row("SELECT protocol,url FROM profiles WHERE id=?", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .ok()?;
-        let provider = match protocol.as_str() {
-            "responses" => "OpenAI",
-            "chat" => "Compatible",
-            "claude" => "Claude",
-            "gemini" => "Gemini",
-            _ => return None,
-        };
-        if !digest(format!("{provider}\n{url}").as_bytes())
-            .eq_ignore_ascii_case(text(binding, "endpoint"))
-        {
-            return None;
-        }
-        Some((id.into(), text(binding, "model").into()))
-    };
     if crate::store::pref(&tx, "tools")?.is_null() {
         if let Ok(v) = read(&root.join("tool-services.json")) {
             let mut tools = json!({});
@@ -717,15 +883,10 @@ fn settings(db: &mut Connection, root: &Path) -> Result<V> {
             let mut prices = json!({});
             for item in list {
                 if let Some((id, model)) = compatible(&item["target"]) {
-                    let mut rate = json!({});
+                    let mut rate = json!({"unit":if item["yuan"]==true{"CNY"}else{"USD"}});
                     for k in ["input", "output", "cached"] {
                         if let Some(x) = item["rates"][k].as_f64() {
-                            rate[k] = (if item["yuan"] == true {
-                                x / currency
-                            } else {
-                                x
-                            })
-                            .into()
+                            rate[k] = x.into()
                         }
                     }
                     prices[format!("{id}/{model}")] = rate;

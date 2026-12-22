@@ -65,6 +65,7 @@ pub fn setup(db: &Connection) -> Result<()> {
  CREATE TABLE IF NOT EXISTS archive(mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,name TEXT,data BLOB);
  UPDATE messages SET state='stopped',notice='上次运行被中断' WHERE state='running';
  ").map_err(err)?;
+    db.execute_batch(include_str!("upgrade.sql")).map_err(err)?;
     crate::snippets::upgrade(db)
 }
 pub fn list(db: &Connection, sql: &str, p: impl Params) -> Result<V> {
@@ -92,6 +93,41 @@ pub fn list(db: &Connection, sql: &str, p: impl Params) -> Result<V> {
     }
     Ok(V::Array(data))
 }
+fn resume(db: &Connection, key: &str) -> Result<usize> {
+    let rows=list(db,"SELECT j.*,p.minutes,x.locked,b.model,b.service FROM jobs j LEFT JOIN plans p ON p.id=j.id LEFT JOIN job_context x ON x.job=j.id LEFT JOIN bindings b ON b.job=j.id WHERE j.id=?",[key])?;
+    let job = &rows[0];
+    if job.is_null() || job["locked"] == 1 {
+        return Err("请先编辑计划并确认模型和服务".into());
+    }
+    if !crate::stock::matches(text(job, "prompt"))
+        && !db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM profiles p JOIN profiles s ON s.id=?2 WHERE p.id=?1)",
+                params![text(job, "profile"), text(job, "service")],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(err)?
+    {
+        return Err("请重新绑定计划的模型和服务".into());
+    }
+    let at = job["at"].as_i64().unwrap_or_default();
+    let current = now();
+    let at = if at == 0 {
+        None
+    } else if at > current {
+        Some(at)
+    } else if job["repeat"] == "interval" {
+        crate::runner::interval(at, current, job["minutes"].as_i64().unwrap_or(5))
+    } else {
+        crate::runner::next(at, text(job, "repeat"), current)
+    }
+    .ok_or("请先重新设置执行时间")?;
+    db.execute(
+        "UPDATE jobs SET enabled=1,at=? WHERE id=?",
+        params![at, key],
+    )
+    .map_err(err)
+}
 pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     let op = text(a, "op");
     let key = text(a, "id");
@@ -105,10 +141,78 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
      if !matches!(key,"tools"|"prices"|"budgets"|"currency"|"billing"|"approval"|"services")||a["value"].to_string().len()>128000{return Err("设置无效".into())}
      save_pref(db,key,&a["value"])?;return Ok(V::Null)
   }
-  "choices"=>return list(db,"SELECT id,title FROM chats WHERE instr(lower(title),lower(?)) ORDER BY updated DESC LIMIT 300",[term]),
+  "choices"=>return list(db,"SELECT c.id,c.title||coalesce(' · '||f.name,'')||coalesce(' · '||g.name,'') title FROM chats c LEFT JOIN folders f ON f.id=c.folder LEFT JOIN groups s ON s.chat=c.id LEFT JOIN folders g ON g.id=s.folder WHERE instr(lower(c.title),lower(?1)) OR instr(lower(f.name),lower(?1)) OR instr(lower(g.name),lower(?1)) ORDER BY c.updated DESC LIMIT 300",[term]),
   "docChoices"=>return list(db,"SELECT id,name FROM library ORDER BY name",[]),
-  "runs"=>return list(db,"SELECT r.*,m.chat,m.elapsed,coalesce(m.state,'failed') AS state,coalesce(r.error,m.notice) AS detail FROM runs r LEFT JOIN messages m ON m.id=r.mid WHERE ?1='' OR job=?1 ORDER BY r.id DESC LIMIT 200",[key]),
+  "removeRun"=>{
+    let tx=db.transaction().map_err(err)?;
+    let run=a["run"].as_i64().ok_or("请选择运行记录")?;
+    let deleted=tx.execute("DELETE FROM runs WHERE id=?1 AND job=?2 AND started=?3
+      AND (mid IS NOT NULL OR error IS NOT NULL OR EXISTS(SELECT 1 FROM run_info WHERE run=?1))
+      AND NOT EXISTS(SELECT 1 FROM messages WHERE id=runs.mid AND state='running')
+      AND mid IS ?4",params![run,key,a["started"].as_i64(),a["mid"].as_i64()]).map_err(err)?;
+    if deleted!=1{return Err("该记录已变化或仍在运行".into())}
+    if mid>0{
+      tx.execute("INSERT INTO message_scope(mid,kind) SELECT ?1,'removed_run' WHERE NOT EXISTS(SELECT 1 FROM runs WHERE mid=?1)
+        ON CONFLICT(mid) DO UPDATE SET kind='removed_run'",[mid]).map_err(err)?;
+    }
+    tx.commit().map_err(err)?;
+    return Ok(V::Null)
+  }
+  "runs"=>return list(db,"SELECT r.*,m.chat,coalesce(i.elapsed,m.elapsed) elapsed,CASE WHEN m.state='running' AND m.chat IN(SELECT value FROM json_each(?2)) THEN 'paused' ELSE coalesce(i.state,m.state,'failed') END AS state,coalesce(nullif(r.error,''),m.notice) AS detail FROM runs r LEFT JOIN messages m ON m.id=r.mid LEFT JOIN run_info i ON i.run=r.id WHERE ?1='' OR job=?1 ORDER BY r.id DESC LIMIT 200",params![key,a["paused"].to_string()]),
   "ledger"=>return list(db,"SELECT date(created/1000,'unixepoch','localtime') day,profile,provider,model,tool,count(*) calls,sum(input) input,sum(cached) cached,sum(output) output,sum(cost) cost,count(cost) priced FROM ledger WHERE created>=? AND created<? GROUP BY day,profile,provider,model,tool ORDER BY day",[a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX)]),
+  "pendingOriginals"=>return list(db,"SELECT m.id,m.workflow,m.body FROM archive_queue q JOIN messages m ON m.id=q.mid ORDER BY m.id",[]),
+  "saveOriginal"=>{
+    use base64::{engine::general_purpose::STANDARD,Engine};
+    let tx=db.transaction().map_err(err)?;
+    let bytes=STANDARD.decode(text(a,"encoded")).map_err(err)?;
+    if bytes.is_empty()||bytes.len()>40*1024*1024{return Err("原件大小无效".into())}
+    let ext=match a["workflow"].as_i64(){Some(4)=>"pptx",Some(5)=>"docx",Some(6)=>"xlsx",Some(7)=>"pdf",Some(8)=>"csv",_=>return Err("原件格式无效".into())};
+    changed=tx.execute("INSERT OR IGNORE INTO archive SELECT m.id,?,? FROM archive_queue q JOIN messages m ON m.id=q.mid WHERE m.id=? AND m.workflow=? AND m.body=?",params![format!("成果-{mid}.{ext}"),bytes,mid,a["workflow"].as_i64(),text(a,"body")]).map_err(err)?;
+    if changed>0{tx.execute("DELETE FROM archive_queue WHERE mid=?",[mid]).map_err(err)?;}
+    tx.commit().map_err(err)?;
+  }
+  "saveAnalysis"=>{
+    use base64::{engine::general_purpose::STANDARD,Engine};
+    let bytes=STANDARD.decode(text(a,"encoded")).map_err(err)?;
+    if bytes.is_empty()||bytes.len()>32*1024*1024{return Err("文件大小无效".into())}
+    let ordinal=a["ordinal"].as_i64().ok_or("请指定文件")?;
+    let tx=db.transaction().map_err(err)?;
+    let items=list(&tx,"SELECT downloads FROM extras WHERE mid=?",[mid])?;
+    let files:V=serde_json::from_str(text(&items[0],"downloads")).map_err(err)?;
+    let file=&files[ordinal as usize];
+    if file.is_null()||file!=&a["file"]{return Err("分析文件已变化".into())}
+    let name=text(file,"name").rsplit(['/','\\']).next().unwrap_or("");
+    if name.len()>512||!matches!(name.rsplit_once('.').map(|(_,ext)|ext.to_lowercase()).as_deref(),Some("csv"|"tsv"|"md"|"txt"|"docx"|"xlsx"|"pptx"|"pdf"|"json"|"png"|"jpg"|"webp"|"zip")){return Err("该格式请使用批量 ZIP 导出".into())}
+    let existing:Option<i64>=tx.query_row("SELECT mid FROM analysis_files WHERE source=? AND ordinal=?",params![mid,ordinal],|r|r.get(0)).optional().map_err(err)?;
+    let child=if let Some(k)=existing{k}else{
+        tx.execute("INSERT INTO messages(chat,user,body,created,model,state,notice) SELECT chat,0,?, ?,model,'done','' FROM messages WHERE id=?",params![name,now(),mid]).map_err(err)?;
+        let k=tx.last_insert_rowid();
+        tx.execute("INSERT INTO analysis_files VALUES(?,?,?)",params![mid,ordinal,k]).map_err(err)?;
+        tx.execute("INSERT INTO message_scope(mid,kind,source) VALUES(?,'file',?)",params![k,mid]).map_err(err)?;
+        tx.execute("INSERT INTO extras(mid,tool,title) VALUES(?,'analysisFile',?)",params![k,name]).map_err(err)?;
+        k
+    };
+    tx.execute("INSERT INTO file_versions SELECT ?1,coalesce(max(revision),0)+1,?2,?3 FROM file_versions WHERE mid=?1 HAVING NOT EXISTS(SELECT 1 FROM archive WHERE mid=?1 AND data=?2)",params![child,bytes,now()]).map_err(err)?;
+    tx.execute("INSERT OR REPLACE INTO archive VALUES(?,?,?)",params![child,name,bytes]).map_err(err)?;
+    tx.commit().map_err(err)?;
+    return Ok(child.into())
+  }
+  "fileVersions"=>return list(db,"SELECT revision,created FROM file_versions WHERE mid=? ORDER BY revision DESC",[mid]),
+  "replaceFile"=>{
+    use base64::{engine::general_purpose::STANDARD,Engine};
+    let bytes=STANDARD.decode(text(a,"encoded")).map_err(err)?;
+    if bytes.is_empty()||bytes.len()>32*1024*1024{return Err("文件大小无效".into())}
+    let tx=db.transaction().map_err(err)?;
+    changed=tx.execute("UPDATE archive SET data=? WHERE mid=? AND name=? AND EXISTS(SELECT 1 FROM analysis_files WHERE mid=archive.mid)",params![bytes,mid,text(a,"name")]).map_err(err)?;
+    if changed>0{tx.execute("INSERT INTO file_versions SELECT ?1,max(revision)+1,?2,?3 FROM file_versions WHERE mid=?1",params![mid,bytes,now()]).map_err(err)?;}
+    tx.commit().map_err(err)?;
+  }
+  "restoreFile"=>{
+    let tx=db.transaction().map_err(err)?;
+    changed=tx.execute("UPDATE archive SET data=(SELECT data FROM file_versions WHERE mid=?1 AND revision=?2) WHERE mid=?1 AND EXISTS(SELECT 1 FROM file_versions WHERE mid=?1 AND revision=?2)",params![mid,a["revision"].as_i64()]).map_err(err)?;
+    if changed>0{tx.execute("INSERT INTO file_versions SELECT ?1,max(revision)+1,(SELECT data FROM archive WHERE mid=?1),?2 FROM file_versions WHERE mid=?1",params![mid,now()]).map_err(err)?;}
+    tx.commit().map_err(err)?;
+  }
   "media"=>return list(db,"SELECT media,downloads,profile FROM extras WHERE mid=?",[mid]),
   "categories"=>return list(db,"SELECT category FROM extras WHERE category<>'' UNION SELECT category FROM snippets WHERE category<>'' ORDER BY category",[]),
   "organize"=>{
@@ -129,10 +233,17 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     let tx=db.transaction().map_err(err)?;
     let ids=a["ids"].as_array().filter(|v|!v.is_empty()).ok_or("请选择计划")?;
     let dest=if key.is_empty()&&a["remove"]!=true{
-      let dest=id();tx.execute("INSERT INTO chats VALUES(?,'定时任务播报',?,0,'','')",params![dest,now()]).map_err(err)?;dest
+      let dest=id();tx.execute("INSERT INTO chats VALUES(?,'定时任务播报',?,0,coalesce((SELECT id FROM folders WHERE id=?),''),'')",params![dest,now(),text(a,"folder")]).map_err(err)?;dest
     }else if chat_exists(&tx,key)?{key.to_owned()}else{return Err("目标会话不存在".into())};
     for item in ids{
       let jid=item.as_str().ok_or("无效计划")?;
+      if let Some(expected)=a.get("expected"){
+        let old=&expected[jid];
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs j LEFT JOIN plans p ON p.id=j.id WHERE j.id=? AND j.name=? AND coalesce(p.delivery,'')=?)",
+           params![jid,text(old,"name"),text(old,"delivery")],|r|r.get::<_,bool>(0)).map_err(err)?{
+             return Err("计划名称或接收会话已变更，请重新打开后核对".into())
+        }
+      }
       let n=if a["remove"]==true{
        tx.execute("DELETE FROM jobs WHERE id=?1 AND EXISTS(SELECT 1 FROM plans WHERE id=?1 AND delivery=?2)",params![jid,dest])
       }else{
@@ -144,54 +255,75 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
   }
   "jobBatch"=>{
     let tx=db.transaction().map_err(err)?;
-    for item in a["ids"].as_array().ok_or("请选择计划")?{
+    let selected=a["ids"].as_array().filter(|v|!v.is_empty()).ok_or("请选择计划")?;
+    let mut skipped=vec![];
+    for item in selected{
       let k=item.as_str().ok_or("无效计划")?;
       match text(a,"mode") {
        "remove"=>tx.execute("DELETE FROM jobs WHERE id=?",[k]),
-       "resume"=>tx.execute("UPDATE jobs SET enabled=1 WHERE id=? AND at>? AND EXISTS(SELECT 1 FROM profiles WHERE id=jobs.profile)",params![k,now()]),
+       "resume"=>{
+         if tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=? AND enabled=1)",[k],|r|r.get::<_,bool>(0)).map_err(err)?{continue}
+         let expired=tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=? AND enabled=0 AND repeat='once' AND at<=?)",params![k,now()],|r|r.get::<_,bool>(0)).map_err(err)?;
+         if expired {skipped.push(k);}else{resume(&tx,k)?;}
+         continue
+       },
        "pause"=>tx.execute("UPDATE jobs SET enabled=0 WHERE id=?",[k]),
        _=>return Err("未知操作".into())
       }.map_err(err)?;
     }
-    tx.commit().map_err(err)?;return Ok(V::Null)
+    if skipped.len()==selected.len(){return Err("单次计划已过期，请先重新设置时间".into())}
+    tx.commit().map_err(err)?;return Ok(json!({"skipped":skipped}))
   }
   "overview"=>return Ok(json!({
-   "profiles":list(db,"SELECT * FROM profiles ORDER BY rowid",[])?,
+   "profiles":list(db,"SELECT p.*,EXISTS(SELECT 1 FROM prefs b,json_each(b.value) a WHERE b.name='billing' AND a.key=p.id AND json_extract(a.value,'$.mode')='member') AS member,json_extract(o.options,'$.access') access,json_extract(o.options,'$.family') family,json_extract(o.options,'$.requestStreamUsage') requestStreamUsage,json_extract(o.options,'$.envKey') envKey,json_extract(o.options,'$.serviceTier') serviceTier,json_extract(o.options,'$.reasoningEffort') reasoningEffort FROM profiles p LEFT JOIN profile_options o ON o.profile=p.id ORDER BY p.rowid",[])?,
    "folders":list(db,"SELECT f.*,p.root,p.docs,p.recent FROM folders f LEFT JOIN projects p ON p.id=f.id ORDER BY f.name",[])?,
-   "jobs":list(db,"SELECT j.*,p.minutes,p.delivery,p.docs,p.tool FROM jobs j LEFT JOIN plans p ON p.id=j.id ORDER BY at",[])?,
+   "jobs":list(db,"SELECT j.*,p.minutes,p.delivery,p.docs,p.tool,x.project,x.locked,b.model fixedModel,b.service,b.service_model FROM jobs j LEFT JOIN plans p ON p.id=j.id LEFT JOIN job_context x ON x.job=j.id LEFT JOIN bindings b ON b.job=j.id ORDER BY at",[])?,
   })),
   "chats"=>{
-   let cols="SELECT c.*,(SELECT folder FROM groups WHERE chat=c.id) secondary,f.name AS folderName FROM chats c LEFT JOIN folders f ON f.id=c.folder";
+   let cols="SELECT c.*,(SELECT json_extract(options,'$.model') FROM chat_options WHERE chat=c.id) fixedModel,(SELECT folder FROM groups WHERE chat=c.id) secondary,f.name AS folderName FROM chats c LEFT JOIN folders f ON f.id=c.folder";
    let order="ORDER BY c.pinned DESC,c.updated DESC LIMIT 50 OFFSET ?";
    return if term.is_empty() && key.is_empty(){
-    list(db,&format!("{cols} {order}"),[offset])
+    let scope=if a["personal"]==true {"WHERE coalesce(c.folder,'')='' AND NOT EXISTS(SELECT 1 FROM groups WHERE chat=c.id)"}else{""};
+    list(db,&format!("{cols} {scope} {order}"),[offset])
    }else{
-    list(db,&format!("{cols} WHERE (?1='' OR c.folder=?1 OR EXISTS(SELECT 1 FROM groups WHERE chat=c.id AND folder=?1)) AND (?2='' OR instr(lower(c.title),lower(?2)) OR instr(lower(f.name),lower(?2)) OR EXISTS(SELECT 1 FROM messages m WHERE m.chat=c.id AND instr(lower(m.body),lower(?2)))) {order}"),params![key,term,offset])
+    list(db,&format!("{cols} WHERE (?1='' OR c.folder=?1 OR EXISTS(SELECT 1 FROM groups WHERE chat=c.id AND folder=?1)) AND (?2='' OR instr(lower(c.title),lower(?2)) OR instr(lower(f.name),lower(?2)) OR EXISTS(SELECT 1 FROM groups g JOIN folders gf ON gf.id=g.folder WHERE g.chat=c.id AND instr(lower(gf.name),lower(?2))) OR EXISTS(SELECT 1 FROM messages m WHERE m.chat=c.id AND instr(lower(m.body),lower(?2)))) {order}"),params![key,term,offset])
    }
   }
-  "chat"=>return list(db,"SELECT c.*,(SELECT folder FROM groups WHERE chat=c.id) secondary FROM chats c WHERE id=?",[key]),
+  "chat"=>return list(db,"SELECT c.*,(SELECT json_extract(options,'$.model') FROM chat_options WHERE chat=c.id) fixedModel,(SELECT folder FROM groups WHERE chat=c.id) secondary FROM chats c WHERE id=?",[key]),
   "messages"=>{
    let before=a["before"].as_i64().unwrap_or(i64::MAX);
-   return list(db,"SELECT * FROM (SELECT id,user,body,created,model,state,notice,workflow,favorite,input,output,elapsed,
+   return list(db,"SELECT * FROM (SELECT id,user,body,created,model,state,notice,workflow,coalesce((SELECT m.favorite FROM message_scope s JOIN messages m ON m.id=s.source WHERE s.mid=messages.id AND s.kind='delivery'),favorite) favorite,input,output,elapsed,
+    (SELECT source FROM message_scope WHERE mid=messages.id AND kind='delivery') source,
+    (SELECT receipt FROM code_reviews WHERE mid=messages.id) reviewId,
     (SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)) AS filenames, json_array_length(images) AS pictures,(SELECT tool FROM extras WHERE mid=messages.id) tool
-    FROM messages WHERE chat=? AND id<? ORDER BY id DESC LIMIT 40) ORDER BY id",params![key,before])
+    FROM messages WHERE chat=? AND id<? AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=messages.id) ORDER BY id DESC LIMIT 40) ORDER BY id",params![key,before])
   }
+  "codeContext"=>return list(db,"SELECT x.mode,x.paths,u.body FROM code_context x JOIN messages m ON m.id=x.mid JOIN messages u ON u.id=m.id-1 AND u.chat=m.chat AND u.user=1 JOIN chats c ON c.id=m.chat AND c.folder=x.project WHERE m.id=? AND m.chat=? AND m.state='done'",params![mid,key]),
   "attachments"=>return list(db,"SELECT files,images FROM messages WHERE id=? AND user=1",[mid]),
   "library"=>return list(db,"SELECT id,name,created,length(body) AS length,substr(body,1,90) AS preview FROM library WHERE ?1='' OR instr(lower(name),lower(?1)) OR instr(lower(body),lower(?1)) ORDER BY created DESC LIMIT 50 OFFSET ?2",params![term,offset]),
   "document"=>return list(db,"SELECT id,name,body AS text FROM library WHERE id=?",[key]),
+  "versions" if mid< -1=>return list(db,"SELECT revision,body,created FROM snippet_versions WHERE snippet=-?1-1 ORDER BY revision DESC",[mid]),
   "versions"=>return list(db,"SELECT revision,body,created FROM edits WHERE message=? ORDER BY revision DESC",[mid]),
   "result" if mid< -1=>return list(db,"SELECT -s.id-1 AS id,m.chat,m.model,s.body,m.state,s.favorite,coalesce(nullif(s.title,''),s.filename) title,'snippet' tool,s.category,s.filename FROM snippets s JOIN messages m ON m.id=s.mid WHERE s.id=-?1-1",[mid]),
-  "result"=>return list(db,"SELECT m.id,chat,model,workflow,body,state,favorite,x.title,x.tool,x.category,(SELECT name FROM archive WHERE mid=m.id) original FROM messages m LEFT JOIN extras x ON x.mid=m.id WHERE m.id=?",[mid]),
-  "tasks"|"artifacts"=>{
-   let extra=if op=="artifacts"{crate::snippets::LIBRARY}else{""};
-   let cond=if op=="tasks"{"1"}else{"(m.favorite=1 OR (m.state='done' AND (m.workflow IS NOT NULL OR x.tool IN ('image','code','compute') OR x.title<>'' OR x.category<>'' OR EXISTS(SELECT 1 FROM archive WHERE mid=m.id) OR EXISTS(SELECT 1 FROM edits WHERE message=m.id)))) AND coalesce(x.trashed,0)=?4"};
-   return list(db,&format!("SELECT m.id AS id,m.chat,m.model,m.created,m.state,m.workflow,m.favorite,m.notice,m.elapsed,m.input,m.output,coalesce(nullif(x.title,''),c.title) title,x.category,x.tool,c.folder,substr(m.body,1,130) AS preview,(SELECT job FROM runs WHERE mid=m.id LIMIT 1) job,m.id AS parent FROM messages m JOIN chats c ON c.id=m.chat LEFT JOIN extras x ON x.mid=m.id WHERE m.user=0 AND {cond}
-    AND (?1='' OR instr(lower(c.title||m.model||coalesce(x.title,'')||m.body),lower(?1))) AND (?2='' OR m.state=?2)
+  "result"=>return list(db,"SELECT m.id,chat,model,workflow,body,state,favorite,(SELECT receipt FROM code_reviews WHERE mid=m.id) reviewId,x.title,x.tool,x.category,(SELECT name FROM archive WHERE mid=m.id) original FROM messages m LEFT JOIN extras x ON x.mid=m.id WHERE m.id=?",[mid]),
+  "tasks"=>return list(db,include_str!("tasks.sql"),params![term,key,offset,text(a,"kind"),a["paused"].to_string(),text(a,"category"),text(a,"project"),a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX),text(a,"model"),text(a,"chat")]),
+  "artifacts"=>{
+   let extra=crate::snippets::LIBRARY;
+   let order="parent DESC";
+   let cond="(m.favorite=1 OR (m.state='done' AND (m.workflow IS NOT NULL OR x.tool IN ('image','code','compute') OR x.downloads<>'[]' OR x.title<>'' OR x.category<>'' OR EXISTS(SELECT 1 FROM archive WHERE mid=m.id) OR EXISTS(SELECT 1 FROM edits WHERE message=m.id)))) AND coalesce(x.trashed,0)=?4";
+   return list(db,&format!("SELECT m.id AS id,m.chat,m.model,m.created,m.state,m.workflow,m.favorite,m.notice,m.elapsed,m.input,m.output,coalesce(nullif(x.title,''),c.title) title,x.category,x.tool,c.folder,substr(m.body,1,130) AS preview,(SELECT job FROM runs WHERE mid=m.id LIMIT 1) job,m.id AS parent FROM messages m JOIN chats c ON c.id=m.chat LEFT JOIN extras x ON x.mid=m.id WHERE m.user=0 AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=m.id AND kind IN ('delivery','note','revision')) AND {cond}
+    AND (?1='' OR instr(lower(c.title||m.model||coalesce(x.title,'')||m.body),lower(?1))) AND (?2='' OR CASE WHEN m.state='running' AND m.chat IN (SELECT value FROM json_each(?12)) THEN 'paused' ELSE m.state END=?2)
     AND (?5='' OR (?5='favorites' AND m.favorite=1) OR (?5='docs' AND m.workflow IS NOT NULL) OR (?5='scheduled' AND job IS NOT NULL) OR (?5='special' AND (m.workflow IS NOT NULL OR x.tool<>'' OR job IS NOT NULL)) OR x.tool=?5 AND ?5<>'favorites')
     AND (?6='' OR x.category=?6) AND (?7='' OR c.folder=?7) AND m.created>=?8 AND m.created<?9 AND (?10='' OR m.model=?10) AND (?11='' OR m.chat=?11)
-    {extra} ORDER BY parent DESC,id DESC LIMIT 50 OFFSET ?3"),params![term,key,offset,a["trash"]==true,text(a,"kind"),text(a,"category"),text(a,"project"),a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX),text(a,"model"),text(a,"chat")])
+    {extra} ORDER BY {order},id DESC LIMIT 50 OFFSET ?3"),params![term,key,offset,a["trash"]==true,text(a,"kind"),text(a,"category"),text(a,"project"),a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX),text(a,"model"),text(a,"chat"),a["paused"].to_string()])
   }
-  "usage"=>return list(db,"SELECT model,count(*) AS calls,count(input) AS metered,sum(input) AS input,sum(output) AS output FROM messages WHERE user=0 AND created>=? GROUP BY model ORDER BY calls DESC",[a["since"].as_i64().unwrap_or(0)]),
+  "usage"=>return list(db,"SELECT model,count(*) AS calls,count(input) AS metered,sum(input) AS input,sum(output) AS output FROM messages WHERE user=0 AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=messages.id AND kind IN ('file','delivery')) AND created>=? GROUP BY model ORDER BY calls DESC",[a["since"].as_i64().unwrap_or(0)]),
+  "setSelection"=>{
+    let model=text(a,"model");
+    if !crate::model::valid_model(model){return Err("请检查模型 ID".into())}
+    changed=db.execute("INSERT INTO chat_options SELECT c.id,json_set(coalesce(o.options,'{}'),'$.model',?1) FROM chats c JOIN profiles p ON p.id=c.profile LEFT JOIN profile_options o ON p.id=o.profile WHERE c.id=?2 AND c.profile=?3 ON CONFLICT(chat) DO UPDATE SET options=excluded.options",params![model,key,text(a,"profile")]).map_err(err)?;
+  }
+  "clearSelection"=>changed=db.execute("DELETE FROM chat_options WHERE chat=?",[key]).map_err(err)?,
   "pin"=>changed=db.execute("UPDATE chats SET pinned=1-pinned WHERE id=?",[key]).map_err(err)?,
   "rename"=>changed=db.execute("UPDATE chats SET title=? WHERE id=?",params![name(a)?,key]).map_err(err)?,
   "move"=>{
@@ -225,6 +357,14 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
   "deleteChat"=>changed=db.execute("DELETE FROM chats WHERE id=? AND NOT EXISTS(SELECT 1 FROM messages WHERE chat=?1 AND state='running')",[key]).map_err(err)?,
   "bookmark" if mid< -1=>changed=db.execute("UPDATE snippets SET favorite=1-favorite WHERE id=-?1-1",[mid]).map_err(err)?,
   "bookmark"=>changed=db.execute("UPDATE messages SET favorite=1-favorite WHERE id=? AND user=0",[mid]).map_err(err)?,
+  "revise" if mid< -1=>{
+   let body=text(a,"body");
+   if body.trim().is_empty()||body.len()>400000{return Err("请检查代码内容和大小".into())}
+   let tx=db.transaction().map_err(err)?;
+   tx.execute("INSERT OR IGNORE INTO snippet_versions SELECT s.id,1,s.body,m.created FROM snippets s JOIN messages m ON m.id=s.mid WHERE s.id=-?1-1",[mid]).map_err(err)?;
+   changed=tx.execute("INSERT INTO snippet_versions SELECT snippet,max(revision)+1,?2,?3 FROM snippet_versions WHERE snippet=-?1-1 GROUP BY snippet",params![mid,body,now()]).map_err(err)?;
+   tx.commit().map_err(err)?;
+  }
   "revise"=>{
    let body=text(a,"body");if body.trim().is_empty() {return Err("内容不能为空".into())}
    let tx=db.transaction().map_err(err)?;
@@ -243,23 +383,47 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
    let at=a["at"].as_i64().unwrap_or(0);let repeat=text(a,"repeat");
    let prompt=text(a,"prompt").trim();let profile=text(a,"profile");
    if at<=now()||prompt.is_empty()||!matches!(repeat,"once"|"daily"|"weekdays"|"weekly"|"interval")||prompt.chars().count()>128000{return Err("请检查执行时间、周期和任务要求".into())}
+   if db.query_row("SELECT EXISTS(SELECT 1 FROM profiles WHERE protocol='acp' AND id IN (?1,?2))",params![profile,text(a,"service")],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("官方客户端连接使用当前登录账号，不支持后台定时任务".into())}
    let jid=if key.is_empty(){id()}else{key.into()};
    let minutes=a["minutes"].as_i64().unwrap_or(5);
    let delivery=text(a,"delivery");
    if !(1..=525600).contains(&minutes)||(!delivery.is_empty()&&!chat_exists(db,delivery)?) {return Err("请检查执行间隔和接收会话".into())}
    let tx=db.transaction().map_err(err)?;
+   if a["editing"]==true && !tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?)",[&jid],|r|r.get::<_,bool>(0)).map_err(err)?{
+       return Err("计划已删除，请关闭编辑器".into())
+   }
+   let docs=ids(&a["docs"],4)?;
+   if !tx.query_row("SELECT count(*)=json_array_length(?1) FROM library WHERE id IN(SELECT value FROM json_each(?1))",[&docs],|r|r.get::<_,bool>(0)).map_err(err)? {
+       return Err("引用资料已删除或重复，请重新选择".into())
+   }
    changed=tx.execute("INSERT INTO jobs(id,name,prompt,profile,workflow,repeat,at,enabled) SELECT ?,?,?,?,?,?,?,1 WHERE EXISTS(SELECT 1 FROM profiles WHERE id=?4) ON CONFLICT(id) DO UPDATE SET name=excluded.name,prompt=excluded.prompt,profile=excluded.profile,workflow=excluded.workflow,repeat=excluded.repeat,at=excluded.at,enabled=1",params![jid,name(a)?,prompt,profile,a["workflow"].as_i64(),repeat,at]).map_err(err)?;
    if changed>0{
+      let project=text(a,"project");
+      if !project.is_empty() && !tx.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",[project],|r|r.get::<_,bool>(0)).map_err(err)? {return Err("项目不存在".into())}
+      tx.execute("INSERT OR REPLACE INTO job_context(job,project,options) VALUES(?1,?2,coalesce((SELECT o.options FROM chat_options o JOIN chats c ON o.chat=c.id WHERE c.id=?4 AND c.profile=?3 AND json_extract(o.options,'$.model')=?5),(SELECT x.options FROM job_context x JOIN bindings b ON b.job=x.job WHERE x.job=?1 AND b.model=?5 AND x.locked=0),(SELECT options FROM profile_options WHERE profile=?3)))",params![jid,project,profile,text(a,"originChat"),text(a,"fixedModel")]).map_err(err)?;
       let routes=pref(&tx,"tools")?;
       let route=&routes["search"];
       let service=if text(a,"tool")=="search"&&!text(route,"id").is_empty(){text(route,"id")}else{profile};
-      let n=tx.execute("INSERT OR REPLACE INTO bindings SELECT ?1,p.model,s.id,coalesce(nullif(?2,''),s.model) FROM profiles p JOIN profiles s ON s.id=?3 WHERE p.id=?4",params![jid,text(route,"model"),service,profile]).map_err(err)?;
+      let fixed=text(a,"fixedModel").trim();
+      if !fixed.is_empty()&&!crate::model::valid_model(fixed){return Err("请检查计划的模型 ID".into())}
+      let service=if text(a,"tool")=="search"&&!text(a,"service").is_empty(){text(a,"service")}else{service};
+      let sm=if text(a,"tool")!="search"{fixed}else if !text(a,"service_model").is_empty(){text(a,"service_model")}else if service==text(route,"id"){text(route,"model")}else{""};
+      let n=tx.execute("INSERT OR REPLACE INTO bindings SELECT ?1,coalesce(nullif(?5,''),p.model),s.id,coalesce(nullif(?2,''),s.model) FROM profiles p JOIN profiles s ON s.id=?3 WHERE p.id=?4",params![jid,sm,service,profile,fixed]).map_err(err)?;
       if n==0{return Err("请重新选择定时任务的工具连接".into())}
-      tx.execute("INSERT OR REPLACE INTO plans VALUES(?,?,?,?,?)",params![jid,minutes,delivery,ids(&a["docs"],4)?,text(a,"tool")]).map_err(err)?;
+      tx.execute("INSERT OR REPLACE INTO plans VALUES(?,?,?,?,?)",params![jid,minutes,delivery,docs,text(a,"tool")]).map_err(err)?;
    }
    tx.commit().map_err(err)?;
   }
-  "toggleJob"=>changed=db.execute("UPDATE jobs SET enabled=1-enabled WHERE id=? AND (enabled=1 OR (at>? AND EXISTS(SELECT 1 FROM profiles WHERE id=jobs.profile)))",params![key,now()]).map_err(err)?,
+  "toggleJob"=>{
+    let tx=db.transaction().map_err(err)?;
+    if let Some(expected)=a["expected"].as_i64(){
+       if !tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND enabled=?2 AND (SELECT id FROM runs WHERE job=?1 ORDER BY started DESC,id DESC LIMIT 1)=?3)",params![key,expected,a["run"].as_i64()],|r|r.get::<_,bool>(0)).map_err(err)? {
+           return Err("计划状态或最新记录已变化，请重新选择".into())
+       }
+    }
+    changed=if tx.execute("UPDATE jobs SET enabled=0 WHERE id=? AND enabled=1",[key]).map_err(err)?==1{1}else{resume(&tx,key)?};
+    tx.commit().map_err(err)?;
+  }
   "deleteJob"=>changed=db.execute("DELETE FROM jobs WHERE id=?",[key]).map_err(err)?,
   _=>return Err("未知的工作区操作".into())
  }

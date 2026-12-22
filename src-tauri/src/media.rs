@@ -30,7 +30,13 @@ fn at(p: &Profile, host: &str) -> bool {
         .ok()
         .is_some_and(|u| u.host_str() == Some(host))
 }
-async fn image(p: &Profile, c: &Client, last: &V, out: &mut Reply) -> Result<()> {
+async fn image(
+    workspace: &std::path::Path,
+    p: &Profile,
+    c: &Client,
+    last: &V,
+    out: &mut Reply,
+) -> Result<()> {
     let images = last["images"].as_array().map_or(&[][..], |x| x.as_slice());
     let prompt = text(last, "body");
     let model = &p.model;
@@ -152,7 +158,7 @@ async fn image(p: &Profile, c: &Client, last: &V, out: &mut Reply) -> Result<()>
             .or(v["images"][0]["url"].as_str())
             .or(v["output"]["choices"][0]["message"]["content"][0]["image"].as_str())
             .ok_or("没有收到图片，请检查所选图片模型")?;
-        fetch(url, true).await?
+        fetch(url, true, workspace).await?
     };
     out.media.push(picture(&bytes)?);
     if out.body.trim().is_empty() {
@@ -230,6 +236,7 @@ fn inspect(v: &V, links: &mut Vec<String>, files: &mut Vec<V>, used: &mut bool) 
     }
 }
 pub async fn request(
+    workspace: &std::path::Path,
     p: &Profile,
     c: &Client,
     history: &[V],
@@ -239,7 +246,7 @@ pub async fn request(
     mut update: impl FnMut(&str),
 ) -> Result<()> {
     if tool == "image" {
-        return image(p, c, history.last().ok_or("无提示词")?, out).await;
+        return image(workspace, p, c, history.last().ok_or("无提示词")?, out).await;
     }
     let compute = tool == "compute";
     let both = tool == "auto";
@@ -252,6 +259,7 @@ pub async fn request(
         protocol = "responses"
     }
     let adapter = Profile {
+        options: p.options.clone(),
         model: p.model.clone(),
         protocol: protocol.into(),
         url: p.url.clone(),
@@ -325,6 +333,22 @@ pub async fn request(
     let mut links = vec![];
     let mut used = false;
     inspect(&v, &mut links, &mut out.downloads, &mut used);
+    if p.url == "https://api.openai.com/v1" {
+        let calls = v["output"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["status"] != "failed");
+        let searches = calls
+            .clone()
+            .filter(|c| c["type"] == "web_search_call")
+            .count();
+        let containers = calls
+            .filter(|c| c["type"] == "code_interpreter_call")
+            .filter_map(|c| c["container_id"].as_str())
+            .collect::<std::collections::HashSet<_>>();
+        out.tool_cost = searches as f64 * 0.01 + containers.len() as f64 * 0.03;
+    }
     if !both && !used {
         return Err("服务未返回工具执行记录，未将普通回答当作工具结果".into());
     }
