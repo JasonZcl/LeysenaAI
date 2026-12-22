@@ -1,0 +1,1051 @@
+import { useState, useEffect, useMemo } from "react";
+import { WebsiteUsage, ApiLimits } from "./website";
+import { confirm } from "@tauri-apps/plugin-dialog";
+import { api, presets, type Profile } from "./core";
+import { type Shared, Modal } from "./views";
+import { toolLabels, type Tools } from "./tools";
+type MapOf<T> = Record<string, T>;
+type Row = {
+  day: string;
+  provider: string;
+  profile: string;
+  model: string;
+  tool: string;
+  calls: number;
+  input: number;
+  cached: number;
+  output: number;
+  cost: number;
+  priced: number;
+};
+type Rate = { input: number; cached: number; output: number };
+type Currency = { unit: string; rate: number };
+type Windows = {
+  usedPercent: number;
+  resetsAt?: number;
+  windowDurationMins?: number;
+};
+type Quota = {
+  account: { email: string; planType?: string };
+  limits: {
+    rateLimits: { primary?: Windows; secondary?: Windows; planType?: string };
+    rateLimitResetCredits?: { availableCount: number };
+  };
+};
+type Billing = MapOf<{ email: string; mode: string; isolated?: boolean }>;
+type Proxy = {
+  mode: string;
+  url: string;
+  user: string;
+  domestic: boolean;
+  saved?: boolean;
+};
+type Balance = { path: string; field: string };
+const month = (d = new Date()) =>
+  d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+const save = (id: string, value: unknown) => api("savePref", { id, value });
+const get = <T,>(id: string) => api<T>("pref", { id });
+const blank = { unit: "USD", rate: 7 };
+function range(m: string, all = false) {
+  const [year, n] = m.split("-").map(Number);
+  return {
+    from: +new Date(year, n - 1 - (all ? 11 : 0), 1),
+    to: +new Date(year, n, 1),
+  };
+}
+export function useBudget(tick: number, p?: Profile) {
+  const [notice, set] = useState("");
+  useEffect(() => {
+    let ok = true;
+    set("");
+    void get<MapOf<number>>("budgets").then(async (budgets) => {
+      if (!budgets || !ok) return;
+      const rows = await api<Row[]>("ledger", range(month()));
+      const host = p ? new URL(p.url).hostname : "";
+      const messages: string[] = [];
+      for (const [key, budget] of Object.entries(budgets)) {
+        if (!budget || !(key === "all" || key === host || key === p?.id))
+          continue;
+        const total = rows
+          .filter(
+            (x) => key === "all" || x.provider === key || x.profile === key,
+          )
+          .reduce((s, x) => s + (x.cost || 0), 0);
+        if (total >= budget * 0.8)
+          messages.push(
+            (key === "all" ? "本月" : key === p?.id ? "当前连接" : "服务商") +
+              "预算已用 " +
+              Math.floor((total / budget) * 100) +
+              "%",
+          );
+      }
+      if (ok) set(messages.join(" · "));
+    });
+    return () => {
+      ok = false;
+    };
+  }, [p?.id, tick]);
+  return notice;
+}
+
+type PublicList = {
+  document: string;
+  source: {
+    vendor: string;
+    pattern: string | null;
+    lower: boolean;
+    exclude: string[];
+    stop: string;
+    ends: Record<string, string>;
+  };
+};
+export function parsePublic({ document, source }: PublicList) {
+  const ids = new Set<string>();
+  const today = new Date().toISOString().slice(0, 10);
+  if (!source.pattern) {
+    const data = JSON.parse(document).data as { id: string }[];
+    return data
+      .map((x) => x.id)
+      .filter(Boolean)
+      .sort();
+  }
+  const parsed = source.stop ? document.split(source.stop)[0] : document;
+  const input =
+    source.vendor === "hunyuan" ? parsed.replace(/<[^>]*>/g, "\n") : parsed;
+  for (const match of input.matchAll(new RegExp(source.pattern, "gmi"))) {
+    const id = match.groups?.id;
+    if (
+      !id ||
+      id.length > 200 ||
+      source.exclude.some((s) => id.toLowerCase().includes(s))
+    )
+      continue;
+    if (
+      source.vendor === "hunyuan" &&
+      !/^(?:hy[-0-9]|hunyuan|tencent)/i.test(id)
+    )
+      continue;
+    const end = source.ends[id.toLowerCase()];
+    if (end && end <= today) continue;
+    ids.add(source.lower ? id.toLowerCase() : id);
+  }
+  return Array.from(ids);
+}
+
+export function Catalog({
+  p,
+  secret,
+  onSelect,
+}: {
+  p: Profile;
+  secret: string;
+  onSelect: (model: string) => void;
+}) {
+  const [names, list] = useState<string[]>([]),
+    [loading, wait] = useState(false);
+  useEffect(() => list([]), [p.id, p.url, p.protocol]);
+  const official = presets.slice(0, 14).some((x) => x[2] === p.url);
+  return (
+    <div className="row">
+      <button
+        type="button"
+        className="outline"
+        disabled={loading || !p.url}
+        onClick={async () => {
+          wait(true);
+          try {
+            const a = await api<string[]>("catalog", { ...p, key: secret });
+            list(a);
+            if (!a.length) throw Error("网关没有返回可用模型");
+          } finally {
+            wait(false);
+          }
+        }}
+      >
+        {loading ? "正在读取…" : secret || p.id ? "查账号模型" : "拉取模型"}
+      </button>
+      {official && (
+        <button
+          type="button"
+          className="outline"
+          disabled={loading}
+          title="不发送密钥，从服务商的公开文档提取型号"
+          onClick={async () => {
+            wait(true);
+            try {
+              const values = parsePublic(
+                await api<PublicList>("publicModels", { url: p.url }),
+              );
+              list(values);
+              if (!values.length)
+                throw Error(
+                  "公开文档未提供能识别的型号，请查询连接目录或手动填写",
+                );
+            } finally {
+              wait(false);
+            }
+          }}
+        >
+          官网型号
+        </button>
+      )}
+      {names.length > 0 ? (
+        <select
+          aria-label="模型目录"
+          value={p.model}
+          onChange={(e) => onSelect(e.target.value)}
+        >
+          <option value="">选择型号 · {names.length}</option>
+          {names.map((n) => (
+            <option key={n}>{n}</option>
+          ))}
+        </select>
+      ) : (
+        <small>从当前连接的模型目录获取</small>
+      )}
+    </div>
+  );
+}
+function Provider({
+  profiles,
+  id,
+  choose,
+  follow = false,
+}: {
+  profiles: Profile[];
+  id: string;
+  choose: (v: string) => void;
+  follow?: boolean;
+}) {
+  return (
+    <select value={id} onChange={(e) => choose(e.target.value)}>
+      {follow && <option value="">跟随聊天连接</option>}
+      {profiles.map((p) => (
+        <option key={p.id} value={p.id}>
+          {p.name} · {p.model}
+        </option>
+      ))}
+    </select>
+  );
+}
+const tabs = ["工具与权限", "用量与预算", "模型计价", "网络代理", "余额与会员"];
+const balanceDefaults = (p?: Profile): Balance =>
+  p?.url.includes("deepseek.com")
+    ? { path: "/user/balance", field: "balance_infos.0.total_balance" }
+    : p?.url.includes("siliconflow")
+      ? { path: "/user/info", field: "data.balance" }
+      : p?.url.includes("moonshot")
+        ? { path: "/users/me/balance", field: "data.available_balance" }
+        : { path: "/api/balance", field: "data.balance" };
+export function Control({
+  meta,
+  close,
+  refresh,
+  info,
+  tick,
+  initial = 0,
+  model,
+}: Shared & { initial?: number; model: string }) {
+  const ps = meta.profiles;
+  const [tab, go] = useState(initial),
+    [id, pick] = useState(model || ps[0]?.id || "");
+  const p = ps.find((x) => x.id === id);
+  const [tools, routes] = useState<Tools>({}),
+    [approval, approve] = useState("ask"),
+    [prices, fees] = useState<MapOf<Rate>>({}),
+    [currency, convert] = useState<Currency>(blank),
+    [budgets, limit] = useState<MapOf<number>>({}),
+    [billing, bill] = useState<Billing>({}),
+    [service, services] = useState<MapOf<Balance>>({});
+  const [proxy, change] = useState<Proxy>({
+      mode: "system",
+      url: "",
+      user: "",
+      domestic: false,
+    }),
+    [password, secret] = useState("");
+  const [ready, enable] = useState(false),
+    [pending, wait] = useState(false),
+    [result, note] = useState(""),
+    [quota, account] = useState<Quota>();
+  const [priceModel, name] = useState(p?.model || ""),
+    [scope, scopeSet] = useState("all"),
+    [date, setDate] = useState(month()),
+    [unit, period] = useState("day"),
+    [metric, metricSet] = useState("calls"),
+    [rows, data] = useState<Row[]>([]);
+  const [amount, input] = useState(""),
+    [resetKey, rekey] = useState(crypto.randomUUID());
+  const [separate, setSeparate] = useState<boolean>();
+  const [windows, planWindows] = useState<
+    { title: string; used?: number; value?: number; reset?: number }[]
+  >([]);
+  const localProfile =
+    p?.url === "https://api.openai.com/v1" &&
+    (separate ?? billing[id]?.isolated ?? false)
+      ? id
+      : "";
+
+  const host = p ? new URL(p.url).hostname : "";
+  const scale = currency.unit === "CNY" ? currency.rate : 1;
+  const symbol = currency.unit === "CNY" ? "¥" : "$";
+  const priceKey = id + "/" + priceModel;
+  const f = service[id] || balanceDefaults(p);
+  const filtered = rows.filter(
+    (x) => scope === "all" || x.profile === scope || x.provider === scope,
+  );
+  useEffect(() => {
+    void Promise.all([
+      get<Tools>("tools"),
+      get<string>("approval"),
+      get<MapOf<Rate>>("prices"),
+      get<Currency>("currency"),
+      get<MapOf<number>>("budgets"),
+      get<Proxy>("proxy"),
+      get<Billing>("billing"),
+      get<MapOf<Balance>>("services"),
+    ]).then(([t, a, r, c, b, n, m, s]) => {
+      if (t) routes(t);
+      if (a) approve(a);
+      if (r) fees(r);
+      if (c) convert(c);
+      if (b) limit(b);
+      if (n) change(n);
+      if (m) bill(m);
+      if (s) services(s);
+      enable(true);
+    });
+  }, []);
+  useEffect(() => {
+    if (tab !== 1 || !date) return;
+    let ok = true;
+    void api<Row[]>("ledger", range(date, unit === "month")).then((r) => {
+      if (ok) data(r);
+    });
+    return () => {
+      ok = false;
+    };
+  }, [date, tab, unit, tick]);
+  useEffect(() => {
+    input(budgets[scope] ? String(+(budgets[scope] * scale).toFixed(6)) : "");
+  }, [scope, budgets, scale]);
+  const stats = useMemo(() => {
+    const chart: MapOf<number> = {},
+      models: MapOf<number> = {};
+    let cost = 0,
+      tokens = 0,
+      calls = 0,
+      unknown = 0,
+      cached = 0;
+    for (const x of filtered) {
+      const d = new Date(x.day + "T00:00:00");
+      if (unit === "week") d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+      const label =
+        unit === "month"
+          ? x.day.slice(0, 7)
+          : month(d).slice(5) + "-" + String(d.getDate()).padStart(2, "0");
+      const count = (x.input || 0) + (x.output || 0);
+      cost += x.cost || 0;
+      calls += x.calls;
+      tokens += count;
+      unknown += x.calls - x.priced;
+      cached += x.cached || 0;
+      chart[label] =
+        (chart[label] || 0) +
+        (metric === "cost"
+          ? (x.cost || 0) * scale
+          : metric === "tokens"
+            ? count
+            : x.calls);
+      models[x.model] = (models[x.model] || 0) + x.calls;
+    }
+    return {
+      chart,
+      models,
+      cost,
+      tokens,
+      calls,
+      unknown,
+      cached,
+      max: Math.max(0.000001, ...Object.values(chart)),
+    };
+  }, [filtered, metric, unit, scale]);
+  async function run(fn: () => Promise<void>) {
+    wait(true);
+    note("");
+    try {
+      await fn();
+    } catch (e) {
+      note(String(e));
+    } finally {
+      wait(false);
+    }
+  }
+  const saved = () => {
+    refresh();
+    note("已保存并应用");
+  };
+  const provider = (
+    <Provider
+      profiles={ps}
+      id={id}
+      choose={(v) => {
+        pick(v);
+        account(undefined);
+        setSeparate(undefined);
+        planWindows([]);
+        name(ps.find((x) => x.id === v)?.model || "");
+        note("");
+      }}
+    />
+  );
+  const button = (fn: () => Promise<void>, s = "保存并应用") => (
+    <button className="primary" disabled={pending} onClick={() => void run(fn)}>
+      {s}
+    </button>
+  );
+  const changeUnit = (
+    <div className="row">
+      <select
+        aria-label="币种"
+        value={currency.unit}
+        onChange={(e) => convert({ ...currency, unit: e.target.value })}
+      >
+        <option value="USD">美元</option>
+        <option value="CNY">人民币</option>
+      </select>
+      <small>1 USD =</small>
+      <input
+        className="short"
+        aria-label="参考汇率"
+        type="number"
+        min=".01"
+        step=".01"
+        value={currency.rate}
+        onChange={(e) =>
+          convert({ ...currency, rate: Math.max(0.01, +e.target.value) })
+        }
+      />
+      <small>CNY</small>
+    </div>
+  );
+  return (
+    <Modal title="工具与计价" close={close} wide>
+      <div className="tabs">
+        {tabs.map((t, i) => (
+          <button
+            key={t}
+            className={i === tab ? "active" : ""}
+            onClick={() => {
+              go(i);
+              note("");
+            }}
+          >
+            {t}
+          </button>
+        ))}
+      </div>
+      {!ready ? (
+        <small>读取设置中…</small>
+      ) : (
+        <div className="panel">
+          {tab === 0 && (
+            <>
+              <h3>工具服务</h3>
+              <small>
+                固定服务时，仅把本轮问题和附件交给协作模型。模型 ID
+                留空使用该连接的默认型号。绘图与语音有单独的默认型号。
+              </small>
+              {["search", "compute", "auto", "image", "voice"].map((k) => (
+                <div className="route" key={k}>
+                  <span>{toolLabels[k]}</span>
+                  <Provider
+                    profiles={ps}
+                    id={tools[k]?.id || ""}
+                    follow
+                    choose={(v) =>
+                      routes({ ...tools, [k]: { id: v, model: "" } })
+                    }
+                  />
+                  <input
+                    value={tools[k]?.model || ""}
+                    placeholder="模型 ID（可选）"
+                    onChange={(e) =>
+                      routes({
+                        ...tools,
+                        [k]: { id: tools[k]?.id || "", model: e.target.value },
+                      })
+                    }
+                  />
+                </div>
+              ))}
+              <h3>操作权限</h3>
+              <select
+                value={approval}
+                onChange={(e) => approve(e.target.value)}
+              >
+                <option value="ask">请求批准 · 按次确认</option>
+                <option value="assist">帮我批准 · 敏感操作先询问</option>
+                <option value="full">
+                  完全访问 · 允许自动写回选中的源文件
+                </option>
+              </select>
+              <small>
+                发送代码前仍会显示文件清单。允许自动写回时，模型回复中的完整文件内容会替换所选文件。可在当前会话查看差异并撤销。
+              </small>
+              <div className="bar">
+                {button(async () => {
+                  if (
+                    approval !== "ask" &&
+                    !(await confirm(
+                      "允许自动执行部分工具并写回本轮选择的项目文件？",
+                    ))
+                  )
+                    return;
+                  await save("tools", tools);
+                  await save("approval", approval);
+                  saved();
+                })}
+              </div>
+            </>
+          )}
+          {tab === 1 && (
+            <>
+              <div className="bar">
+                <input
+                  type="month"
+                  value={date}
+                  onChange={(e) => setDate(e.target.value || month())}
+                />
+                <select
+                  aria-label="统计范围"
+                  value={scope}
+                  onChange={(e) => scopeSet(e.target.value)}
+                >
+                  <option value="all">全部服务商</option>
+                  {Array.from(
+                    new Set([
+                      ...ps.map((p) => new URL(p.url).hostname),
+                      ...rows.map((r) => r.provider),
+                    ]),
+                  )
+                    .filter(Boolean)
+                    .map((h) => (
+                      <option key={h}>{h}</option>
+                    ))}
+                  {ps.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      连接 · {p.name}
+                    </option>
+                  ))}
+                </select>
+                {changeUnit}
+              </div>
+              <div className="metrics">
+                {[
+                  ["调用次数", stats.calls],
+                  ["Token 总量", stats.tokens.toLocaleString()],
+                  ["预估费用", symbol + (stats.cost * scale).toFixed(5)],
+                ].map(([t, v]) => (
+                  <div key={t}>
+                    <small>{t}</small>
+                    <h2>{v}</h2>
+                  </div>
+                ))}
+              </div>
+              <div className="bar">
+                <select
+                  value={metric}
+                  onChange={(e) => metricSet(e.target.value)}
+                >
+                  <option value="calls">调用次数</option>
+                  <option value="tokens">Token 总量</option>
+                  <option value="cost">费用</option>
+                </select>
+                <select value={unit} onChange={(e) => period(e.target.value)}>
+                  <option value="day">每天</option>
+                  <option value="week">每周</option>
+                  <option value="month">近 12 个月</option>
+                </select>
+                <small>
+                  缓存读取 {stats.cached} · 未估价 {stats.unknown} 次
+                </small>
+              </div>
+              {stats.calls ? (
+                <div className="chart">
+                  {Object.entries(stats.chart).map(([k, v]) => (
+                    <div title={k + " · " + v} key={k}>
+                      <i
+                        style={{ height: Math.max(1, (90 * v) / stats.max) }}
+                      />
+                      <small>{k}</small>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <small>此范围暂无调用记录</small>
+              )}
+              {Object.entries(stats.models).map(([m, n]) => (
+                <div key={m} className="row">
+                  <span>{m}</span>
+                  <div className="grow" />
+                  <small>{n} 次</small>
+                </div>
+              ))}
+              <h3>每月预算 · {symbol}</h3>
+              <small>
+                按所选范围设置。达到 80% 和 100%
+                提醒，留空关闭。仅统计本机有单价的调用，不会阻止发送。
+              </small>
+              <div className="bar">
+                <input
+                  type="number"
+                  min="0"
+                  value={amount}
+                  placeholder="未设置"
+                  onChange={(e) => input(e.target.value)}
+                />
+                {button(async () => {
+                  const next = {
+                    ...budgets,
+                    [scope]: Math.max(0, Number(amount) || 0) / scale,
+                  };
+                  await save("budgets", next);
+                  limit(next);
+                  await save("currency", currency);
+                  saved();
+                }, "保存预算")}
+              </div>
+            </>
+          )}
+          {tab === 2 && (
+            <>
+              <small>
+                按每百万 Token
+                计价。对部分官方模型沿用旧版静态费率，手动填写优先。汇率为手动参考值，保存时折算为美元。修改单价不会改变已有账目。
+              </small>
+              {changeUnit}
+              <button
+                className="outline"
+                disabled={pending}
+                onClick={() =>
+                  void run(async () => {
+                    const rate = await api<number>("exchange");
+                    convert({ ...currency, rate: +rate.toFixed(6) });
+                    note("汇率来自欧洲央行最近一份日表，保存后生效。");
+                  })
+                }
+              >
+                从欧洲央行更新参考汇率
+              </button>
+              {provider}
+              <label>
+                模型 ID
+                <input
+                  value={priceModel}
+                  onChange={(e) => name(e.target.value)}
+                />
+              </label>
+              <div className="metrics">
+                {(["input", "cached", "output"] as const).map((key, i) => (
+                  <label key={key}>
+                    {["输入", "缓存读取", "输出"][i]} · {symbol}
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={
+                        prices[priceKey]?.[key] != null
+                          ? +(prices[priceKey][key] * scale).toFixed(8)
+                          : ""
+                      }
+                      onChange={(e) =>
+                        fees({
+                          ...prices,
+                          [priceKey]: {
+                            ...prices[priceKey],
+                            [key]: Math.max(0, Number(e.target.value)) / scale,
+                          },
+                        })
+                      }
+                    />
+                  </label>
+                ))}
+              </div>
+              <div className="bar">
+                {button(async () => {
+                  if (
+                    !priceModel ||
+                    prices[priceKey]?.input == null ||
+                    prices[priceKey]?.output == null
+                  )
+                    throw Error("请填写输入和输出单价");
+                  await save("prices", prices);
+                  await save("currency", currency);
+                  saved();
+                }, "保存单价")}
+              </div>
+            </>
+          )}
+
+          {tab === 3 && (
+            <>
+              <select
+                value={proxy.mode}
+                onChange={(e) => change({ ...proxy, mode: e.target.value })}
+              >
+                <option value="system">跟随系统</option>
+                <option value="direct">直接连接</option>
+                <option value="custom">自定义代理</option>
+              </select>
+              {proxy.mode === "custom" && (
+                <>
+                  <input
+                    placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
+                    value={proxy.url}
+                    onChange={(e) => {
+                      change({ ...proxy, url: e.target.value });
+                      secret("");
+                    }}
+                  />
+                  <div className="two">
+                    <input
+                      placeholder="用户名（可选）"
+                      value={proxy.user}
+                      onChange={(e) =>
+                        change({ ...proxy, user: e.target.value })
+                      }
+                    />
+                    <input
+                      autoComplete="off"
+                      type="password"
+                      placeholder={
+                        proxy.saved
+                          ? "保存时请重填密码，留空会清除"
+                          : "代理密码"
+                      }
+                      value={password}
+                      onChange={(e) => secret(e.target.value)}
+                    />
+                  </div>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={proxy.domestic}
+                      onChange={(e) =>
+                        change({ ...proxy, domestic: e.target.checked })
+                      }
+                    />
+                    国内模型直连
+                  </label>
+                </>
+              )}
+              <small>
+                测试仅向选定服务根地址发送
+                HEAD。设置用于新模型请求及支持当前配置的官网用量窗口，不影响外部浏览器、Codex
+                或实时音频传输。
+              </small>
+              {provider}
+              <small>{p?.url || "https://api.openai.com"}</small>
+              <div className="bar">
+                <button
+                  disabled={pending}
+                  onClick={() =>
+                    void run(async () =>
+                      note(
+                        "服务响应 HTTP " +
+                          (await api("testProxy", {
+                            ...proxy,
+                            password,
+                            endpoint: p?.url || "https://api.openai.com",
+                          })),
+                      ),
+                    )
+                  }
+                >
+                  测试连接
+                </button>
+                {button(async () => {
+                  await api("proxy", {
+                    ...proxy,
+                    password,
+                    endpoint: p?.url || "https://api.openai.com",
+                  });
+                  secret("");
+                  saved();
+                })}
+              </div>
+            </>
+          )}
+          {tab === 4 && (
+            <>
+              {provider}
+              {p && (
+                <>
+                  <ApiLimits key={id} id={id} tick={tick} />
+                  <h3>账户余额</h3>
+                  {[
+                    "open.bigmodel.cn",
+                    "bigmodel.cn",
+                    "api.z.ai",
+                    "api.minimax.cn",
+                    "api.minimax.io",
+                    "openrouter.ai",
+                  ].includes(host) && (
+                    <>
+                      <div className="bar">
+                        {button(async () => {
+                          planWindows(await api("providerPlan", { id }));
+                        }, "查询服务商套餐")}
+                      </div>
+                      {windows.map((w, i) => (
+                        <div key={i}>
+                          {w.title} ·{" "}
+                          {w.used != null
+                            ? "已用 " + w.used.toFixed(1) + "%"
+                            : w.value}
+                          {w.used != null && (
+                            <progress value={w.used} max={100} />
+                          )}
+                          {w.reset && (
+                            <small>
+                              重置时间{" "}
+                              {new Date(
+                                w.reset > 1e11 ? w.reset : w.reset * 1000,
+                              ).toLocaleString()}
+                            </small>
+                          )}
+                        </div>
+                      ))}
+                    </>
+                  )}
+                  <small>
+                    仅对 {host} 发起带此连接密钥的 GET
+                    请求。请按服务商说明填写路径和返回字段，不要填密钥。
+                  </small>
+                  <div className="two">
+                    <input
+                      aria-label="余额路径"
+                      value={f.path}
+                      onChange={(e) =>
+                        services({
+                          ...service,
+                          [id]: { ...f, path: e.target.value },
+                        })
+                      }
+                    />
+                    <input
+                      aria-label="数值字段"
+                      value={f.field}
+                      onChange={(e) =>
+                        services({
+                          ...service,
+                          [id]: { ...f, field: e.target.value },
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="bar">
+                    {button(async () => {
+                      const value = await api("balance", { id, ...f });
+                      await save("services", { ...service, [id]: f });
+                      note("余额字段返回 " + value);
+                    }, "查询并保存")}
+                  </div>
+                </>
+              )}
+              <WebsiteUsage
+                key={[
+                  id,
+                  localProfile,
+                  quota?.account.email,
+                  billing[id]?.email,
+                ].join("-")}
+                expected={quota?.account.email || billing[id]?.email || ""}
+              />
+              <h3>ChatGPT 会员 · Codex</h3>
+              {p?.url === "https://api.openai.com/v1" && (
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    disabled={pending}
+                    checked={!!localProfile}
+                    onChange={(e) => {
+                      account(undefined);
+                      setSeparate(e.target.checked);
+                    }}
+                  />
+                  此连接使用独立的 Codex 登录目录，便于切换账号
+                </label>
+              )}
+              {localProfile ? (
+                <small>
+                  只影响当前连接的独立登录。移除连接前可在下方退出。
+                </small>
+              ) : (
+                <small>
+                  当前使用本机默认 Codex 账号。登录会改变本机 CLI 的登录状态。
+                </small>
+              )}
+              <small>
+                使用本机 Codex CLI
+                登录。请在官方浏览器页面完成授权。会员会话通过 Codex
+                发送，使用独立的临时线程。搜索、绘图、语音等工具仍按 API
+                服务计费。
+              </small>
+              <div className="bar">
+                {button(async () => {
+                  account(await api<Quota>("login", { localProfile }));
+                  rekey(crypto.randomUUID());
+                }, "使用 ChatGPT 继续")}
+                <button
+                  disabled={pending}
+                  onClick={() =>
+                    void run(async () => {
+                      account(await api<Quota>("quota", { localProfile }));
+                      rekey(crypto.randomUUID());
+                    })
+                  }
+                >
+                  读取当前账号额度
+                </button>
+                {localProfile && (
+                  <button
+                    disabled={pending}
+                    onClick={() =>
+                      void run(async () => {
+                        if (
+                          await confirm("仅退出当前连接的独立 Codex 登录？")
+                        ) {
+                          await api("memberLogout", {
+                            localProfile,
+                            confirmed: true,
+                          });
+                          account(undefined);
+                          note("已退出此连接的独立登录");
+                        }
+                      })
+                    }
+                  >
+                    退出独立登录
+                  </button>
+                )}
+              </div>
+              {quota && (
+                <>
+                  <b>
+                    {quota.account.email} · {quota.account.planType}
+                  </b>
+                  {[
+                    quota.limits.rateLimits?.primary,
+                    quota.limits.rateLimits?.secondary,
+                  ].map(
+                    (x, i) =>
+                      x && (
+                        <div key={i}>
+                          <small>
+                            {x.windowDurationMins
+                              ? x.windowDurationMins + " 分钟周期"
+                              : "额度"}{" "}
+                            · 已用 {x.usedPercent}%{" "}
+                            {x.resetsAt
+                              ? " · " +
+                                new Date(1000 * x.resetsAt).toLocaleString() +
+                                " 重置"
+                              : ""}
+                          </small>
+                          <progress value={x.usedPercent} max={100} />
+                        </div>
+                      ),
+                  )}
+                  {!!quota.limits.rateLimitResetCredits?.availableCount && (
+                    <div className="bar">
+                      <small>
+                        可用重置{" "}
+                        {quota.limits.rateLimitResetCredits.availableCount} 次
+                      </small>
+                      <button
+                        disabled={pending}
+                        onClick={() =>
+                          void run(async () => {
+                            if (
+                              await confirm(
+                                "确定为 " +
+                                  quota.account.email +
+                                  " 消耗 1 次重置额度？此操作无法撤回。",
+                              )
+                            ) {
+                              await api("resetQuota", {
+                                localProfile,
+                                account: quota.account,
+                                snapshot: quota.limits,
+                                requestId: resetKey,
+                                confirm: true,
+                              });
+                              account(undefined);
+                              note("已申请重置，请重新读取额度");
+                            }
+                          })
+                        }
+                      >
+                        使用 1 次重置
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+              {p?.url === "https://api.openai.com/v1" && (
+                <>
+                  <small>
+                    已绑定账号 {billing[id]?.email || "无"}
+                    。切换会员前先读取当前账号额度。
+                  </small>
+                  <select
+                    value={billing[id]?.mode || "api"}
+                    onChange={(e) =>
+                      bill({
+                        ...billing,
+                        [id]: {
+                          mode: e.target.value,
+                          email: quota?.account.email || "",
+                          isolated: !!localProfile,
+                        },
+                      })
+                    }
+                  >
+                    <option value="api">仅 API</option>
+                    <option value="member">仅使用会员对话</option>
+                    <option value="fallback">API 余额用尽后使用会员</option>
+                  </select>
+                  <div className="bar">
+                    {button(async () => {
+                      const mode = billing[id]?.mode || "api";
+                      if (mode !== "api" && !quota)
+                        throw Error("请先读取当前会员账号");
+                      const b = {
+                        ...billing,
+                        [id]: {
+                          mode,
+                          email: mode === "api" ? "" : quota!.account.email,
+                          isolated: !!localProfile,
+                        },
+                      };
+                      await save("billing", b);
+                      bill(b);
+                      saved();
+                    }, "保存额度来源")}
+                  </div>
+                </>
+              )}
+            </>
+          )}
+        </div>
+      )}
+      {(pending || result) && (
+        <div role="status" className="feedback">
+          {pending ? "处理中…" : result}
+        </div>
+      )}
+    </Modal>
+  );
+}

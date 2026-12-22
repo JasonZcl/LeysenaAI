@@ -1,0 +1,39 @@
+[package]
+name = "leysenaai"
+version = "0.3.0"
+edition = "2021"
+description = "LeysenaAI 跨平台办公助手"
+default-run = "leysenaai"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+regex = "1"
+base64 = "0.22"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version="1", features= ["derive"] }
+serde_json = "1"
+rusqlite = { version="0.37", features= ["bundled"] }
+reqwest = { version="0.12", features= ["json", "stream", "socks", "multipart"] }
+tokio = { version="1", features= ["time", "sync", "macros", "rt-multi-thread", "process", "io-util"] }
+tokio-util = "0.7"
+futures-util = "0.3"
+chrono = { version="0.4", features= ["serde"] }
+uuid = { version="1", features= ["v4", "serde"] }
+keyring = { version="3", features= ["apple-native", "windows-native"] }
+encoding_rs = "0.8"
+open = "5"
+sha2 = "0.11"
+tempfile = "3"
+scraper = "0.24"
+
+[features]
+smoke = []
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+strip = true
+opt-level = "s"
+codegen-units = 12

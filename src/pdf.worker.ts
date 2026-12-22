@@ -1,0 +1,15 @@
+import { makePdf } from "./pdf";
+import fontPath from "@fontsource/noto-sans-sc/files/noto-sans-sc-chinese-simplified-400-normal.woff?url";
+self.onmessage = async (e: MessageEvent<string>) => {
+  try {
+    const response = await fetch(fontPath);
+    if (!response.ok) throw Error("无法加载内置中文字体");
+    const bytes = await makePdf(
+      e.data,
+      new Uint8Array(await response.arrayBuffer()),
+    );
+    self.postMessage({ bytes }, { transfer: [bytes.buffer] });
+  } catch (e) {
+    self.postMessage({ error: String(e) });
+  }
+};

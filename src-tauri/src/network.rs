@@ -1,0 +1,635 @@
+use crate::{
+    model::{self, Profile},
+    store::{self, err, text, Result},
+    Workspace,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use reqwest::{Client, RequestBuilder, Response, Url};
+use rusqlite::Connection;
+use serde_json::{json, Value as V};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
+use tauri::{AppHandle, Manager};
+
+pub fn client(settings: &V, pass: &str, endpoint: &str) -> Result<Client> {
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(18))
+        .redirect(reqwest::redirect::Policy::none());
+    let u = Url::parse(endpoint).map_err(err)?;
+    let host = u.host_str().unwrap_or("");
+    let direct = matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        || settings["domestic"] == true
+            && [
+                "deepseek.com",
+                "aliyuncs.com",
+                "moonshot.cn",
+                "tencentmaas.com",
+                "bigmodel.cn",
+                "volces.com",
+                "minimax.cn",
+                "siliconflow.cn",
+                "gtimg.cn",
+            ]
+            .iter()
+            .any(|s| host == *s || host.ends_with(&format!(".{s}")));
+    match text(settings, "mode") {
+        "custom" => {
+            let url = Url::parse(text(settings, "url")).map_err(|_| "请填写代理地址和端口")?;
+            if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.host().is_none()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || !matches!(url.path(), "" | "/")
+            {
+                return Err("代理仅支持 HTTP、HTTPS 或 SOCKS5，请单独填写账号".into());
+            }
+            let mut proxy = reqwest::Proxy::all(url).map_err(err)?;
+            if !text(settings, "user").is_empty() {
+                proxy = proxy.basic_auth(text(settings, "user"), pass)
+            }
+            builder = if direct {
+                builder.no_proxy()
+            } else {
+                builder.proxy(proxy)
+            };
+        }
+        "direct" => builder = builder.no_proxy(),
+        _ => {
+            if direct {
+                builder = builder.no_proxy()
+            }
+        }
+    }
+    builder.build().map_err(err)
+}
+pub fn http(ws: &Workspace, db: &Connection, endpoint: &str) -> Result<Client> {
+    let v = store::pref(db, "proxy")?;
+    if v.is_null() {
+        return Ok(ws.http.clone());
+    }
+    let pass = if v["saved"] == true {
+        model::vault("proxy")?
+            .get_password()
+            .map_err(|_| "代理凭据不可用，请重新保存")?
+    } else {
+        String::new()
+    };
+    client(&v, &pass, endpoint)
+}
+fn public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let [a, b, c, _] = v.octets();
+            !v.is_private()
+                && !v.is_link_local()
+                && !v.is_loopback()
+                && !v.is_documentation()
+                && a != 0
+                && a < 224
+                && !(a == 100 && (64..=127).contains(&b))
+                && !(a == 198 && matches!(b, 18 | 19))
+                && !(a == 192 && ((b == 0 && c == 0) || (b == 88 && c == 99)))
+        }
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            s[0] & 0xe000 == 0x2000
+                && s[0] != 0x2002
+                && !(s[0] == 0x2001 && (s[1] < 0x200 || s[1] == 0xdb8))
+        }
+    }
+}
+pub async fn bounded(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+    if !response.status().is_success() {
+        return Err(format!("服务返回 HTTP {}", response.status().as_u16()));
+    }
+    let mut out = vec![];
+    while let Some(chunk) = response.chunk().await.map_err(|_| "下载中断")? {
+        if out.len() + chunk.len() > limit {
+            return Err("返回内容超过大小限制".into());
+        }
+        out.extend_from_slice(&chunk)
+    }
+    Ok(out)
+}
+pub async fn fetch(url: &str, image: bool) -> Result<Vec<u8>> {
+    let u = Url::parse(url).map_err(|_| "链接格式错误")?;
+    if !(u.scheme() == "https" || (!image && u.scheme() == "http"))
+        || u.port().is_some()
+        || u.password().is_some()
+        || !u.username().is_empty()
+    {
+        return Err("仅支持标准端口的公开网页".into());
+    }
+    let host = u.host_str().ok_or("缺少域名")?;
+    let addrs: Vec<SocketAddr> =
+        tokio::net::lookup_host((host, u.port_or_known_default().unwrap_or(443)))
+            .await
+            .map_err(|_| "无法解析域名")?
+            .collect();
+    if addrs.is_empty() || addrs.iter().any(|a| !public(a.ip())) {
+        return Err("不读取本机、保留地址或内网地址".into());
+    }
+    let c = Client::builder()
+        .no_proxy()
+        .resolve_to_addrs(host, &addrs)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(24))
+        .build()
+        .map_err(err)?;
+    let r = c.get(u).send().await.map_err(|_| "无法访问公开链接")?;
+    let typ = r
+        .headers()
+        .get("content-type")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    if !image && !typ.starts_with("text/") {
+        return Err("仅支持文本网页，请使用最终链接".into());
+    }
+    bounded(
+        r,
+        if image {
+            20 * 1024 * 1024
+        } else {
+            3 * 1024 * 1024
+        },
+    )
+    .await
+}
+fn article(data: &[u8]) -> String {
+    let h = scraper::Html::parse_document(&String::from_utf8_lossy(data));
+    for sel in ["article", "main", "body"] {
+        let mut result = String::new();
+        for n in h.select(&scraper::Selector::parse(sel).unwrap()) {
+            for d in n.descendants() {
+                if let Some(t) = d.value().as_text() {
+                    if d.ancestors()
+                        .filter_map(|p| p.value().as_element())
+                        .any(|e| {
+                            matches!(
+                                e.name(),
+                                "script"
+                                    | "style"
+                                    | "noscript"
+                                    | "svg"
+                                    | "nav"
+                                    | "footer"
+                                    | "template"
+                            )
+                        })
+                    {
+                        continue;
+                    }
+                    if !t.trim().is_empty() {
+                        result.push_str(t.trim());
+                        result.push('\n')
+                    }
+                    if result.len() > 90000 {
+                        break;
+                    }
+                }
+            }
+        }
+        if !result.is_empty() {
+            return result.chars().take(30000).collect();
+        }
+    }
+    String::new()
+}
+pub fn auth(p: &Profile, mut req: RequestBuilder) -> RequestBuilder {
+    if p.protocol == "claude" {
+        req = req.header("anthropic-version", "2023-06-01")
+    }
+    if p.key.is_empty() {
+        return req;
+    }
+    match p.protocol.as_str() {
+        "claude" => req.header("x-api-key", &p.key),
+        "gemini" => req.header("x-goog-api-key", &p.key),
+        _ => req.bearer_auth(&p.key),
+    }
+}
+pub async fn json_req(req: RequestBuilder) -> Result<V> {
+    json_with_limits(req, &mut None).await
+}
+pub async fn json_with_limits(req: RequestBuilder, limits: &mut Option<V>) -> Result<V> {
+    let r = req
+        .timeout(Duration::from_secs(240))
+        .send()
+        .await
+        .map_err(|_| "请求失败，请检查网络和服务地址")?;
+    *limits = Some(crate::limits::read(&r));
+    let bytes = bounded(r, 40 * 1024 * 1024).await?;
+    let v: V = serde_json::from_slice(&bytes).map_err(|_| "服务未返回 JSON")?;
+    if !v["error"].is_null() {
+        return Err("服务未接受请求，请核对模型与权限".into());
+    }
+    Ok(v)
+}
+fn balance_path(path: &str) -> Result<&str> {
+    if !path.starts_with('/')
+        || path.contains("//")
+        || path.contains("..")
+        || path.len() > 128
+        || !path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/_-. ".trim().contains(c))
+    {
+        return Err("仅支持当前服务内的相对路径，如 /api/balance".into());
+    }
+    Ok(path)
+}
+pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
+    let ws = app.state::<Workspace>();
+    let op = text(a, "op");
+    if op == "publicModels" {
+        let base = model::valid_url(text(a, "url"))?;
+        let vendor = source(&base);
+        if vendor.is_null() {
+            return Err("自定义连接请直接查询网关目录".into());
+        }
+        let url = if vendor["pattern"].is_null() {
+            format!("{base}/models")
+        } else {
+            text(vendor, "feed").to_string()
+        };
+        let client = {
+            let db = store::connect(&ws.path)?;
+            http(&ws, &db, &url)?
+        };
+        let response = client
+            .get(&url)
+            .timeout(Duration::from_secs(18))
+            .send()
+            .await
+            .map_err(|_| "公开目录读取失败，请尝试查询连接或手动填写")?;
+        let document =
+            String::from_utf8_lossy(&bounded(response, 6 * 1024 * 1024).await?).to_string();
+        return Ok(json!({"source":vendor,"document":document}));
+    }
+    if op == "exchange" {
+        let url = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml";
+        let client = {
+            let db = store::connect(&ws.path)?;
+            http(&ws, &db, url)?
+        };
+        let response = client
+            .get(url)
+            .timeout(Duration::from_secs(18))
+            .send()
+            .await
+            .map_err(|_| "无法获取参考汇率")?;
+        let source = String::from_utf8(bounded(response, 262144).await?).map_err(err)?;
+        let xml = source.replace('\'', "\"");
+        let parse = |code: &str| -> Result<f64> {
+            let value = xml
+                .split('<')
+                .find(|t| t.contains(&format!("currency=\"{code}\"")))
+                .and_then(|t| t.split("rate=\"").nth(1))
+                .and_then(|t| t.split('"').next())
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or("缺少汇率记录")?;
+            Ok(value)
+        };
+        let rate = parse("CNY")? / parse("USD")?;
+        if !(0.01..1000.0).contains(&rate) {
+            return Err("参考汇率超出范围".into());
+        }
+        return Ok(json!(rate));
+    }
+    if op == "web" {
+        let data = fetch(text(a, "url"), false).await?;
+        let value = article(&data);
+        if value.is_empty() {
+            return Err("没有可提取的正文".into());
+        }
+        return Ok(value.into());
+    }
+    if op == "proxy" || op == "testProxy" {
+        let mut cfg =
+            json!({"mode":a["mode"],"url":a["url"],"user":a["user"],"domestic":a["domestic"]});
+        let pass = text(a, "password");
+        let url = model::valid_url(text(a, "endpoint"))?;
+        let c = client(&cfg, pass, &url)?;
+        if op == "testProxy" {
+            let r = c
+                .head(Url::parse(&url).map_err(err)?.join("/").map_err(err)?)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+                .map_err(|_| "无法建立连接")?;
+            return Ok(json!(r.status().as_u16()));
+        }
+        let db = store::connect(&ws.path)?;
+        if !pass.is_empty() && text(&cfg, "mode") == "custom" {
+            model::vault("proxy")?
+                .set_password(pass)
+                .map_err(|_| "系统无法保存密码")?;
+            cfg["saved"] = true.into()
+        } else if store::pref(&db, "proxy")?["saved"] == true {
+            model::forget("proxy")?
+        }
+        store::save_pref(&db, "proxy", &cfg)?;
+        return Ok(V::Null);
+    }
+    let origin = text(a, "origin");
+    let cache_profile = if op == "download" && !origin.is_empty() {
+        let id = uuid::Uuid::parse_str(text(a, "id")).map_err(|_| "旧版文件连接无效")?;
+        format!(
+            "legacy:{}",
+            crate::import::download_key(id, origin, text(a, "container"), text(a, "file"))
+        )
+    } else {
+        text(a, "id").to_owned()
+    };
+    if op == "download" {
+        let db = store::connect(&ws.path)?;
+        let args = rusqlite::params![cache_profile, text(a, "container"), text(a, "file")];
+        if let Ok(bytes) = db.query_row(
+            "SELECT data FROM cloud WHERE profile=? AND container=? AND file=?",
+            args,
+            |r| r.get::<_, Vec<u8>>(0),
+        ) {
+            return Ok(STANDARD.encode(bytes).into());
+        }
+    }
+    let (p, c) = {
+        let db = store::connect(&ws.path)?;
+        let keys = ws.keys.lock().map_err(err)?;
+        let mut p = if text(a, "id").is_empty() {
+            Profile {
+                url: model::valid_url(text(a, "url"))?,
+                protocol: text(a, "protocol").into(),
+                key: String::new(),
+                model: text(a, "model").into(),
+            }
+        } else {
+            model::load(&db, &keys, text(a, "id"))?
+        };
+        if !text(a, "key").is_empty() {
+            p.key = text(a, "key").to_owned()
+        }
+        let c = http(&ws, &db, &p.url)?;
+        (p, c)
+    };
+    let base = &p.url;
+    match op {
+        "catalog" => {
+            let v = json_req(auth(&p, c.get(format!("{base}/models")))).await?;
+            let raw = v["data"]
+                .as_array()
+                .or(v["models"].as_array())
+                .or(v.as_array())
+                .ok_or("此接口没有可读取的模型列表")?;
+            let mut names: Vec<_> = raw
+                .iter()
+                .filter_map(|m| m["id"].as_str().or(m["name"].as_str()).or(m.as_str()))
+                .map(|n| n.trim_start_matches("models/"))
+                .filter(|s| !s.is_empty())
+                .collect();
+            let day = chrono::Utc::now().format("%F").to_string();
+            names.retain(|n| available(base, n, &day));
+            names.sort();
+            names.dedup();
+            Ok(json!(names))
+        }
+        "providerPlan" => {
+            let parsed = Url::parse(base).map_err(err)?;
+            let host = parsed.host_str().unwrap_or_default();
+            let path = match host {
+                "open.bigmodel.cn" | "bigmodel.cn" | "api.z.ai" => "/api/monitor/usage/quota/limit",
+                "api.minimax.cn" | "api.minimax.io" => {
+                    "/backend/account/token_plan/remains_percent"
+                }
+                "openrouter.ai" => "/api/v1/key",
+                _ => return Err("该服务请使用自定义余额查询".into()),
+            };
+            let v = json_req(auth(&p, c.get(parsed.join(path).map_err(err)?))).await?;
+            plan(host, &v)
+        }
+        "balance" => {
+            let path = balance_path(text(a, "path"))?;
+            let v = json_req(auth(&p, c.get(format!("{base}{path}")))).await?;
+            let mut field = &v;
+            for s in text(a, "field").split('.').filter(|s| !s.is_empty()) {
+                field = if let Ok(i) = s.parse::<usize>() {
+                    &field[i]
+                } else {
+                    &field[s]
+                }
+            }
+            if field.is_number() || field.as_str().is_some_and(|s| s.parse::<f64>().is_ok()) {
+                Ok(field.clone())
+            } else {
+                Err("没有找到数值，请核对余额字段路径".into())
+            }
+        }
+        "voice" => {
+            if base != "https://api.openai.com/v1" || p.key.is_empty() {
+                return Err("语音需选择已保存的 OpenAI 官方 API 连接".into());
+            }
+            let model = match text(a, "voiceModel") {
+                "" => "gpt-realtime-2.1-mini",
+                m => m,
+            };
+            let session = json!({"type":"realtime","model":model,"audio":{"input":{"transcription":{"model":"gpt-4o-mini-transcribe"}}}});
+            let form = reqwest::multipart::Form::new()
+                .part(
+                    "sdp",
+                    reqwest::multipart::Part::text(text(a, "sdp").to_owned())
+                        .mime_str("application/sdp")
+                        .map_err(err)?,
+                )
+                .part(
+                    "session",
+                    reqwest::multipart::Part::text(session.to_string())
+                        .mime_str("application/json")
+                        .map_err(err)?,
+                );
+            let r = auth(&p, c.post(format!("{base}/realtime/calls")).multipart(form))
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await
+                .map_err(|_| "语音握手失败")?;
+            let bytes = bounded(r, 256 * 1024).await?;
+            Ok(String::from_utf8(bytes).map_err(err)?.into())
+        }
+        "download" => {
+            if !origin.is_empty() && model::valid_url(origin)? != *base {
+                return Err("请恢复生成文件时使用的连接及原始服务地址".into());
+            }
+            let valid = |v: &str| {
+                !v.is_empty()
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            };
+            let container = text(a, "container");
+            let file = text(a, "file");
+            if !valid(container) || !valid(file) {
+                return Err("无效的分析文件编号".into());
+            }
+            let r = auth(
+                &p,
+                c.get(format!(
+                    "{base}/containers/{container}/files/{file}/content"
+                )),
+            )
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(|_| "文件已失效或网络错误")?;
+            let bytes = bounded(r, 32 * 1024 * 1024).await?;
+            let db = store::connect(&ws.path)?;
+            db.execute(
+                "INSERT OR REPLACE INTO cloud VALUES(?,?,?,?)",
+                rusqlite::params![cache_profile, container, file, bytes],
+            )
+            .map_err(err)?;
+            Ok(STANDARD.encode(bytes).into())
+        }
+        _ => Err("未知操作".into()),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pages_and_balance() {
+        for s in [
+            "127.0.0.1",
+            "::1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "::ffff:127.0.0.1",
+            "198.18.0.1",
+        ] {
+            assert!(!public(s.parse().unwrap()))
+        }
+        for path in [
+            "//other.com",
+            "/../a",
+            "/path?api_key=test",
+            "http://a",
+            "/a%2fb",
+        ] {
+            assert!(balance_path(path).is_err())
+        }
+        assert_eq!(
+            article(b"<html><article><p>Hello</p><script>bad()</script></article></html>"),
+            "Hello\n"
+        );
+        assert!(client(
+            &json!({"mode":"custom","url":"http://user:pass@host:1234"}),
+            "",
+            "https://example.org"
+        )
+        .is_err());
+    }
+}
+
+fn source(base: &str) -> &'static V {
+    static SOURCES: std::sync::OnceLock<V> = std::sync::OnceLock::new();
+    let v = SOURCES.get_or_init(|| {
+        serde_json::from_str(include_str!("../model-sources.json"))
+            .expect("invalid model source data")
+    });
+    &v[match base {
+        "https://api.deepseek.com/v1" => "https://api.deepseek.com",
+        "https://generativelanguage.googleapis.com/v1" => {
+            "https://generativelanguage.googleapis.com/v1beta"
+        }
+        other => other,
+    }]
+}
+fn available(base: &str, name: &str, day: &str) -> bool {
+    source(base)["ends"][name.to_ascii_lowercase()]
+        .as_str()
+        .is_none_or(|end| end > day)
+}
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    #[test]
+    fn dated_removals_are_specific_to_vendor() {
+        let base = "https://api.openai.com/v1";
+        assert!(available(base, "gpt-4-vision-preview", "2024-12-05"));
+        assert!(!available(base, "GPT-4-vision-preview", "2024-12-06"));
+        assert!(available(
+            "https://example.org/v1",
+            "gpt-4-vision-preview",
+            "2026-12-06"
+        ));
+        assert_eq!(source("https://api.deepseek.com/v1")["vendor"], "deepseek");
+    }
+}
+
+fn plan(host: &str, v: &V) -> Result<V> {
+    let number = |x: &V| {
+        x.as_f64()
+            .or_else(|| x.as_str()?.trim_end_matches('%').parse::<f64>().ok())
+            .filter(|n| n.is_finite() && *n >= 0.)
+    };
+    let mut items = vec![];
+    if host == "openrouter.ai" {
+        if let Some(remaining) = number(&v["data"]["limit_remaining"]) {
+            items.push(json!({"title":"OpenRouter · 剩余额度（美元）","value":remaining}))
+        }
+    } else if host.starts_with("api.minimax.") {
+        for x in v["model_remains"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|x| x["model_name"] == "general")
+        {
+            for (key, title, last) in [
+                ("current_interval", "MiniMax · 5 小时", "end_time"),
+                ("current_weekly", "MiniMax · 7 天", "weekly_end_time"),
+            ] {
+                if let (Some(used), Some(total)) = (
+                    number(&x[format!("{key}_used_percent")]),
+                    number(&x[format!("{key}_total_percent")]),
+                ) {
+                    if total > 0. && used <= total {
+                        items.push(json!({"title":title,"used":100.*used/total,"reset":x[last]}))
+                    }
+                }
+            }
+        }
+    } else {
+        for x in v["data"]["limits"].as_array().into_iter().flatten() {
+            let title = match (text(x, "type"), x["unit"].as_i64(), x["number"].as_i64()) {
+                ("TOKENS_LIMIT" | "CREDIT_LIMIT", Some(3), Some(5)) => "GLM · 5 小时",
+                ("TOKENS_LIMIT" | "CREDIT_LIMIT", Some(6), Some(1)) => "GLM · 7 天",
+                ("TIME_LIMIT", Some(5), Some(1)) => "GLM · 每月 MCP 工具",
+                _ => continue,
+            };
+            if let Some(p) = number(&x["percentage"]).filter(|n| *n <= 100.) {
+                items.push(json!({"title":title,"used":p,"reset":x["nextResetTime"]}))
+            }
+        }
+    }
+    if items.is_empty() {
+        return Err("服务未返回可识别的剩余额度或套餐周期".into());
+    }
+    Ok(V::Array(items))
+}
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+    #[test]
+    fn parse_provider_windows() {
+        assert_eq!(
+            plan("openrouter.ai", &json!({"data":{"limit_remaining":2.5}})).unwrap()[0]["value"],
+            2.5
+        );
+        let rows=plan("api.minimax.cn",&json!({"model_remains":[{"model_name":"general","current_interval_total_percent":"100%","current_interval_used_percent":"32%"}]})).unwrap();
+        assert_eq!(rows[0]["used"], 32.0);
+        let rows=plan("open.bigmodel.cn",&json!({"data":{"limits":[{"type":"TOKENS_LIMIT","number":5,"unit":3,"percentage":55}]}})).unwrap();
+        assert_eq!(rows[0]["used"], 55.0);
+        assert!(plan("open.bigmodel.cn", &json!({})).is_err());
+    }
+}

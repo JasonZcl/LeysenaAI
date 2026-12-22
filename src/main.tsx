@@ -1,0 +1,1139 @@
+import { BindJobs, scheduleDraft, scheduleIntent } from "./schedule";
+import {
+  CodePicker,
+  ReviewPanel,
+  Media,
+  Voice,
+  ToolSelect,
+  Slash,
+  prepare,
+  reviews,
+  toolLabels,
+} from "./tools";
+import { Control, useBudget } from "./control";
+import { confirm } from "@tauri-apps/plugin-dialog";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { listen } from "@tauri-apps/api/event";
+import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
+import {
+  ArrowUp,
+  BookOpen,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Clock3,
+  Copy,
+  FileText,
+  Files,
+  FolderClosed,
+  House,
+  ListChecks,
+  MessageSquare,
+  MoreHorizontal,
+  PanelLeft,
+  Pause,
+  Play,
+  Paperclip,
+  Pin,
+  Plus,
+  Search,
+  Settings2,
+  Square,
+  SquarePen,
+  Sun,
+  Moon,
+  X,
+  Bookmark,
+  FilePenLine,
+  ClipboardList,
+  ChartNoAxesColumn,
+  Database,
+  RotateCcw,
+} from "lucide-react";
+import {
+  api,
+  copy,
+  docsAccept,
+  empty,
+  examples,
+  picture,
+  readFile,
+  workflows,
+  type Attachment,
+  type Meta,
+  type Chat,
+  type Draft,
+  type Folder,
+  type Msg,
+  type Picture,
+} from "./core";
+import {
+  ChatEdit,
+  FolderEdit,
+  Jobs,
+  Library,
+  Message,
+  Modal,
+  Result,
+  Settings,
+  Tasks,
+  useRows,
+} from "./views";
+import "./style.css";
+const nav = [
+  ["工作台", House],
+  ["任务中心", ListChecks],
+  ["成果库", Files],
+  ["资料库", BookOpen],
+  ["定时任务", Clock3],
+] as const;
+const logo = "/logo.png";
+const init: Meta = { profiles: [], folders: [], jobs: [], paused: [] };
+type Pop =
+  | "settings"
+  | "usage"
+  | "control"
+  | "code"
+  | "voice"
+  | "membership"
+  | { plans: "list" | "bind" | "remove" }
+  | { folder: Folder }
+  | { chat: Chat }
+  | { mid: number }
+  | { pictures: Picture[]; files: Attachment[] }
+  | null;
+type Change = { id: string; mid: number; finished?: boolean };
+function App() {
+  const [quick, plan] = useState<ReturnType<typeof scheduleDraft> | null>(null);
+  const [page, go] = useState(0),
+    [meta, metaSet] = useState(init),
+    [tick, update] = useState(0);
+  const [chat, current] = useState<Chat | null>(null),
+    [folder, group] = useState(""),
+    [filter, filterBy] = useState("");
+  const [messages, loadMessages] = useState<Msg[]>([]),
+    [hasOld, older] = useState(false),
+    [first, setFirst] = useState(1000000);
+  const [model, choose] = useState<string>(localStorage.model || ""),
+    [dark, theme] = useState(localStorage.dark === "true");
+  const [fold, toggle] = useState(false),
+    [q, search] = useState(""),
+    [pop, show] = useState<Pop>(null);
+  const [draft, write] = useState<Draft>(empty),
+    [toast, notice] = useState(""),
+    [sending, sendLock] = useState(false);
+  const [end, atEnd] = useState(true);
+  const stream = useRef(new Map<number, string>()),
+    rev = useRef(0),
+    idRef = useRef(""),
+    drafts = useRef(new Map<string, Draft>());
+  const focus = useRef<HTMLTextAreaElement>(null),
+    find = useRef<HTMLInputElement>(null),
+    list = useRef<VirtuosoHandle>(null);
+
+  const id = chat?.id || "",
+    target = chat ? chat.folder : folder;
+  const profile = meta.profiles.find((p) => p.id === model);
+  const budget = useBudget(tick, profile);
+  function selectTool(tool: string) {
+    if (tool === "settings") return show("control");
+    if (tool === "voice") return show("voice");
+    if (tool === "code") return show("code");
+    if (tool === "schedule") {
+      go(4);
+      return;
+    }
+    write((prev) => ({
+      ...prev,
+      body: prev.body.startsWith("/") ? "" : prev.body,
+      tool,
+      paths: undefined,
+    }));
+    focus.current?.focus();
+  }
+  const busy = messages.at(-1)?.state === "running";
+  const paused = meta.paused.includes(id);
+  const activeFolder = meta.folders.find((f) => f.id === target);
+  const { rows, more, load } = useRows<Chat>("chats", { q, id: filter }, tick);
+  const refresh = useCallback(() => update((v) => v + 1), []);
+  const info = useCallback((s: string) => notice(s), []);
+  function close() {
+    show(null);
+  }
+  useEffect(() => {
+    document.documentElement.dataset.mode = dark ? "dark" : "light";
+    localStorage.dark = String(dark);
+  }, [dark]);
+  useEffect(() => {
+    if (model) localStorage.model = model;
+  }, [model]);
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => notice(""), 5200);
+    return () => clearTimeout(t);
+  }, [toast]);
+  useEffect(() => {
+    let ok = true;
+    void api<Meta>("overview").then((m) => {
+      if (!ok) return;
+      metaSet(m);
+      choose((v: string) =>
+        m.profiles.some((p) => p.id === v) ? v : m.profiles[0]?.id || "",
+      );
+      if (filter && !m.folders.find((f) => f.id === filter)) filterBy("");
+      if (folder && !m.folders.find((f) => f.id === folder)) group("");
+    });
+    if (id)
+      void api<Chat[]>("chat", { id }).then((a) => {
+        if (ok && a[0]) current(a[0]);
+      });
+    return () => {
+      ok = false;
+    };
+  }, [tick, id]);
+  const reload = useCallback(async (key: string) => {
+    const seq = ++rev.current;
+    const r = await api<Msg[]>("messages", { id: key });
+    if (seq !== rev.current || key !== idRef.current) return;
+    if (r.at(-1)?.state === "running") {
+      const m = r.at(-1)!;
+      m.body = stream.current.get(m.id) || "";
+    }
+    loadMessages((prev) =>
+      prev.length > 40 && r.length
+        ? [...prev.filter((m) => m.id < r[0].id), ...r]
+        : r,
+    );
+    older((old) => r.length === 40 || old);
+  }, []);
+  useEffect(() => {
+    const events = [
+      listen<Change>("changed", ({ payload: p }) => {
+        if (p.finished) stream.current.delete(p.mid);
+        if (idRef.current === p.id) void reload(p.id);
+        refresh();
+      }),
+      listen<Change & { chunk: string }>("delta", ({ payload: p }) => {
+        const value = (stream.current.get(p.mid) || "") + p.chunk;
+        stream.current.set(p.mid, value);
+        if (p.id === idRef.current)
+          loadMessages((prev) =>
+            prev.at(-1)?.id === p.mid
+              ? [...prev.slice(0, -1), { ...prev.at(-1)!, body: value }]
+              : prev,
+          );
+      }),
+      listen<string>("workspace-error", ({ payload }) => info(payload)),
+    ];
+    const fail = (e: PromiseRejectionEvent) => {
+      e.preventDefault();
+      info(String(e.reason));
+    };
+    window.addEventListener("unhandledrejection", fail);
+    return () => {
+      events.forEach((v) => void v.then((f) => f()));
+      window.removeEventListener("unhandledrejection", fail);
+    };
+  }, [info, reload, refresh]);
+  function remember() {
+    const k = id || "new:" + folder;
+    if (
+      draft.tool ||
+      draft.body ||
+      draft.files.length ||
+      draft.images.length ||
+      draft.workflow !== null
+    )
+      drafts.current.set(k, draft);
+    else drafts.current.delete(k);
+  }
+  function switchTo(c: Chat | null, f = "", keep = false) {
+    if (!keep) remember();
+    const k = c?.id || "";
+    idRef.current = k;
+    rev.current++;
+    current(c);
+    group(c?.folder || f);
+    loadMessages([]);
+    setFirst(1000000);
+    older(false);
+    go(0);
+    show(null);
+    write(drafts.current.get(k || "new:" + f) || empty());
+    if (c?.profile && meta.profiles.some((p) => p.id === c.profile))
+      choose(c.profile);
+    if (k) void reload(k);
+    requestAnimationFrame(() => focus.current?.focus());
+  }
+  function home(f = "") {
+    switchTo(null, f);
+  }
+  async function open(key: string) {
+    const [c] = await api<Chat[]>("chat", { id: key });
+    if (!c) {
+      info("会话已移除");
+      return;
+    }
+    switchTo(c);
+  }
+  useEffect(() => {
+    function keys(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        if (pop) close();
+        else if (q) search("");
+        return;
+      }
+      if (pop || !(e.ctrlKey || e.metaKey)) return;
+      switch (e.key.toLowerCase()) {
+        case "k":
+          toggle(false);
+          requestAnimationFrame(() => find.current?.focus());
+          break;
+        case "b":
+          toggle((x) => !x);
+          break;
+        case "n":
+          home();
+          break;
+        default:
+          return;
+      }
+      e.preventDefault();
+    }
+    window.addEventListener("keydown", keys);
+    return () => window.removeEventListener("keydown", keys);
+  });
+  useEffect(() => {
+    if (!end) return;
+    requestAnimationFrame(() =>
+      list.current?.scrollToIndex({ index: "LAST", align: "end" }),
+    );
+  }, [messages.at(-1)?.body, end]);
+  async function previous() {
+    if (!messages.length) return;
+    const before = messages[0].id;
+    const r = await api<Msg[]>("messages", { id, before });
+    if (idRef.current !== id) return;
+    older(r.length === 40);
+    if (!r.length) return;
+    setFirst((i) => i - r.length);
+    loadMessages((prev) => [...r, ...prev.filter((m) => m.id >= before)]);
+  }
+  async function send() {
+    if (sending || busy) return;
+    const intent =
+      !draft.tool || draft.tool === "search"
+        ? scheduleIntent(draft.body)
+        : null;
+    if (intent && intent !== "new") {
+      show({ plans: intent });
+      return;
+    }
+    if (intent === "new" && profile) {
+      if (draft.images.length || draft.files.length)
+        info("定时任务需在编辑器中重新选择资料库文件，本轮临时附件不会发送");
+      plan(scheduleDraft(draft, profile.id, id));
+      go(4);
+      return;
+    }
+    if (!profile) {
+      show("settings");
+      return;
+    }
+    if (
+      chat &&
+      chat.profile !== profile.id &&
+      !(await confirm(
+        "将最近的对话正文及其文字附件发送到 " +
+          profile.url +
+          "（" +
+          profile.model +
+          "）继续对话？",
+      ))
+    )
+      return;
+    if (!draft.body.trim() && !draft.files.length && !draft.images.length) {
+      focus.current?.focus();
+      return;
+    }
+    sendLock(true);
+    try {
+      const ready = await prepare(draft, profile, meta.profiles, activeFolder);
+      if (!ready || idRef.current !== id) return;
+      const sent = await api<Change>("send", {
+        ...ready.payload,
+        id,
+        folder,
+        profile: profile.id,
+      });
+      if (ready.review) reviews.set(sent.mid, ready.review);
+      drafts.current.delete(id || "new:" + folder);
+      if (idRef.current !== id) return;
+      write(empty());
+      if (!id) {
+        const [c] = await api<Chat[]>("chat", { id: sent.id });
+        switchTo(c, "", true);
+      } else {
+        await reload(id);
+        list.current?.scrollToIndex({ index: "LAST", align: "end" });
+      }
+      refresh();
+    } finally {
+      sendLock(false);
+    }
+  }
+  function attach(doc: Attachment) {
+    if (draft.files.length >= 4) {
+      info("每轮最多引用 4 份资料");
+      return;
+    }
+    write((v) => ({ ...v, files: [...v.files, doc] }));
+    go(0);
+  }
+  async function attachFiles(files: File[]) {
+    const images = [...draft.images],
+      docs = [...draft.files];
+    for (const f of files) {
+      if (f.type.startsWith("image/")) {
+        if (images.length === 4) throw Error("每轮最多添加 4 张图片");
+        images.push(await picture(f));
+      } else {
+        if (docs.length === 4) throw Error("每轮最多添加 4 份资料");
+        docs.push(await readFile(f));
+      }
+    }
+    if (idRef.current === id) write((v) => ({ ...v, files: docs, images }));
+  }
+  function workflow(w: number | null) {
+    write((v) => ({ ...v, workflow: w }));
+    focus.current?.focus();
+  }
+  const shared = { meta, tick, refresh, close, info, open };
+  const row = (m: Msg, i: number) => {
+    const bot = !m.user;
+    return (
+      <article className={bot ? "bot" : "user"}>
+        {bot && <img src={logo} />}
+        <div className="bubble">
+          {bot && (
+            <div className="byline">
+              <b>LeysenaAI</b>
+              <span>{m.model}</span>
+              {m.input != null && (
+                <button
+                  className="meter"
+                  title={"输入 " + m.input + " · 输出 " + (m.output ?? "未知")}
+                  onClick={() => show("usage")}
+                >
+                  {(m.input + (m.output || 0)).toLocaleString()} tokens
+                </button>
+              )}
+              {m.elapsed != null && (
+                <span>{(m.elapsed / 1000).toFixed(1)} 秒</span>
+              )}
+            </div>
+          )}
+          {!!m.user && (m.pictures > 0 || m.filenames !== "[]") && (
+            <button
+              className="chip"
+              onClick={async () => {
+                const [r] = await api<{ files: string; images: string }[]>(
+                  "attachments",
+                  { mid: m.id },
+                );
+                show({
+                  pictures: JSON.parse(r.images),
+                  files: JSON.parse(r.files),
+                });
+              }}
+            >
+              <Paperclip />
+              {[
+                ...JSON.parse(m.filenames),
+                m.pictures > 0 ? m.pictures + " 张图片" : "",
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </button>
+          )}
+          {bot && m.state === "done" ? (
+            <Message body={m.body} />
+          ) : (
+            <div className="plain">
+              {m.body || (!bot ? "" : m.state === "running" ? "正在思考…" : "")}
+              {m.state === "running" &&
+                (paused ? (
+                  <small>已暂停接收 · 服务商可能仍在生成和计费</small>
+                ) : (
+                  <i className="cursor" />
+                ))}
+            </div>
+          )}
+          {bot && m.state === "done" && m.tool === "code" && (
+            <ReviewPanel msg={m} />
+          )}
+          {bot &&
+            m.state === "done" &&
+            m.tool &&
+            ["image", "compute", "auto"].includes(m.tool) && (
+              <Media
+                mid={m.id}
+                edit={(p) => {
+                  write({ ...empty(), tool: "image", images: [p] });
+                  focus.current?.focus();
+                }}
+              />
+            )}
+          {m.notice && (
+            <small className={m.state === "failed" ? "danger" : ""}>
+              {m.notice}
+            </small>
+          )}
+          {m.state !== "running" && (
+            <div className="tools">
+              {!!m.body && (
+                <button
+                  title="复制"
+                  onClick={async () => {
+                    await copy(m.body);
+                    info("已复制");
+                  }}
+                >
+                  <Copy />
+                </button>
+              )}
+              {bot && m.state === "done" && (
+                <>
+                  <button
+                    title={m.favorite ? "取消收藏" : "收藏"}
+                    onClick={async () => {
+                      await api("bookmark", { mid: m.id });
+                      loadMessages((prev) =>
+                        prev.map((x) =>
+                          x.id === m.id
+                            ? { ...x, favorite: 1 - x.favorite }
+                            : x,
+                        ),
+                      );
+                      refresh();
+                    }}
+                  >
+                    <Bookmark fill={m.favorite ? "currentColor" : "none"} />
+                  </button>
+                  <button onClick={() => show({ mid: m.id })}>
+                    <FileText />
+                    {m.workflow === null
+                      ? "查看与导出"
+                      : (workflows[m.workflow] || "文档") + " · 查看成果"}
+                  </button>
+                </>
+              )}
+              {bot &&
+                m.state !== "done" &&
+                i > 0 &&
+                messages[i - 1]?.user === 1 && (
+                  <button
+                    onClick={async () => {
+                      const x = messages[i - 1];
+                      const [raw] = await api<
+                        { files: string; images: string }[]
+                      >("attachments", { mid: x.id });
+                      write({
+                        body: x.body,
+                        workflow: x.workflow,
+                        files: JSON.parse(raw.files),
+                        images: JSON.parse(raw.images),
+                      });
+                      focus.current?.focus();
+                    }}
+                  >
+                    <RotateCcw />
+                    重新编辑
+                  </button>
+                )}
+            </div>
+          )}
+        </div>
+      </article>
+    );
+  };
+  const composer = (
+    <div className={"composeWrap " + (!id ? "welcome" : "")}>
+      {!id && (
+        <div className="hello">
+          <img src={logo} />
+          <h1>今天想完成什么？</h1>
+        </div>
+      )}
+      {budget && (
+        <button className="danger" onClick={() => show("usage")}>
+          {budget}
+        </button>
+      )}
+      <div className="composer">
+        <Slash
+          body={draft.body}
+          select={(s) => {
+            write((v) => ({ ...v, body: "" }));
+            selectTool(s);
+          }}
+          workflow={(w) => write({ ...draft, body: "", workflow: w })}
+        />
+        {draft.tool && (
+          <div className="row">
+            <button
+              className="choice"
+              onClick={() =>
+                draft.tool === "code" ? show("code") : show("control")
+              }
+            >
+              {toolLabels[draft.tool]}{" "}
+              {draft.paths?.length ? draft.paths.length + " 个文件" : ""}
+            </button>
+            <button title="取消工具" onClick={() => selectTool("")}>
+              <X />
+            </button>
+          </div>
+        )}
+        {draft.workflow !== null && (
+          <div className="row selection">
+            <span className="choice">
+              <FilePenLine />
+              {workflows[draft.workflow]}
+              <button onClick={() => workflow(null)} title="取消模板">
+                <X />
+              </button>
+            </span>
+            <div className="grow" />
+            <button
+              onClick={() =>
+                write((v) => ({
+                  ...v,
+                  body: examples[v.workflow ?? 0] || examples[0],
+                }))
+              }
+            >
+              填入示例
+            </button>
+          </div>
+        )}
+        {draft.files.length + draft.images.length > 0 && (
+          <div className="attached">
+            {draft.files.map((f, i) => (
+              <button
+                key={i}
+                onClick={() =>
+                  write((v) => ({
+                    ...v,
+                    files: v.files.filter((_, j) => j !== i),
+                  }))
+                }
+              >
+                <FileText />
+                {f.name}
+                <X />
+              </button>
+            ))}
+            {draft.images.map((f, i) => (
+              <button
+                key={"img" + i}
+                title="移除图片"
+                onClick={() =>
+                  write((v) => ({
+                    ...v,
+                    images: v.images.filter((_, j) => j !== i),
+                  }))
+                }
+              >
+                <img src={"data:" + f.mediaType + ";base64," + f.data} />
+                <X />
+              </button>
+            ))}
+          </div>
+        )}
+        <textarea
+          ref={focus}
+          id="prompt"
+          value={draft.body}
+          onChange={(e) => write({ ...draft, body: e.target.value })}
+          rows={id ? 2 : 3}
+          placeholder={
+            draft.workflow === null
+              ? "发消息，或添加资料一起分析…"
+              : "输入任务要求，粘贴素材或添加文件…"
+          }
+          onPaste={(e) => {
+            const files = Array.from(e.clipboardData.files);
+            if (files.length) {
+              e.preventDefault();
+              void attachFiles(files);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (
+              e.key === "Enter" &&
+              !e.shiftKey &&
+              !e.nativeEvent.isComposing &&
+              e.keyCode !== 229
+            ) {
+              e.preventDefault();
+              void send();
+            }
+          }}
+        />
+        <div className="composeTools">
+          <label className="button round" title="添加文件或图片">
+            <Plus />
+            <input
+              hidden
+              multiple
+              type="file"
+              accept={docsAccept + ",image/jpeg,image/png"}
+              onChange={(e) => {
+                const files = Array.from(e.target.files || []);
+                e.target.value = "";
+                void attachFiles(files);
+              }}
+            />
+          </label>
+          <button title="引用资料库" onClick={() => go(3)}>
+            <BookOpen />
+            <span>资料</span>
+          </button>
+          <label className="pick" title="选择工作流">
+            <FilePenLine />
+            <select
+              aria-label="工作流"
+              value={draft.workflow ?? ""}
+              onChange={(e) =>
+                workflow(e.target.value === "" ? null : +e.target.value)
+              }
+            >
+              <option value="">对话</option>
+              {workflows.map((w, i) => (
+                <option key={i} value={i}>
+                  {w}
+                </option>
+              ))}
+            </select>
+            <ChevronDown />
+          </label>
+          <ToolSelect value={draft.tool || ""} onChange={selectTool} />
+          <div className="grow" />
+          {meta.profiles.length ? (
+            <label className="pick model" title={profile?.url}>
+              <select
+                aria-label="选择模型"
+                value={model}
+                onChange={(e) => {
+                  if (e.target.value === "manage") show("settings");
+                  else choose(e.target.value);
+                }}
+              >
+                {meta.profiles.map((p) => (
+                  <option value={p.id} key={p.id}>
+                    {p.name} · {p.model}
+                  </option>
+                ))}
+                <option value="manage">管理连接…</option>
+              </select>
+              <ChevronDown />
+            </label>
+          ) : (
+            <button className="model" onClick={() => show("settings")}>
+              选择模型
+              <ChevronDown />
+            </button>
+          )}
+          {busy && (
+            <button
+              id="pause"
+              title={paused ? "继续接收" : "暂停接收"}
+              onClick={() => api(paused ? "resume" : "pause", { id })}
+            >
+              {paused ? <Play /> : <Pause />}
+            </button>
+          )}
+          <button
+            id="send"
+            title={busy ? "停止生成" : "发送 · Enter"}
+            disabled={sending}
+            className="send"
+            onClick={() => (busy ? api("stop", { id }) : send())}
+          >
+            {busy ? <Square fill="currentColor" /> : <ArrowUp />}
+          </button>
+        </div>
+      </div>
+      {!id && (
+        <div className="suggest">
+          {[ClipboardList, FileText, FilePenLine].map((Icon, i) => (
+            <button
+              key={i}
+              className={draft.workflow === i + 1 ? "active" : ""}
+              onClick={() => workflow(i + 1)}
+            >
+              <Icon />
+              {workflows[i + 1]}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+  return (
+    <div className={"shell " + (fold ? "fold" : "")}>
+      {!fold && (
+        <aside className="side">
+          <div className="brand">
+            <img src={logo} />
+            LeysenaAI
+            <div className="grow" />
+            <button title="收起侧栏" onClick={() => toggle(true)}>
+              <PanelLeft />
+            </button>
+          </div>
+          <button className="new" onClick={() => home()}>
+            <SquarePen />
+            新建对话
+            <div className="grow" />
+            <kbd>{navigator.platform.includes("Mac") ? "⌘" : "Ctrl+"}N</kbd>
+          </button>
+          <nav>
+            {nav.map(([label, Icon], i) => (
+              <button
+                key={i}
+                className={page === i ? "active" : ""}
+                onClick={() => go(i)}
+              >
+                <Icon />
+                {label}
+              </button>
+            ))}
+          </nav>
+          <div className="finder">
+            <Search />
+            <input
+              ref={find}
+              placeholder="搜索项目、分组和会话"
+              value={q}
+              onChange={(e) => {
+                search(e.target.value);
+                filterBy("");
+              }}
+            />
+            {q ? (
+              <button onClick={() => search("")}>
+                <X />
+              </button>
+            ) : (
+              <kbd>{navigator.platform.includes("Mac") ? "⌘ K" : "Ctrl+K"}</kbd>
+            )}
+          </div>
+          <div className="sidelist">
+            {(["project", "group"] as const).map((kind) => (
+              <React.Fragment key={kind}>
+                <div className="heading">
+                  {kind === "project" ? "项目" : "分组"}
+                  <div className="grow" />
+                  <button
+                    title={kind === "project" ? "新建项目" : "新建分组"}
+                    onClick={() =>
+                      show({
+                        folder: { id: "", name: "", instructions: "", kind },
+                      })
+                    }
+                  >
+                    <Plus />
+                  </button>
+                </div>
+                {meta.folders
+                  .filter((f) => f.kind === kind && (!q || f.name.includes(q)))
+                  .map((f) => (
+                    <div
+                      className={"entry " + (filter === f.id ? "active" : "")}
+                      key={f.id}
+                    >
+                      <button
+                        className="grow"
+                        onClick={() => {
+                          filterBy(filter === f.id ? "" : f.id);
+                          search("");
+                        }}
+                      >
+                        {filter === f.id ? <ChevronDown /> : <ChevronRight />}
+                        <FolderClosed />
+                        <span>{f.name}</span>
+                      </button>
+                      <button title="在这里新建对话" onClick={() => home(f.id)}>
+                        <Plus />
+                      </button>
+                      <button title="编辑" onClick={() => show({ folder: f })}>
+                        <MoreHorizontal />
+                      </button>
+                    </div>
+                  ))}
+              </React.Fragment>
+            ))}
+            <div className="heading recent">
+              {q
+                ? "搜索结果"
+                : filter
+                  ? meta.folders.find((f) => f.id === filter)?.name
+                  : "最近会话"}
+              <div className="grow" />
+              {filter && (
+                <button onClick={() => filterBy("")}>
+                  <X />
+                </button>
+              )}
+            </div>
+            {!rows.length && (
+              <small className="hint">
+                {q ? "没有匹配的会话" : "暂无会话"}
+              </small>
+            )}
+            {rows.map((c) => (
+              <div
+                key={c.id}
+                className={
+                  "entry " + (c.id === id && page === 0 ? "active" : "")
+                }
+              >
+                <button
+                  className="grow"
+                  title={c.title}
+                  onClick={() => switchTo(c)}
+                >
+                  {c.pinned ? <Pin /> : <MessageSquare />}
+                  <span>{c.title}</span>
+                </button>
+                <button onClick={() => show({ chat: c })} title="管理会话">
+                  <MoreHorizontal />
+                </button>
+              </div>
+            ))}
+            {more && <button onClick={load}>更多会话</button>}
+          </div>
+          <footer>
+            <button title="模型中心与旧版导入" onClick={() => show("settings")}>
+              <Settings2 />
+              模型中心
+            </button>
+            <div className="grow" />
+            <button title="用量" onClick={() => show("usage")}>
+              <ChartNoAxesColumn />
+            </button>
+            <button title="切换外观" onClick={() => theme((v) => !v)}>
+              {dark ? <Sun /> : <Moon />}
+            </button>
+          </footer>
+        </aside>
+      )}
+      <main>
+        <div className="top">
+          {fold && (
+            <>
+              <button title="展开侧栏" onClick={() => toggle(false)}>
+                <PanelLeft />
+              </button>
+              <button onClick={() => home()} title="新建对话">
+                <SquarePen />
+              </button>
+            </>
+          )}
+          {page === 0 && activeFolder && (
+            <button onClick={() => show({ folder: activeFolder })}>
+              <FolderClosed />
+              {activeFolder.name}
+            </button>
+          )}
+          <strong>{page ? nav[page][0] : chat?.title || "工作台"}</strong>
+          <div className="grow" />
+          {page === 0 && activeFolder?.kind === "project" && (
+            <button title="代码工作区" onClick={() => show("code")}>
+              代码工作区
+            </button>
+          )}
+          {page === 0 && (
+            <button title="实时语音" onClick={() => show("voice")}>
+              语音
+            </button>
+          )}
+          <button
+            title="工具与计价、网络代理与会员"
+            onClick={() => show("control")}
+          >
+            <Settings2 />
+            工具与计价
+          </button>
+          {page === 0 && chat && (
+            <button title="会话管理" onClick={() => show({ chat })}>
+              <MoreHorizontal />
+            </button>
+          )}
+          {page === 0 && !chat && (
+            <button title="选择旧工作区根目录" onClick={() => show("settings")}>
+              <Database />
+              导入与连接
+            </button>
+          )}
+          {page !== 0 && (
+            <button onClick={() => go(0)}>
+              <MessageSquare />
+              返回对话
+            </button>
+          )}
+        </div>
+        {page === 0 ? (
+          <>
+            {!!id && (
+              <div className="messages">
+                <Virtuoso
+                  ref={list}
+                  key={id + ":" + String(messages.length > 0)}
+                  data={messages}
+                  firstItemIndex={first}
+                  initialTopMostItemIndex={{ index: "LAST", align: "end" }}
+                  computeItemKey={(_, m) => m.id}
+                  atBottomStateChange={atEnd}
+                  followOutput={(bottom) => (bottom ? "auto" : false)}
+                  itemContent={(i, m) => row(m, i - first)}
+                  components={{
+                    Header: () =>
+                      hasOld ? (
+                        <button className="older" onClick={previous}>
+                          加载更早的消息
+                        </button>
+                      ) : (
+                        <div className="space" />
+                      ),
+                  }}
+                />
+                {!end && (
+                  <button
+                    className="latest"
+                    onClick={() =>
+                      list.current?.scrollToIndex({
+                        index: "LAST",
+                        align: "end",
+                      })
+                    }
+                  >
+                    <ChevronDown />
+                    回到最新
+                  </button>
+                )}
+              </div>
+            )}
+            {composer}
+          </>
+        ) : page === 1 || page === 2 ? (
+          <Tasks
+            key={page}
+            {...shared}
+            start={() => home()}
+            artifacts={page === 2}
+            show={(mid) => show({ mid })}
+          />
+        ) : page === 3 ? (
+          <Library {...shared} attach={attach} />
+        ) : (
+          <Jobs
+            {...shared}
+            initial={quick}
+            consumed={() => plan(null)}
+            saved={() => {
+              write(empty());
+              info("已创建定时任务");
+            }}
+          />
+        )}
+      </main>
+      {pop === "settings" ? (
+        <Settings
+          {...shared}
+          choose={choose}
+          manage={() => show("membership")}
+        />
+      ) : pop === "usage" || pop === "control" || pop === "membership" ? (
+        <Control
+          {...shared}
+          initial={pop === "membership" ? 4 : pop === "usage" ? 1 : 0}
+          model={model}
+        />
+      ) : pop === "voice" ? (
+        <Voice profiles={meta.profiles} p={profile} close={close} />
+      ) : pop === "code" ? (
+        <CodePicker
+          project={activeFolder}
+          draft={draft}
+          close={close}
+          done={(paths) => {
+            write({ ...draft, tool: "code", paths });
+            close();
+            focus.current?.focus();
+          }}
+        />
+      ) : (
+        pop &&
+        ("plans" in pop ? (
+          <BindJobs
+            jobs={meta.jobs}
+            chat={id}
+            body={draft.body}
+            mode={pop.plans}
+            close={close}
+            done={(k) => {
+              write(empty());
+              close();
+              refresh();
+              if (k !== id) void open(k);
+              info("已更新计划");
+            }}
+          />
+        ) : "folder" in pop ? (
+          <FolderEdit {...shared} folder={pop.folder} />
+        ) : "chat" in pop ? (
+          <ChatEdit
+            {...shared}
+            chat={pop.chat}
+            removed={() => {
+              if (id === pop.chat.id) home();
+            }}
+          />
+        ) : "mid" in pop ? (
+          <Result {...shared} mid={pop.mid} />
+        ) : (
+          <Modal title="本轮附件" close={close} wide>
+            <div className="preview">
+              {pop.pictures.map((p, i) => (
+                <img
+                  className="previewImg"
+                  key={i}
+                  src={"data:" + p.mediaType + ";base64," + p.data}
+                />
+              ))}
+              {pop.files.map((p, i) => (
+                <details key={i}>
+                  <summary>{p.name}</summary>
+                  <pre>{p.text}</pre>
+                </details>
+              ))}
+            </div>
+          </Modal>
+        ))
+      )}
+      {toast && (
+        <button role="alert" className="toast" onClick={() => notice("")}>
+          {toast}
+          <X />
+        </button>
+      )}
+    </div>
+  );
+}
+createRoot(document.getElementById("root")!).render(<App />);
+if (import.meta.env.MODE === "smoke")
+  void import("./smoke").then((s) => s.run());

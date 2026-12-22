@@ -1,0 +1,298 @@
+use crate::store::{err, id, text, Result};
+use rusqlite::{params, Connection};
+use serde_json::{json, Value as V};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+use tauri_plugin_dialog::DialogExt;
+#[derive(Default)]
+pub struct Reviews(pub Mutex<HashMap<String, Review>>);
+pub struct Review {
+    project: String,
+    root: PathBuf,
+    files: HashMap<String, (String, Option<String>)>,
+}
+fn linked(m: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if m.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    m.file_type().is_symlink()
+}
+fn allowed(path: &str) -> bool {
+    let name = path.to_lowercase();
+    if name.contains(['\\', ':', '\0'])
+        || name.split('/').any(|s| {
+            s.is_empty()
+                || s.starts_with('.')
+                || s.ends_with(['.', ' '])
+                || matches!(
+                    s,
+                    "node_modules"
+                        | "target"
+                        | "vendor"
+                        | "build"
+                        | "dist"
+                        | "out"
+                        | "bin"
+                        | "obj"
+                        | "__pycache__"
+                        | "credentials"
+                        | "secrets"
+                )
+        })
+    {
+        return false;
+    }
+    if [
+        "secrets.",
+        "credential",
+        "password",
+        "appsettings.",
+        "private_key",
+        "token.json",
+        "service-account",
+    ]
+    .iter()
+    .any(|p| name.contains(p))
+    {
+        return false;
+    }
+    matches!(
+        name.rsplit('.').next().unwrap_or(""),
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "vue"
+            | "svelte"
+            | "css"
+            | "scss"
+            | "html"
+            | "json"
+            | "toml"
+            | "xml"
+            | "go"
+            | "py"
+            | "swift"
+            | "java"
+            | "kt"
+            | "cs"
+            | "h"
+            | "cpp"
+            | "c"
+            | "hpp"
+            | "md"
+            | "txt"
+            | "yml"
+            | "yaml"
+            | "sql"
+            | "lua"
+            | "rb"
+            | "php"
+            | "sh"
+            | "ps1"
+            | "mjs"
+            | "dart"
+            | "xaml"
+            | "gradle"
+    )
+}
+fn validate(root: &Path, name: &str) -> Result<PathBuf> {
+    if !allowed(name) || root.canonicalize().map_err(err)? != root {
+        return Err("路径无效或项目已移动".into());
+    }
+    let mut p = root.to_owned();
+    for seg in name.split('/') {
+        p.push(seg);
+        if linked(&fs::symlink_metadata(&p).map_err(err)?) {
+            return Err("不处理链接或连接点".into());
+        }
+    }
+    let m = p.metadata().map_err(err)?;
+    if !m.is_file() || m.len() > 96 * 1024 || !p.canonicalize().map_err(err)?.starts_with(root) {
+        return Err("只支持 96 KB 内的项目源文件".into());
+    }
+    Ok(p)
+}
+fn scan(dir: &Path, prefix: &str, paths: &mut Vec<String>, remaining: &mut usize) {
+    if prefix.matches('/').count() > 14 {
+        return;
+    }
+    let Ok(entries) = dir.read_dir() else { return };
+    for entry in entries.flatten() {
+        if *remaining == 0 || paths.len() >= 5000 {
+            break;
+        }
+        *remaining -= 1;
+        let sub = entry.file_name().to_string_lossy().into_owned();
+        let path = format!("{prefix}{sub}");
+        let Ok(m) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if linked(&m) {
+            continue;
+        }
+        if m.is_dir() && allowed(&format!("{path}/a.rs")) {
+            scan(&entry.path(), &format!("{path}/"), paths, remaining)
+        } else if m.is_file() && m.len() <= 96 * 1024 && allowed(&path) {
+            paths.push(path)
+        }
+    }
+}
+fn write_checked(root: &Path, name: &str, expected: &str, after: &str) -> Result<()> {
+    let p = validate(root, name)?;
+    if after.len() > 96 * 1024 || after.contains('\0') {
+        return Err("新内容超过限制或包含二进制数据".into());
+    }
+    let mut t = tempfile::NamedTempFile::new_in(p.parent().ok_or("无效路径")?).map_err(err)?;
+    t.write_all(after.as_bytes()).map_err(err)?;
+    let meta = p.metadata().map_err(err)?;
+    if meta.permissions().readonly() {
+        return Err("文件只读".into());
+    }
+    t.as_file()
+        .set_permissions(meta.permissions())
+        .map_err(err)?;
+    t.as_file().sync_all().map_err(err)?;
+    if fs::read_to_string(validate(root, name)?).map_err(err)? != expected {
+        return Err(format!("{name} 已在外部修改，请重新读取后核对差异"));
+    }
+    t.persist(p).map_err(err)?;
+    Ok(())
+}
+pub fn handle(app: &tauri::AppHandle, db: &Connection, reviews: &Reviews, a: &V) -> Result<V> {
+    let project = text(a, "id");
+    let op = text(a, "op");
+    if op == "bind" {
+        let path = if a["clear"] == true {
+            String::new()
+        } else {
+            let Some(p) = app
+                .dialog()
+                .file()
+                .set_title("绑定项目目录，允许读取选中的源文件")
+                .blocking_pick_folder()
+            else {
+                return Ok(V::Null);
+            };
+            let root = p.into_path().map_err(err)?.canonicalize().map_err(err)?;
+            if !root.is_dir() || root.parent().is_none() {
+                return Err("请选择具体项目目录".into());
+            }
+            root.to_string_lossy().into_owned()
+        };
+        let n=db.execute("INSERT INTO projects(id,root) SELECT id,?2 FROM folders WHERE id=?1 AND kind='project' ON CONFLICT(id) DO UPDATE SET root=excluded.root",params![project,path]).map_err(err)?;
+        if n == 0 {
+            return Err("请先保存项目".into());
+        }
+        reviews
+            .0
+            .lock()
+            .map_err(err)?
+            .retain(|_, v| v.project != project);
+        return Ok(path.into());
+    }
+    let root = PathBuf::from(
+        db.query_row(
+            "SELECT root FROM projects WHERE id=? AND root<>''",
+            [project],
+            |r| r.get::<_, String>(0),
+        )
+        .map_err(|_| "先在项目中绑定本机目录")?,
+    );
+    if op == "scan" {
+        if root.canonicalize().map_err(err)? != root {
+            return Err("项目目录已变更".into());
+        }
+        let mut paths = vec![];
+        scan(&root, "", &mut paths, &mut 35000);
+        paths.sort();
+        return Ok(json!(paths));
+    }
+    if op == "source" {
+        let selected = a["paths"]
+            .as_array()
+            .filter(|v| (1..=4).contains(&v.len()))
+            .ok_or("每轮选择 1 至 4 个文件")?;
+        let mut files = HashMap::new();
+        let mut docs = vec![];
+        for value in selected {
+            let path = value.as_str().ok_or("请输入相对路径")?;
+            let body = fs::read_to_string(validate(&root, path)?).map_err(err)?;
+            if body.contains('\0') {
+                return Err("请选 UTF-8 文本文件".into());
+            }
+            docs.push(json!({"name":path,"text":body}));
+            files.insert(path.to_owned(), (body, None));
+        }
+        let k = id();
+        let mut cache = reviews.0.lock().map_err(err)?;
+        if cache.len() >= 48 {
+            return Err("本次打开的审阅过多，请重启应用后再试".into());
+        }
+        cache.insert(
+            k.clone(),
+            Review {
+                project: project.into(),
+                root,
+                files,
+            },
+        );
+        return Ok(json!({"ticket":k,"files":docs}));
+    }
+    let mut cache = reviews.0.lock().map_err(err)?;
+    let review = cache
+        .get_mut(text(a, "ticket"))
+        .filter(|r| r.root == root && r.project == project)
+        .ok_or("该次审阅已失效")?;
+    let path = text(a, "path");
+    let (before, applied) = review.files.get_mut(path).ok_or("仅能修改本轮所选文件")?;
+    if op == "undoFile" {
+        write_checked(&root, path, applied.as_ref().ok_or("尚未应用")?, before)?;
+        *applied = None
+    } else if op == "applyFile" {
+        if applied.is_some() {
+            return Err("已经写入，请勿重复操作".into());
+        }
+        let next = a["content"].as_str().ok_or("修改内容为空")?;
+        write_checked(&root, path, before, next)?;
+        *applied = Some(next.into())
+    } else {
+        return Err("未知操作".into());
+    }
+    Ok(V::Null)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_conflict_and_undo() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().canonicalize().unwrap();
+        for bad in [
+            "../foo.ts",
+            "..\\a.rs",
+            ".git/a.ts",
+            "token.json",
+            "secrets.prod.yaml",
+            "D:/a.ts",
+            "node_modules/a.js",
+            "credentials/a.js",
+        ] {
+            assert!(!allowed(bad))
+        }
+        fs::write(p.join("a.rs"), "a").unwrap();
+        write_checked(&p, "a.rs", "a", "b").unwrap();
+        assert!(write_checked(&p, "a.rs", "a", "c").is_err());
+        write_checked(&p, "a.rs", "b", "a").unwrap();
+        assert_eq!(fs::read_to_string(p.join("a.rs")).unwrap(), "a");
+    }
+}

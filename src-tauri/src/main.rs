@@ -1,0 +1,259 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod account;
+#[cfg(test)]
+mod checks;
+mod code;
+mod import;
+mod limits;
+mod media;
+mod model;
+mod network;
+mod runner;
+mod snippets;
+mod stock;
+mod store;
+mod website;
+use serde_json::{json, Value as V};
+use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
+use store::{connect, err, text, Result};
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_dialog::DialogExt;
+
+struct Workspace {
+    path: PathBuf,
+    keys: model::Secrets,
+    http: reqwest::Client,
+    active: Mutex<HashMap<String, runner::Generation>>,
+    limits: Mutex<HashMap<String, (i64, V)>>,
+    reviews: code::Reviews,
+    _lock: std::fs::File,
+}
+#[tauri::command]
+async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V> {
+    if window.label() != "main" {
+        return Err("此窗口无权访问工作区".into());
+    }
+    if text(&a, "op") == "website" {
+        return website::handle(&app, &a).await;
+    }
+    if matches!(
+        text(&a, "op"),
+        "login" | "quota" | "resetQuota" | "memberLogout"
+    ) {
+        return account::account(&a, &app.state::<Workspace>().path).await;
+    }
+    if matches!(
+        text(&a, "op"),
+        "web"
+            | "proxy"
+            | "testProxy"
+            | "publicModels"
+            | "catalog"
+            | "balance"
+            | "providerPlan"
+            | "voice"
+            | "download"
+            | "exchange"
+    ) {
+        return network::handle(&app, &a).await;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let ws = app.state::<Workspace>();
+        let mut db = connect(&ws.path)?;
+        match text(&a, "op") {
+            #[cfg(feature="smoke")]
+            "seedLong"=>{
+              let tx=db.transaction().map_err(err)?;
+              tx.execute("INSERT INTO chats VALUES('long','性能测试长会话',?1,1,'','')",[store::now()]).map_err(err)?;
+              let sample="项目会议记录。本周的工作包括整理资料、预览数据和测试对话流程。下周安排验证。\n".repeat(26);
+              for i in 0..400{
+                 let user=i%2==0;
+                 let body=sample.chars().take(if user{128}else{896}).collect::<String>();
+                 tx.execute("INSERT INTO messages(chat,user,body,created,state,model,notice) VALUES('long',?1,?2,?3,'done','offline','')",rusqlite::params![user,format!("第{}条 {}",i+1,body),store::now()]).map_err(err)?;
+              }
+              tx.commit().map_err(err)?;
+              let _=app.emit_to("main","changed",json!({"id":"long","mid":0,"finished":true}));
+              Ok(V::Null)
+            }
+            #[cfg(feature="smoke")]
+            "testReport"=>{
+              let report=ws.path.with_file_name("report.json");
+              std::fs::write(report,a.to_string()).map_err(err)?;
+              Ok(V::Null)
+            }
+            #[cfg(feature="smoke")]
+            "testExit"=>{app.exit(0); Ok(V::Null)}
+            "bind"|"scan"|"source"|"applyFile"|"undoFile"=>code::handle(&app,&db,&ws.reviews,&a),
+            "limits" => Ok(ws.limits.lock().map_err(err)?.get(text(&a,"id")).map(|(_,v)|v.clone()).unwrap_or(V::Null)),
+            "saveProfile" | "removeProfile" => {
+                let value=model::configure(&db, &ws.keys, &a)?;
+                let id=text(&a,"id");
+                if !id.is_empty(){ws.limits.lock().map_err(err)?.insert(id.to_string(),(store::now(),V::Null));}
+                Ok(value)
+            },
+            "send" => runner::start(&app, &mut db, &a),
+            "overview" => {
+                let mut summary = store::query(&mut db, &a)?;
+                let active=ws.active.lock().map_err(err)?;
+                summary["paused"]=json!(active.iter().filter(|(_,run)|*run.pause.borrow()).map(|(id,_)|id).collect::<Vec<_>>());
+                Ok(summary)
+            }
+            "stop" | "pause" | "resume" => {
+                let id=text(&a,"id");
+                let active=ws.active.lock().map_err(err)?;
+                if let Some(run) = active.get(id) {
+                    match text(&a,"op"){
+                        "stop"=>run.stop.cancel(),
+                        state=>{run.pause.send_replace(state=="pause");}
+                    }
+                }
+                drop(active);
+                let _=app.emit_to("main","changed",json!({"id":id}));
+                Ok(V::Null)
+            }
+            "import" | "repairArtifacts" => {
+                let repair=text(&a,"op")=="repairArtifacts";
+                let Some(folder) = app
+                    .dialog()
+                    .file()
+                    .set_title(if repair{"选择旧版工作区，补齐已导入会话的成果"}else{"选择旧版工作区，复制记录和设置，计划默认暂停"})
+                    .blocking_pick_folder()
+                else {
+                    return Ok(V::Null);
+                };
+                let root=folder.into_path().map_err(err)?;
+                if repair{import::repair(&mut db,&root)}else{import::workspace(&mut db,&root)}
+            }
+            "openLink"=>{
+             let url=reqwest::Url::parse(text(&a,"url")).map_err(err)?;
+             if !matches!(url.scheme(),"http"|"https")||url.password().is_some()||!url.username().is_empty()||url.host().is_none(){return Err("仅可打开普通网页链接".into())}
+             open::that_detached(url.as_str()).map_err(err)?;Ok(V::Null)
+            }
+            "openDocument"=>{
+              use base64::{engine::general_purpose::STANDARD,Engine};
+              let ext=text(&a,"ext");
+              if !matches!(ext,"pdf"|"docx"|"xlsx"|"pptx"|"txt"|"md"|"csv"|"tsv"){return Err("请先导出此格式".into())}
+              let raw=STANDARD.decode(text(&a,"encoded")).map_err(err)?;
+              if raw.len()>40*1024*1024{return Err("原件过大，请先导出".into())}
+              let dir=ws.path.with_file_name("Opened");
+              std::fs::create_dir_all(&dir).map_err(err)?;
+              let path=dir.join(format!("LeysenaAI-{}.{ext}",store::id()));
+              std::fs::write(&path,raw).map_err(err)?;
+              open::that_detached(path).map_err(err)?;
+              Ok(V::Null)
+            }
+            "original"=>{
+             use base64::{engine::general_purpose::STANDARD,Engine};
+             let bytes:Vec<u8>=db.query_row("SELECT data FROM archive WHERE mid=?",[a["mid"].as_i64()],|r|r.get(0)).map_err(err)?;
+             Ok(STANDARD.encode(bytes).into())
+            }
+            "export" => {
+                use base64::{engine::general_purpose::STANDARD, Engine};
+                let ext = text(&a, "ext");
+                if !matches!(ext, "md" | "txt" | "csv" | "xlsx" | "docx" | "pptx" | "png" | "jpg" | "webp" | "pdf" | "json" | "zip" | "tsv") {
+                    return Err("不支持此格式".into());
+                }
+                let name: String = text(&a, "name")
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || " -_".contains(*c))
+                    .take(55)
+                    .collect();
+                let Some(path) = app
+                    .dialog()
+                    .file()
+                    .add_filter(ext, &[ext])
+                    .set_file_name(format!(
+                        "{}.{}",
+                        if name.is_empty() {
+                            "工作文档"
+                        } else {
+                            &name
+                        },
+                        ext
+                    ))
+                    .blocking_save_file()
+                else {
+                    return Ok(V::Bool(false));
+                };
+                let path = path.into_path().map_err(err)?;
+                if !path
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case(ext))
+                {
+                    return Err(format!("请保留 .{ext} 扩展名"));
+                }
+                let data=STANDARD.decode(text(&a,"encoded")).map_err(err)?;
+                std::fs::write(path, data).map_err(err)?;
+                Ok(V::Bool(true))
+            }
+            "voiceUsage"=>runner::voice_usage(&db,&a),
+            "retry"=>runner::retry(&app,&mut db,a["mid"].as_i64().unwrap_or(0)),
+            "runJob" => runner::job(&app, &mut db, text(&a, "id"), true),
+            _ => store::query(&mut db, &a),
+        }
+    })
+    .await
+    .map_err(err)?
+}
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                let _ = website::close(window.app_handle());
+            }
+        })
+        .setup(|app| {
+            #[cfg(not(feature = "smoke"))]
+            let root = app.path().app_data_dir()?;
+            #[cfg(feature = "smoke")]
+            let root = std::env::temp_dir().join(format!("leysena-smoke-{}", std::process::id()));
+            std::fs::create_dir_all(&root)?;
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(root.join("workspace.lock"))?;
+            if lock.try_lock().is_err() {
+                use tauri_plugin_dialog::MessageDialogKind;
+                app.dialog()
+                    .message("工作区已被占用，请切回已启动的 LeysenaAI。")
+                    .kind(MessageDialogKind::Info)
+                    .blocking_show();
+                std::process::exit(0)
+            }
+            let path = root.join("workspace.sqlite3");
+            let db = connect(&path)?;
+            store::setup(&db)?;
+            let http = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(18))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?;
+            app.manage(Workspace {
+                path,
+                keys: Mutex::default(),
+                active: Mutex::default(),
+                http,
+                limits: Mutex::default(),
+                reviews: Default::default(),
+                _lock: lock,
+            });
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    let app = handle.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        if let Err(error) = runner::tick(&app) {
+                            let _ = app.emit_to("main", "workspace-error", json!(error));
+                        }
+                    })
+                    .await;
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![action])
+        .run(tauri::generate_context!())
+        .expect("LeysenaAI 启动失败");
+}
