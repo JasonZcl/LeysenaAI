@@ -58,6 +58,8 @@ pub fn setup(db: &Connection) -> Result<()> {
  WHEN EXISTS (SELECT 1 FROM runs r JOIN messages m ON m.id=r.mid WHERE r.job=OLD.id AND m.state='running')
  BEGIN SELECT RAISE(ABORT,'所选计划正在运行，请完成或停止后再删除'); END;
  CREATE TABLE IF NOT EXISTS extras(mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,tool TEXT DEFAULT '',title TEXT DEFAULT '',category TEXT DEFAULT '',trashed INTEGER DEFAULT 0,media TEXT DEFAULT '[]',downloads TEXT DEFAULT '[]',profile TEXT DEFAULT '');
+ CREATE TABLE IF NOT EXISTS artifact_folders(name TEXT PRIMARY KEY COLLATE NOCASE);
+ CREATE TABLE IF NOT EXISTS filed_artifacts(mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE);
  CREATE TABLE IF NOT EXISTS ledger(id TEXT PRIMARY KEY,mid INTEGER,created INTEGER,profile TEXT,provider TEXT,model TEXT,tool TEXT,input INTEGER,cached INTEGER,output INTEGER,cost REAL);
  CREATE INDEX IF NOT EXISTS ledger_time ON ledger(created);
  CREATE TABLE IF NOT EXISTS snippets(id INTEGER PRIMARY KEY AUTOINCREMENT,mid INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,ordinal INTEGER,filename TEXT,body TEXT,title TEXT,category TEXT,favorite INTEGER,trashed INTEGER,UNIQUE(mid,ordinal));
@@ -66,7 +68,39 @@ pub fn setup(db: &Connection) -> Result<()> {
  UPDATE messages SET state='stopped',notice='上次运行被中断' WHERE state='running';
  ").map_err(err)?;
     db.execute_batch(include_str!("upgrade.sql")).map_err(err)?;
-    crate::snippets::upgrade(db)
+    crate::snippets::upgrade(db)?;
+    sync_artifact_folders(db)
+}
+fn sync_artifact_folders(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "INSERT OR IGNORE INTO artifact_folders SELECT category FROM extras WHERE category<>'';
+      INSERT OR IGNORE INTO artifact_folders SELECT category FROM snippets WHERE category<>'';
+      INSERT OR IGNORE INTO filed_artifacts SELECT mid FROM extras WHERE category<>'';",
+    )
+    .map_err(err)
+}
+fn artifact_folder_name(value: &str) -> Result<&str> {
+    let name = value.trim();
+    if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+        return Err("文件夹名称需要 1 至 100 个字符，不能包含控制字符".into());
+    }
+    Ok(name)
+}
+pub(crate) fn import_artifact_folders(db: &Connection, index: &V) -> Result<()> {
+    for value in index["folders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(10000)
+    {
+        if let Some(value) = value.as_str() {
+            if let Ok(name) = artifact_folder_name(value) {
+                db.execute("INSERT OR IGNORE INTO artifact_folders VALUES(?)", [name])
+                    .map_err(err)?;
+            }
+        }
+    }
+    Ok(())
 }
 pub fn list(db: &Connection, sql: &str, p: impl Params) -> Result<V> {
     let mut stmt = db.prepare(sql).map_err(err)?;
@@ -159,7 +193,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     return Ok(V::Null)
   }
   "runs"=>return list(db,"SELECT r.*,m.chat,coalesce(i.elapsed,m.elapsed) elapsed,CASE WHEN m.state='running' AND m.chat IN(SELECT value FROM json_each(?2)) THEN 'paused' ELSE coalesce(i.state,m.state,'failed') END AS state,coalesce(nullif(r.error,''),m.notice) AS detail FROM runs r LEFT JOIN messages m ON m.id=r.mid LEFT JOIN run_info i ON i.run=r.id WHERE ?1='' OR job=?1 ORDER BY r.id DESC LIMIT 200",params![key,a["paused"].to_string()]),
-  "ledger"=>return list(db,"SELECT date(created/1000,'unixepoch','localtime') day,profile,provider,model,tool,count(*) calls,sum(input) input,sum(cached) cached,sum(output) output,sum(cost) cost,count(cost) priced FROM ledger WHERE created>=? AND created<? GROUP BY day,profile,provider,model,tool ORDER BY day",[a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX)]),
+  "ledger"=>return list(db,"SELECT date(created/1000,'unixepoch','localtime') day,profile,provider,model,tool,count(*) calls,count(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN 1 END) reported,sum(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN input+output END) tokens,sum(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN input END) input,sum(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN cached END) cached,sum(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN output END) output,sum(cost) cost,count(cost) priced FROM ledger WHERE created>=? AND created<? GROUP BY day,profile,provider,model,tool ORDER BY day",[a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX)]),
   "pendingOriginals"=>return list(db,"SELECT m.id,m.workflow,m.body FROM archive_queue q JOIN messages m ON m.id=q.mid ORDER BY m.id",[]),
   "saveOriginal"=>{
     use base64::{engine::general_purpose::STANDARD,Engine};
@@ -214,18 +248,51 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     tx.commit().map_err(err)?;
   }
   "media"=>return list(db,"SELECT media,downloads,profile FROM extras WHERE mid=?",[mid]),
-  "categories"=>return list(db,"SELECT category FROM extras WHERE category<>'' UNION SELECT category FROM snippets WHERE category<>'' ORDER BY category",[]),
+  "categories"=>{
+    sync_artifact_folders(db)?;
+    return list(db,"SELECT name AS category FROM artifact_folders ORDER BY name",[])
+  }
+  "artifactFolder"=>{
+    let tx=db.transaction().map_err(err)?;
+    sync_artifact_folders(&tx)?;
+    let action=text(a,"action");
+    let replacement=if action=="delete"{""}else{artifact_folder_name(text(a,"name"))?};
+    let previous=text(a,"previous");
+    if !matches!(action,"create"|"rename"|"delete"){return Err("未知的文件夹操作".into())}
+    if action!="create" && !tx.query_row("SELECT EXISTS(SELECT 1 FROM artifact_folders WHERE name=?)",[previous],|r|r.get::<_,bool>(0)).map_err(err)?{
+      return Err("文件夹已移除，请刷新后重试".into())
+    }
+    if action!="delete" && tx.query_row("SELECT EXISTS(SELECT 1 FROM artifact_folders WHERE name=?1 AND (?2='create' OR name<>?3 COLLATE NOCASE))",params![replacement,action,previous],|r|r.get::<_,bool>(0)).map_err(err)?{
+      return Err("已有同名文件夹".into())
+    }
+    if action=="create" {
+      tx.execute("INSERT INTO artifact_folders VALUES(?)",[replacement]).map_err(err)?;
+    }else{
+      tx.execute("UPDATE extras SET category=?1 WHERE category=?2 COLLATE NOCASE",params![replacement,previous]).map_err(err)?;
+      tx.execute("UPDATE snippets SET category=?1 WHERE category=?2 COLLATE NOCASE",params![replacement,previous]).map_err(err)?;
+      if action=="delete"{tx.execute("DELETE FROM artifact_folders WHERE name=?",[previous]).map_err(err)?;}
+      else{tx.execute("UPDATE artifact_folders SET name=? WHERE name=?",params![replacement,previous]).map_err(err)?;}
+    }
+    tx.commit().map_err(err)?;
+    return Ok(V::Null)
+  }
   "organize"=>{
     let tx=db.transaction().map_err(err)?;
+    sync_artifact_folders(&tx)?;
+    let category=a["category"].as_str().map(|v|if v.trim().is_empty(){Ok("")}else{artifact_folder_name(v)}).transpose()?;
+    if let Some(name)=category.filter(|v|!v.is_empty()) {
+      tx.execute("INSERT OR IGNORE INTO artifact_folders VALUES(?)",[name]).map_err(err)?;
+    }
     for v in a["ids"].as_array().ok_or("请选择成果")? {
       let m=v.as_i64().ok_or("无效记录")?;
       if m< -1{
-      tx.execute("UPDATE snippets SET title=coalesce(?1,title),category=coalesce(?2,category),trashed=coalesce(?3,trashed) WHERE id=-?4-1",params![a["title"].as_str(),a["category"].as_str(),a["trashed"].as_bool(),m]).map_err(err)?;
+      tx.execute("UPDATE snippets SET title=coalesce(?1,title),category=coalesce(?2,category),trashed=coalesce(?3,trashed) WHERE id=-?4-1",params![a["title"].as_str(),category,a["trashed"].as_bool(),m]).map_err(err)?;
       continue;
       }
       tx.execute("INSERT OR IGNORE INTO extras(mid) SELECT id FROM messages WHERE id=? AND user=0",[m]).map_err(err)?;
-      tx.execute("UPDATE extras SET title=coalesce(?1,title),category=coalesce(?2,category),trashed=coalesce(?3,trashed) WHERE mid=?4",params![a["title"].as_str(),a["category"].as_str(),a["trashed"].as_bool(),m]).map_err(err)?;
+      tx.execute("UPDATE extras SET title=coalesce(?1,title),category=coalesce(?2,category),trashed=coalesce(?3,trashed) WHERE mid=?4",params![a["title"].as_str(),category,a["trashed"].as_bool(),m]).map_err(err)?;
     }
+    sync_artifact_folders(&tx)?;
     tx.commit().map_err(err)?;return Ok(V::Null)
   }
   "membership"=>return list(db,"SELECT c.folder,coalesce(g.folder,'') AS secondary FROM chats c LEFT JOIN groups g ON g.chat=c.id WHERE c.id=?",[key]),
@@ -280,7 +347,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
    "jobs":list(db,"SELECT j.*,p.minutes,p.delivery,p.docs,p.tool,x.project,x.locked,b.model fixedModel,b.service,b.service_model FROM jobs j LEFT JOIN plans p ON p.id=j.id LEFT JOIN job_context x ON x.job=j.id LEFT JOIN bindings b ON b.job=j.id ORDER BY at",[])?,
   })),
   "chats"=>{
-   let cols="SELECT c.*,(SELECT json_extract(options,'$.model') FROM chat_options WHERE chat=c.id) fixedModel,(SELECT folder FROM groups WHERE chat=c.id) secondary,f.name AS folderName FROM chats c LEFT JOIN folders f ON f.id=c.folder";
+   let cols="SELECT c.*,(SELECT json_extract(options,'$.model') FROM chat_options WHERE chat=c.id) fixedModel,(SELECT json_extract(options,'$.reasoningEffort') FROM chat_options WHERE chat=c.id) reasoningEffort,(SELECT json_extract(options,'$.serviceTier') FROM chat_options WHERE chat=c.id) serviceTier,(SELECT folder FROM groups WHERE chat=c.id) secondary,f.name AS folderName FROM chats c LEFT JOIN folders f ON f.id=c.folder";
    let order="ORDER BY c.pinned DESC,c.updated DESC LIMIT 50 OFFSET ?";
    return if term.is_empty() && key.is_empty(){
     let scope=if a["personal"]==true {"WHERE coalesce(c.folder,'')='' AND NOT EXISTS(SELECT 1 FROM groups WHERE chat=c.id)"}else{""};
@@ -289,7 +356,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     list(db,&format!("{cols} WHERE (?1='' OR c.folder=?1 OR EXISTS(SELECT 1 FROM groups WHERE chat=c.id AND folder=?1)) AND (?2='' OR instr(lower(c.title),lower(?2)) OR instr(lower(f.name),lower(?2)) OR EXISTS(SELECT 1 FROM groups g JOIN folders gf ON gf.id=g.folder WHERE g.chat=c.id AND instr(lower(gf.name),lower(?2))) OR EXISTS(SELECT 1 FROM messages m WHERE m.chat=c.id AND instr(lower(m.body),lower(?2)))) {order}"),params![key,term,offset])
    }
   }
-  "chat"=>return list(db,"SELECT c.*,(SELECT json_extract(options,'$.model') FROM chat_options WHERE chat=c.id) fixedModel,(SELECT folder FROM groups WHERE chat=c.id) secondary FROM chats c WHERE id=?",[key]),
+  "chat"=>return list(db,"SELECT c.*,(SELECT json_extract(options,'$.model') FROM chat_options WHERE chat=c.id) fixedModel,(SELECT json_extract(options,'$.reasoningEffort') FROM chat_options WHERE chat=c.id) reasoningEffort,(SELECT json_extract(options,'$.serviceTier') FROM chat_options WHERE chat=c.id) serviceTier,(SELECT folder FROM groups WHERE chat=c.id) secondary FROM chats c WHERE id=?",[key]),
   "messages"=>{
    let before=a["before"].as_i64().unwrap_or(i64::MAX);
    return list(db,"SELECT * FROM (SELECT id,user,body,created,model,state,notice,workflow,coalesce((SELECT m.favorite FROM message_scope s JOIN messages m ON m.id=s.source WHERE s.mid=messages.id AND s.kind='delivery'),favorite) favorite,input,output,elapsed,
@@ -310,18 +377,17 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
   "artifacts"=>{
    let extra=crate::snippets::LIBRARY;
    let order="parent DESC";
-   let cond="(m.favorite=1 OR (m.state='done' AND (m.workflow IS NOT NULL OR x.tool IN ('image','code','compute') OR x.downloads<>'[]' OR x.title<>'' OR x.category<>'' OR EXISTS(SELECT 1 FROM archive WHERE mid=m.id) OR EXISTS(SELECT 1 FROM edits WHERE message=m.id)))) AND coalesce(x.trashed,0)=?4";
+   let cond="(m.favorite=1 OR (m.state='done' AND (m.workflow IS NOT NULL OR x.tool IN ('image','code','compute') OR x.downloads<>'[]' OR x.title<>'' OR x.category<>'' OR EXISTS(SELECT 1 FROM filed_artifacts WHERE mid=m.id) OR EXISTS(SELECT 1 FROM archive WHERE mid=m.id) OR EXISTS(SELECT 1 FROM edits WHERE message=m.id)))) AND coalesce(x.trashed,0)=?4";
    return list(db,&format!("SELECT m.id AS id,m.chat,m.model,m.created,m.state,m.workflow,m.favorite,m.notice,m.elapsed,m.input,m.output,coalesce(nullif(x.title,''),c.title) title,x.category,x.tool,c.folder,substr(m.body,1,130) AS preview,(SELECT job FROM runs WHERE mid=m.id LIMIT 1) job,m.id AS parent FROM messages m JOIN chats c ON c.id=m.chat LEFT JOIN extras x ON x.mid=m.id WHERE m.user=0 AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=m.id AND kind IN ('delivery','note','revision')) AND {cond}
     AND (?1='' OR instr(lower(c.title||m.model||coalesce(x.title,'')||m.body),lower(?1))) AND (?2='' OR CASE WHEN m.state='running' AND m.chat IN (SELECT value FROM json_each(?12)) THEN 'paused' ELSE m.state END=?2)
     AND (?5='' OR (?5='favorites' AND m.favorite=1) OR (?5='docs' AND m.workflow IS NOT NULL) OR (?5='scheduled' AND job IS NOT NULL) OR (?5='special' AND (m.workflow IS NOT NULL OR x.tool<>'' OR job IS NOT NULL)) OR x.tool=?5 AND ?5<>'favorites')
-    AND (?6='' OR x.category=?6) AND (?7='' OR c.folder=?7) AND m.created>=?8 AND m.created<?9 AND (?10='' OR m.model=?10) AND (?11='' OR m.chat=?11)
-    {extra} ORDER BY {order},id DESC LIMIT 50 OFFSET ?3"),params![term,key,offset,a["trash"]==true,text(a,"kind"),text(a,"category"),text(a,"project"),a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX),text(a,"model"),text(a,"chat"),a["paused"].to_string()])
+    AND (?6='' OR x.category=?6 COLLATE NOCASE) AND (?13=0 OR coalesce(x.category,'')='') AND (?7='' OR c.folder=?7) AND m.created>=?8 AND m.created<?9 AND (?10='' OR m.model=?10) AND (?11='' OR m.chat=?11)
+    {extra} ORDER BY {order},id DESC LIMIT 50 OFFSET ?3"),params![term,key,offset,a["trash"]==true,text(a,"kind"),text(a,"category"),text(a,"project"),a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX),text(a,"model"),text(a,"chat"),a["paused"].to_string(),a["unfiled"]==true])
   }
   "usage"=>return list(db,"SELECT model,count(*) AS calls,count(input) AS metered,sum(input) AS input,sum(output) AS output FROM messages WHERE user=0 AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=messages.id AND kind IN ('file','delivery')) AND created>=? GROUP BY model ORDER BY calls DESC",[a["since"].as_i64().unwrap_or(0)]),
   "setSelection"=>{
-    let model=text(a,"model");
-    if !crate::model::valid_model(model){return Err("请检查模型 ID".into())}
-    changed=db.execute("INSERT INTO chat_options SELECT c.id,json_set(coalesce(o.options,'{}'),'$.model',?1) FROM chats c JOIN profiles p ON p.id=c.profile LEFT JOIN profile_options o ON p.id=o.profile WHERE c.id=?2 AND c.profile=?3 ON CONFLICT(chat) DO UPDATE SET options=excluded.options",params![model,key,text(a,"profile")]).map_err(err)?;
+    let selection=crate::model::selection(a)?;
+    changed=db.execute("INSERT INTO chat_options SELECT id,?1 FROM chats WHERE id=?2 AND profile=?3 ON CONFLICT(chat) DO UPDATE SET options=excluded.options",params![selection.to_string(),key,text(a,"profile")]).map_err(err)?;
   }
   "clearSelection"=>changed=db.execute("DELETE FROM chat_options WHERE chat=?",[key]).map_err(err)?,
   "pin"=>changed=db.execute("UPDATE chats SET pinned=1-pinned WHERE id=?",[key]).map_err(err)?,
@@ -382,7 +448,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
   "job"=>{
    let at=a["at"].as_i64().unwrap_or(0);let repeat=text(a,"repeat");
    let prompt=text(a,"prompt").trim();let profile=text(a,"profile");
-   if at<=now()||prompt.is_empty()||!matches!(repeat,"once"|"daily"|"weekdays"|"weekly"|"interval")||prompt.chars().count()>128000{return Err("请检查执行时间、周期和任务要求".into())}
+   if at<=0||chrono::DateTime::from_timestamp_millis(at).is_none()||prompt.is_empty()||!matches!(repeat,"once"|"daily"|"weekdays"|"weekly"|"interval")||prompt.chars().count()>128000{return Err("请检查执行时间、周期和任务要求".into())}
    if db.query_row("SELECT EXISTS(SELECT 1 FROM profiles WHERE protocol='acp' AND id IN (?1,?2))",params![profile,text(a,"service")],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("官方客户端连接使用当前登录账号，不支持后台定时任务".into())}
    let jid=if key.is_empty(){id()}else{key.into()};
    let minutes=a["minutes"].as_i64().unwrap_or(5);
@@ -392,11 +458,25 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
    if a["editing"]==true && !tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?)",[&jid],|r|r.get::<_,bool>(0)).map_err(err)?{
        return Err("计划已删除，请关闭编辑器".into())
    }
+   let enabled=match a.get("enabled") {
+       None=>tx.query_row("SELECT enabled FROM jobs WHERE id=?",[&jid],|r|r.get::<_,bool>(0)).optional().map_err(err)?.unwrap_or(true),
+       Some(V::Bool(value))=>*value,
+       Some(value) if value.as_i64()==Some(0)=>false,
+       Some(value) if value.as_i64()==Some(1)=>true,
+       _=>return Err("请检查计划的启用状态".into()),
+   };
+   let current=now();
+   let at=if enabled && at<=current {
+       if repeat=="interval" {crate::runner::interval(at,current,minutes)}
+       else {crate::runner::next(at,repeat,current)}
+       .filter(|next| chrono::DateTime::from_timestamp_millis(*next).is_some())
+       .ok_or("请为启用的计划选择有效的未来执行时间")?
+   } else {at};
    let docs=ids(&a["docs"],4)?;
    if !tx.query_row("SELECT count(*)=json_array_length(?1) FROM library WHERE id IN(SELECT value FROM json_each(?1))",[&docs],|r|r.get::<_,bool>(0)).map_err(err)? {
        return Err("引用资料已删除或重复，请重新选择".into())
    }
-   changed=tx.execute("INSERT INTO jobs(id,name,prompt,profile,workflow,repeat,at,enabled) SELECT ?,?,?,?,?,?,?,1 WHERE EXISTS(SELECT 1 FROM profiles WHERE id=?4) ON CONFLICT(id) DO UPDATE SET name=excluded.name,prompt=excluded.prompt,profile=excluded.profile,workflow=excluded.workflow,repeat=excluded.repeat,at=excluded.at,enabled=1",params![jid,name(a)?,prompt,profile,a["workflow"].as_i64(),repeat,at]).map_err(err)?;
+   changed=tx.execute("INSERT INTO jobs(id,name,prompt,profile,workflow,repeat,at,enabled) SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM profiles WHERE id=?4) ON CONFLICT(id) DO UPDATE SET name=excluded.name,prompt=excluded.prompt,profile=excluded.profile,workflow=excluded.workflow,repeat=excluded.repeat,at=excluded.at,enabled=excluded.enabled",params![jid,name(a)?,prompt,profile,a["workflow"].as_i64(),repeat,at,enabled]).map_err(err)?;
    if changed>0{
       let project=text(a,"project");
       if !project.is_empty() && !tx.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",[project],|r|r.get::<_,bool>(0)).map_err(err)? {return Err("项目不存在".into())}
@@ -473,4 +553,260 @@ fn ids(v: &V, limit: usize) -> Result<String> {
         return Err("请检查引用资料数量".into());
     }
     Ok(val.to_string())
+}
+
+#[cfg(test)]
+mod artifact_folder_tests {
+    use super::*;
+
+    fn fixture() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        setup(&db).unwrap();
+        db.execute_batch("INSERT INTO chats(id,title) VALUES('c','对话');
+          INSERT INTO messages(id,chat,user,body,created,model,state,workflow) VALUES
+          (1,'c',0,'文档一',1,'local','done',1),(2,'c',0,'文档二',2,'local','done',NULL),(3,'c',0,'未分类',3,'local','done',1);
+          INSERT INTO extras(mid,category,trashed) VALUES(1,'Legacy',0),(2,'legacy',1);
+          INSERT INTO snippets(id,mid,ordinal,filename,body,category,favorite,trashed) VALUES
+          (1,1,0,'one.py','print(1)','Legacy',0,0),(2,2,0,'two.py','print(2)','legacy',0,1),(3,3,0,'three.py','print(3)',NULL,0,0);
+          INSERT INTO edits VALUES(1,1,'原文',1),(1,2,'新正文',2);
+          INSERT INTO snippet_versions VALUES(1,1,'旧代码',1),(1,2,'新代码',2);")
+            .unwrap();
+        db
+    }
+
+    #[test]
+    fn artifact_folders_survive_upgrade_and_becoming_empty() {
+        let mut db = fixture();
+        db.execute_batch("DROP TABLE artifact_folders").unwrap();
+        setup(&db).unwrap();
+        query(
+            &mut db,
+            &json!({"op":"artifactFolder","action":"create","name":"空文件夹"}),
+        )
+        .unwrap();
+        assert!(query(
+            &mut db,
+            &json!({"op":"artifactFolder","action":"create","name":"LEGACY"})
+        )
+        .is_err());
+        for name in [" ", "bad\nname", &"长".repeat(101)] {
+            assert!(query(
+                &mut db,
+                &json!({"op":"artifactFolder","action":"create","name":name})
+            )
+            .is_err());
+        }
+        query(
+            &mut db,
+            &json!({"op":"organize","ids":[1,2,-2,-3],"category":"新文件夹"}),
+        )
+        .unwrap();
+        assert_eq!(
+            query(&mut db, &json!({"op":"categories"}))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        db.execute_batch("DELETE FROM chats").unwrap();
+        setup(&db).unwrap();
+        assert_eq!(
+            query(&mut db, &json!({"op":"categories"}))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn artifact_folders_rename_and_delete_all_kinds_without_removing_content() {
+        let mut db = fixture();
+        assert_eq!(
+            query(&mut db, &json!({"op":"artifacts","unfiled":true}))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        query(
+            &mut db,
+            &json!({"op":"artifactFolder","action":"rename","previous":"Legacy","name":"归档"}),
+        )
+        .unwrap();
+        for trash in [false, true] {
+            assert_eq!(
+                query(
+                    &mut db,
+                    &json!({"op":"artifacts","category":"归档","trash":trash})
+                )
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+                2
+            );
+        }
+        query(
+            &mut db,
+            &json!({"op":"artifactFolder","action":"delete","previous":"归档"}),
+        )
+        .unwrap();
+        assert!(query(&mut db, &json!({"op":"categories"}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            query(&mut db, &json!({"op":"artifacts","unfiled":true}))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        assert_eq!(
+            query(
+                &mut db,
+                &json!({"op":"artifacts","unfiled":true,"trash":true})
+            )
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+            2
+        );
+        assert_eq!(
+            query(&mut db, &json!({"op":"versions","mid":1})).unwrap()[0]["body"],
+            "新正文"
+        );
+        assert_eq!(
+            query(&mut db, &json!({"op":"versions","mid":-2})).unwrap()[0]["body"],
+            "新代码"
+        );
+        assert!(query(
+            &mut db,
+            &json!({"op":"artifactFolder","action":"delete","previous":"归档"})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn artifact_folder_category_only_results_remain_visible_when_moved_out() {
+        let mut db = fixture();
+        db.execute_batch("INSERT INTO messages(id,chat,user,body,created,model,state) VALUES(4,'c',0,'保留的成果',4,'local','done');
+          INSERT INTO extras(mid,category) VALUES(4,'Legacy');").unwrap();
+        query(&mut db, &json!({"op":"organize","ids":[4],"category":""})).unwrap();
+        let visible = query(&mut db, &json!({"op":"artifacts","unfiled":true})).unwrap();
+        assert!(visible.as_array().unwrap().iter().any(|v| v["id"] == 4));
+        assert_eq!(
+            list(&db, "SELECT title FROM extras WHERE mid=4", []).unwrap()[0]["title"],
+            ""
+        );
+        query(&mut db, &json!({"op":"organize","ids":[4],"trashed":true})).unwrap();
+        let trash = query(
+            &mut db,
+            &json!({"op":"artifacts","unfiled":true,"trash":true}),
+        )
+        .unwrap();
+        assert!(trash.as_array().unwrap().iter().any(|v| v["id"] == 4));
+    }
+
+    #[test]
+    fn artifact_folder_rename_is_atomic_and_rejects_collisions() {
+        let mut db = fixture();
+        query(
+            &mut db,
+            &json!({"op":"artifactFolder","action":"create","name":"Other"}),
+        )
+        .unwrap();
+        assert!(query(
+            &mut db,
+            &json!({"op":"artifactFolder","action":"rename","previous":"Legacy","name":"other"})
+        )
+        .is_err());
+        db.execute_batch(
+            "CREATE TRIGGER reject_folder BEFORE UPDATE OF category ON snippets
+          WHEN NEW.category='Blocked' BEGIN SELECT RAISE(ABORT,'test rollback'); END;",
+        )
+        .unwrap();
+        assert!(query(
+            &mut db,
+            &json!({"op":"artifactFolder","action":"rename","previous":"Legacy","name":"Blocked"})
+        )
+        .is_err());
+        assert_eq!(
+            list(&db, "SELECT category FROM extras WHERE mid=1", []).unwrap()[0]["category"],
+            "Legacy"
+        );
+        assert_eq!(
+            list(
+                &db,
+                "SELECT name FROM artifact_folders WHERE name='Legacy'",
+                []
+            )
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(
+            list(
+                &db,
+                "SELECT name FROM artifact_folders WHERE name='Blocked'",
+                []
+            )
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+            0
+        );
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn ledger_distinguishes_missing_partial_zero_and_member_usage() {
+        let mut db = Connection::open_in_memory().unwrap();
+        setup(&db).unwrap();
+        db.execute_batch("INSERT INTO ledger(id,created,profile,provider,model,tool,input,output,cached,cost) VALUES
+          ('missing',1000,'p','local','m','chat',NULL,NULL,NULL,NULL),
+          ('partial',1000,'p','local','m','chat',80,NULL,20,NULL),
+          ('zero',1000,'p','local','m','chat',0,0,0,0),
+          ('full',1000,'p','local','m','chat',12,8,3,0.5),
+          ('member',1000,'p','local','m','member',4,1,0,NULL),
+          ('unknown',1000,'p','local','unknown','chat',NULL,NULL,NULL,NULL),
+          ('outside',2000,'p','local','m','chat',99,99,0,99)").unwrap();
+        let rows = query(&mut db, &json!({"op":"ledger","from":1000,"to":2000})).unwrap();
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        let api = rows
+            .iter()
+            .find(|r| r["model"] == "m" && r["tool"] == "chat")
+            .unwrap();
+        assert_eq!(api["calls"], 4);
+        assert_eq!(api["reported"], 2);
+        assert_eq!(api["tokens"], 20);
+        assert_eq!(api["input"], 12);
+        assert_eq!(api["output"], 8);
+        assert_eq!(api["cached"], 3);
+        assert_eq!(api["priced"], 2);
+        assert_eq!(api["cost"], 0.5);
+        let member = rows.iter().find(|r| r["tool"] == "member").unwrap();
+        assert_eq!(member["tokens"], 5);
+        assert_eq!(member["priced"], 0);
+        let unknown = rows.iter().find(|r| r["model"] == "unknown").unwrap();
+        assert_eq!(unknown["reported"], 0);
+        assert!(unknown["tokens"].is_null());
+        assert!(unknown["cost"].is_null());
+    }
 }

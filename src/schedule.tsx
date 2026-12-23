@@ -1,7 +1,7 @@
 import { api, type Job, type Draft, when, repeats } from "./core";
 import { useState } from "react";
 import { Modal } from "./views";
-import { confirm } from "@tauri-apps/plugin-dialog";
+import { confirm } from "./dialogs";
 import { bindingJobs, matchingJobs } from "./intent";
 export { scheduleIntent } from "./intent";
 export { scheduleDraft } from "./timing";
@@ -82,7 +82,11 @@ export function BindJobs({
           onClick={async () => {
             if (
               mode === "remove" &&
-              !(await confirm("删除所选计划，保留过去的投递记录？"))
+              !(await confirm("删除所选计划，保留过去的投递记录？", {
+                title: "删除计划",
+                confirmLabel: "删除计划",
+                tone: "danger",
+              }))
             )
               return;
             try {

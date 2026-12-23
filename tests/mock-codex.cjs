@@ -10,6 +10,7 @@ if (
 )
   process.exit(2);
 const marker = path.join(root, "mock-session");
+let selectedModel = "";
 const emit = (message) => console.log(JSON.stringify(message));
 const notify = (method, params) => emit({ method, params });
 require("node:readline")
@@ -47,28 +48,111 @@ require("node:readline")
             success: true,
           });
         }, 420);
+      case "account/rateLimits/read":
+        return result({
+          rateLimits: {
+            primary: {
+              usedPercent: 12,
+              windowDurationMins: 300,
+              resetsAt: Math.floor(Date.now() / 1000) + 3600,
+            },
+            secondary: {
+              usedPercent: 2,
+              windowDurationMins: 10080,
+              resetsAt: Math.floor(Date.now() / 1000) + 86400,
+            },
+          },
+          rateLimitResetCredits: { availableCount: 0 },
+        });
       case "model/list":
         return result(
           params.cursor
-            ? { data: [{ model: "default-model", isDefault: true }] }
+            ? {
+                data: [
+                  {
+                    model: "default-model",
+                    displayName: "默认测试模型",
+                    isDefault: true,
+                    defaultReasoningEffort: "medium",
+                    supportedReasoningEfforts: [
+                      { reasoningEffort: "medium", description: "标准思考" },
+                    ],
+                    serviceTiers: [
+                      { id: "default", name: "标准", description: "默认速度" },
+                    ],
+                    defaultServiceTier: "default",
+                  },
+                ],
+              }
             : {
                 data: [
                   { model: "unlisted", hidden: true, isDefault: true },
-                  { model: "model-a" },
+                  {
+                    model: "model-a",
+                    displayName: "可切换测试模型",
+                    description: "用于验证会话独立模型选项",
+                    defaultReasoningEffort: "low",
+                    supportedReasoningEfforts: ["low", "high", "ultra"].map(
+                      (reasoningEffort) => ({
+                        reasoningEffort,
+                        description:
+                          reasoningEffort === "low"
+                            ? "Quick responses for straightforward tasks."
+                            : "Maximum reasoning with automatic task delegation and careful review of complex requests.",
+                      }),
+                    ),
+                    serviceTiers: [
+                      { id: "default", name: "标准", description: "默认速度" },
+                      {
+                        id: "fast",
+                        name: "Fast",
+                        description: "Faster responses.",
+                      },
+                    ],
+                    additionalSpeedTiers: ["fast", "Fast"],
+                    defaultServiceTier: "default",
+                  },
                 ],
                 nextCursor: "page2",
               },
         );
       case "thread/start":
         if (
-          params.model !== "default-model" ||
+          !["default-model", "model-a"].includes(params.model) ||
           params.ephemeral !== true ||
           params.sandbox !== "read-only"
         )
           process.exit(4);
+        selectedModel = params.model;
         return result({ thread: { id: "isolated-chat" } });
       case "turn/start":
         if (!params.input[0].text.includes("登录草稿")) process.exit(5);
+        if (params.model !== selectedModel) process.exit(6);
+        if (
+          selectedModel === "default-model" &&
+          (params.effort !== "medium" || params.serviceTier !== "default")
+        )
+          process.exit(7);
+        if (
+          selectedModel === "model-a" &&
+          (!["low", "high", "ultra"].includes(params.effort) ||
+            !["default", "fast"].includes(params.serviceTier))
+        )
+          process.exit(8);
+        if (
+          params.input.at(-1)?.text?.includes("模型参数验证") &&
+          (params.model !== "model-a" ||
+            params.effort !== "high" ||
+            params.serviceTier !== "fast")
+        )
+          process.exit(9);
+        if (
+          params.input.at(-1)?.text?.includes("默认参数验证") &&
+          (params.model !== "default-model" ||
+            params.effort !== "medium" ||
+            params.serviceTier !== "default")
+        )
+          process.exit(10);
         result({ turn: { id: "turn-1" } });
         notify("item/agentMessage/delta", {
           threadId: "isolated-chat",

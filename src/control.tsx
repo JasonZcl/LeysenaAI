@@ -1,23 +1,19 @@
 import { useState, useEffect, useMemo } from "react";
 import { WebsiteUsage, ApiLimits } from "./website";
-import { confirm } from "@tauri-apps/plugin-dialog";
+import { confirm } from "./dialogs";
 import { api, presets, type Profile } from "./core";
 import { type Shared, Modal } from "./views";
 import { toolLabels, type Tools } from "./tools";
+import {
+  usageRange as range,
+  usageTrend,
+  usageDetail,
+  type UsageRow as Row,
+  type UsagePeriod,
+  type UsageMetric,
+} from "./usage";
+import "./usage.css";
 type MapOf<T> = Record<string, T>;
-type Row = {
-  day: string;
-  provider: string;
-  profile: string;
-  model: string;
-  tool: string;
-  calls: number;
-  input: number;
-  cached: number;
-  output: number;
-  cost: number;
-  priced: number;
-};
 type Rate = { unit?: string; input: number; cached: number; output: number };
 type Currency = { unit: string; rate: number };
 type Windows = {
@@ -155,13 +151,6 @@ const month = (d = new Date()) =>
 const save = (id: string, value: unknown) => api("savePref", { id, value });
 const get = <T,>(id: string) => api<T>("pref", { id });
 const blank = { unit: "USD", rate: 7 };
-function range(m: string, all = false) {
-  const [year, n] = m.split("-").map(Number);
-  return {
-    from: +new Date(year, n - 1 - (all ? 11 : 0), 1),
-    to: +new Date(year, n, 1),
-  };
-}
 export function useBudget(tick: number, p?: Profile) {
   const [notice, set] = useState("");
   useEffect(() => {
@@ -326,14 +315,20 @@ function Provider({
   id,
   choose,
   follow = false,
+  disabled,
 }: {
   profiles: Profile[];
   id: string;
   choose: (v: string) => void;
   follow?: boolean;
+  disabled?: boolean;
 }) {
   return (
-    <select value={id} onChange={(e) => choose(e.target.value)}>
+    <select
+      value={id}
+      disabled={disabled}
+      onChange={(e) => choose(e.target.value)}
+    >
       {follow && <option value="">跟随聊天连接</option>}
       {profiles.map((p) => (
         <option key={p.id} value={p.id}>
@@ -360,7 +355,8 @@ export function Control({
   tick,
   initial = 0,
   model,
-}: Shared & { initial?: number; model: string }) {
+  embedded = false,
+}: Shared & { initial?: number; model: string; embedded?: boolean }) {
   const ps = meta.profiles;
   const [tab, go] = useState(initial),
     [id, pick] = useState(model || ps[0]?.id || "");
@@ -383,6 +379,12 @@ export function Control({
     [pending, wait] = useState(false),
     [result, note] = useState(""),
     [quota, account] = useState<Quota>();
+  useEffect(() => {
+    if (embedded) {
+      go(initial);
+      note("");
+    }
+  }, [embedded, initial]);
   const [memberModels, setMemberModels] = useState<string[]>([]);
   useEffect(() => {
     setMemberModels([]);
@@ -392,10 +394,10 @@ export function Control({
     }
   }, [quota]);
   const [priceModel, name] = useState(p?.model || ""),
-    [scope, scopeSet] = useState("all"),
+    [scope, scopeSet] = useState(embedded && model ? model : "all"),
     [date, setDate] = useState(month()),
-    [unit, period] = useState("day"),
-    [metric, metricSet] = useState("calls"),
+    [unit, period] = useState<UsagePeriod>("day"),
+    [metric, metricSet] = useState<UsageMetric>("calls"),
     [rows, data] = useState<Row[]>([]);
   const [amount, input] = useState(""),
     [resetKey, rekey] = useState(crypto.randomUUID());
@@ -410,6 +412,12 @@ export function Control({
       : "";
 
   const host = p ? new URL(p.url).hostname : "";
+  const chatgptConnection =
+    !!p &&
+    p.url === "https://api.openai.com/v1" &&
+    p.protocol !== "acp" &&
+    !p.access;
+  const memberOnly = chatgptConnection && billing[id]?.mode === "member";
   const scale = currency.unit === "CNY" ? currency.rate : 1;
   const symbol = currency.unit === "CNY" ? "¥" : "$";
   const priceKey = id + "/" + priceModel;
@@ -467,47 +475,10 @@ export function Control({
         : "",
     );
   }, [scope, budgets, scale, currency.rate]);
-  const stats = useMemo(() => {
-    const chart: MapOf<number> = {},
-      models: MapOf<number> = {};
-    let cost = 0,
-      tokens = 0,
-      calls = 0,
-      unknown = 0,
-      cached = 0;
-    for (const x of filtered) {
-      const d = new Date(x.day + "T00:00:00");
-      if (unit === "week") d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
-      const label =
-        unit === "month"
-          ? x.day.slice(0, 7)
-          : month(d).slice(5) + "-" + String(d.getDate()).padStart(2, "0");
-      const count = (x.input || 0) + (x.output || 0);
-      cost += x.cost || 0;
-      calls += x.calls;
-      tokens += count;
-      unknown += x.calls - x.priced;
-      cached += x.cached || 0;
-      chart[label] =
-        (chart[label] || 0) +
-        (metric === "cost"
-          ? (x.cost || 0) * scale
-          : metric === "tokens"
-            ? count
-            : x.calls);
-      models[x.model] = (models[x.model] || 0) + x.calls;
-    }
-    return {
-      chart,
-      models,
-      cost,
-      tokens,
-      calls,
-      unknown,
-      cached,
-      max: Math.max(0.000001, ...Object.values(chart)),
-    };
-  }, [filtered, metric, unit, scale]);
+  const stats = useMemo(
+    () => usageTrend(filtered, date, unit, metric, scale),
+    [filtered, date, metric, unit, scale],
+  );
   async function run(fn: () => Promise<void>) {
     wait(true);
     note("");
@@ -527,6 +498,7 @@ export function Control({
     <Provider
       profiles={ps}
       id={id}
+      disabled={pending}
       choose={(v) => {
         pick(v);
         account(undefined);
@@ -567,22 +539,25 @@ export function Control({
       <small>CNY</small>
     </div>
   );
-  return (
-    <Modal title="工具与计价" close={close} wide>
-      <div className="tabs">
-        {tabs.map((t, i) => (
-          <button
-            key={t}
-            className={i === tab ? "active" : ""}
-            onClick={() => {
-              go(i);
-              note("");
-            }}
-          >
-            {t}
-          </button>
-        ))}
-      </div>
+  const content = (
+    <>
+      {!embedded && (
+        <div className="tabs">
+          {tabs.map((t, i) => (
+            <button
+              key={t}
+              className={i === tab ? "active" : ""}
+              disabled={pending}
+              onClick={() => {
+                go(i);
+                note("");
+              }}
+            >
+              {t}
+            </button>
+          ))}
+        </div>
+      )}
       {!ready ? (
         <small>读取设置中…</small>
       ) : (
@@ -637,6 +612,7 @@ export function Control({
                     approval !== "ask" &&
                     !(await confirm(
                       "允许自动执行部分工具并写回本轮选择的项目文件？",
+                      { title: "更改操作权限", confirmLabel: "允许并保存" },
                     ))
                   )
                     return;
@@ -652,6 +628,8 @@ export function Control({
               <div className="bar">
                 <input
                   type="month"
+                  aria-label="统计月份"
+                  max={month()}
                   value={date}
                   onChange={(e) => setDate(e.target.value || month())}
                 />
@@ -682,8 +660,20 @@ export function Control({
               <div className="metrics">
                 {[
                   ["调用次数", stats.calls],
-                  ["Token 总量", stats.tokens.toLocaleString()],
-                  ["预估费用", symbol + (stats.cost * scale).toFixed(5)],
+                  [
+                    stats.unreported ? "已上报 Token" : "Token 总量",
+                    stats.calls && !stats.reported
+                      ? "未返回"
+                      : stats.tokens.toLocaleString(),
+                  ],
+                  [
+                    "API 预估费用",
+                    stats.calls && !stats.priced
+                      ? stats.members === stats.calls
+                        ? "会员额度"
+                        : "未估价"
+                      : symbol + (stats.cost * scale).toFixed(5),
+                  ],
                 ].map(([t, v]) => (
                   <div key={t}>
                     <small>{t}</small>
@@ -693,34 +683,77 @@ export function Control({
               </div>
               <div className="bar">
                 <select
+                  aria-label="统计指标"
                   value={metric}
-                  onChange={(e) => metricSet(e.target.value)}
+                  onChange={(e) => metricSet(e.target.value as UsageMetric)}
                 >
                   <option value="calls">调用次数</option>
                   <option value="tokens">Token 总量</option>
                   <option value="cost">费用</option>
                 </select>
-                <select value={unit} onChange={(e) => period(e.target.value)}>
+                <select
+                  aria-label="统计周期"
+                  value={unit}
+                  onChange={(e) => period(e.target.value as UsagePeriod)}
+                >
                   <option value="day">每天</option>
                   <option value="week">每周</option>
                   <option value="month">近 12 个月</option>
                 </select>
                 <small>
-                  缓存读取 {stats.cached} · 未估价 {stats.unknown} 次
+                  缓存读取 {stats.cached} · 未返回 Token {stats.unreported} 次 ·
+                  未估价 {stats.unknown} 次
+                  {stats.members > 0 &&
+                    ` · 会员 ${stats.members} 次（不计入 API 费用）`}
                 </small>
               </div>
-              {stats.calls ? (
-                <div className="chart">
-                  {Object.entries(stats.chart).map(([k, v]) => (
-                    <div title={k + " · " + v} key={k}>
-                      <i
-                        style={{ height: Math.max(1, (90 * v) / stats.max) }}
-                      />
-                      <small>{k}</small>
-                    </div>
-                  ))}
+              <small>
+                {stats.chart.length
+                  ? `${stats.chart[0].start} – ${stats.chart.at(-1)!.end}`
+                  : "此范围暂无调用记录"}
+                {metric !== "calls" &&
+                  " · — 表示无可用统计值，斜纹表示部分数据缺失"}
+              </small>
+              {stats.chart.length > 0 && (
+                <div
+                  className="chart usageChart"
+                  role="list"
+                  aria-label="用量趋势"
+                >
+                  {stats.chart.map((point) => {
+                    const detail = usageDetail(point, symbol, scale);
+                    return (
+                      <div
+                        className={`usagePoint${point.incomplete ? " incomplete" : ""}`}
+                        title={detail}
+                        aria-label={detail}
+                        role="listitem"
+                        tabIndex={0}
+                        key={point.start}
+                      >
+                        <div className="usageTrack" aria-hidden="true">
+                          {point.value === null ? (
+                            <span>—</span>
+                          ) : point.value === 0 ? (
+                            <span>0</span>
+                          ) : (
+                            <i
+                              style={{
+                                height: Math.max(
+                                  2,
+                                  (90 * point.value) / stats.max,
+                                ),
+                              }}
+                            />
+                          )}
+                        </div>
+                        <small>{point.label}</small>
+                      </div>
+                    );
+                  })}
                 </div>
-              ) : (
+              )}
+              {!stats.calls && stats.chart.length > 0 && (
                 <small>此范围暂无调用记录</small>
               )}
               {Object.entries(stats.models).map(([m, n]) => (
@@ -830,9 +863,15 @@ export function Control({
 
           {tab === 3 && (
             <>
+              <h3>API 与官网用量窗口的代理</h3>
               <select
+                aria-label="代理方式"
                 value={proxy.mode}
-                onChange={(e) => change({ ...proxy, mode: e.target.value })}
+                disabled={pending}
+                onChange={(e) => {
+                  change({ ...proxy, mode: e.target.value });
+                  note("");
+                }}
               >
                 <option value="system">跟随系统</option>
                 <option value="direct">直接连接</option>
@@ -843,18 +882,22 @@ export function Control({
                   <input
                     placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
                     value={proxy.url}
+                    disabled={pending}
                     onChange={(e) => {
                       change({ ...proxy, url: e.target.value });
                       secret("");
+                      note("");
                     }}
                   />
                   <div className="two">
                     <input
                       placeholder="用户名（可选）"
                       value={proxy.user}
-                      onChange={(e) =>
-                        change({ ...proxy, user: e.target.value })
-                      }
+                      disabled={pending}
+                      onChange={(e) => {
+                        change({ ...proxy, user: e.target.value });
+                        note("");
+                      }}
                     />
                     <input
                       autoComplete="off"
@@ -865,46 +908,95 @@ export function Control({
                           : "代理密码"
                       }
                       value={password}
-                      onChange={(e) => secret(e.target.value)}
+                      disabled={pending}
+                      onChange={(e) => {
+                        secret(e.target.value);
+                        note("");
+                      }}
                     />
                   </div>
                   <label className="check">
                     <input
                       type="checkbox"
                       checked={proxy.domestic}
-                      onChange={(e) =>
-                        change({ ...proxy, domestic: e.target.checked })
-                      }
+                      disabled={pending}
+                      onChange={(e) => {
+                        change({ ...proxy, domestic: e.target.checked });
+                        note("");
+                      }}
                     />
                     国内模型直连
                   </label>
                 </>
               )}
               <small>
-                测试仅向选定服务根地址发送
-                HEAD。设置用于新模型请求及支持当前配置的官网用量窗口，不影响外部浏览器、Codex
-                或实时音频传输。
+                设置用于新的 API 请求及支持当前配置的官网用量窗口，不影响
+                ChatGPT 的 Codex 通道、其他官方客户端、外部浏览器或实时音频。
               </small>
               {provider}
-              <small>{p?.url || "https://api.openai.com"}</small>
+              {p?.member ? (
+                <div className="feedback" data-proxy-route="codex">
+                  <b>当前连接通过 Codex 使用 ChatGPT 授权</b>
+                  <p>
+                    此连接的网络由 Codex
+                    管理，上面的代理设置不用于这条聊天连接。
+                  </p>
+                  <small>
+                    下方只读取授权账号与模型目录，不发送对话，也不验证生成服务是否连通。
+                  </small>
+                </div>
+              ) : p?.protocol === "acp" ? (
+                <div className="feedback" data-proxy-route="client">
+                  <b>当前连接使用官方客户端</b>
+                  <p>
+                    此连接不使用上面的 API
+                    代理。请到模型中心检查账号及可用模型。
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <small>探测地址：{p?.url || "https://api.openai.com"}</small>
+                  <small>
+                    按上方配置发送不带 API 密钥的 HEAD
+                    请求，不自动跟随重定向。收到 HTTP 响应不等于模型调用成功。
+                  </small>
+                </>
+              )}
               <div className="bar">
-                <button
-                  disabled={pending}
-                  onClick={() =>
-                    void run(async () =>
-                      note(
-                        "服务响应 HTTP " +
-                          (await api("testProxy", {
+                {p?.protocol !== "acp" && (
+                  <button
+                    disabled={pending}
+                    onClick={() =>
+                      void run(async () => {
+                        if (p?.member) {
+                          const checked = await api<{
+                            email: string;
+                            models: string[];
+                          }>("checkMember", { id: p.id });
+                          note(
+                            `ChatGPT 授权账号与模型目录可读取 · ${checked.models.length} 个模型。未发送对话，尚未验证生成服务连通性。`,
+                          );
+                        } else {
+                          const checked = await api<{
+                            status: number;
+                            endpoint: string;
+                            method: string;
+                            message: string;
+                          }>("testProxy", {
                             ...proxy,
                             password,
                             endpoint: p?.url || "https://api.openai.com",
-                          })),
-                      ),
-                    )
-                  }
-                >
-                  测试连接
-                </button>
+                          });
+                          note(
+                            `${checked.method} ${checked.endpoint} · ${checked.message}`,
+                          );
+                        }
+                      })
+                    }
+                  >
+                    {p?.member ? "检查 ChatGPT 授权" : "测试网络可达性"}
+                  </button>
+                )}
                 {button(async () => {
                   await api("proxy", {
                     ...proxy,
@@ -913,7 +1005,7 @@ export function Control({
                   });
                   secret("");
                   saved();
-                })}
+                }, "保存 API 代理")}
               </div>
             </>
           )}
@@ -925,7 +1017,7 @@ export function Control({
                   当前连接的账号、权限和额度由官方客户端管理。请在模型中心测试连接，或在客户端查看余额。
                 </small>
               )}
-              {p && p.protocol !== "acp" && (
+              {p && p.protocol !== "acp" && !memberOnly && (
                 <>
                   <ApiLimits key={id} id={id} tick={tick} />
                   <h3>账户余额</h3>
@@ -1035,17 +1127,21 @@ export function Control({
                   </div>
                 </>
               )}
-              {!p?.access && (
+              {chatgptConnection && (
                 <>
-                  <WebsiteUsage
-                    key={[
-                      id,
-                      localProfile,
-                      quota?.account.email,
-                      billing[id]?.email,
-                    ].join("-")}
-                    expected={quota?.account.email || billing[id]?.email || ""}
-                  />
+                  {(p.member || billing[id]?.email || quota?.account.email) && (
+                    <WebsiteUsage
+                      key={[
+                        id,
+                        localProfile,
+                        quota?.account.email,
+                        billing[id]?.email,
+                      ].join("-")}
+                      expected={
+                        quota?.account.email || billing[id]?.email || ""
+                      }
+                    />
+                  )}
                   {(!p || p.url === "https://api.openai.com/v1") && (
                     <>
                       <h3>ChatGPT 会员 · Codex</h3>
@@ -1105,6 +1201,10 @@ export function Control({
                                 if (
                                   await confirm(
                                     "仅退出当前连接的独立 Codex 登录？",
+                                    {
+                                      title: "退出当前账号",
+                                      confirmLabel: "退出登录",
+                                    },
                                   )
                                 ) {
                                   await api("memberLogout", {
@@ -1153,6 +1253,10 @@ export function Control({
                                         " 的默认模型改为 " +
                                         model +
                                         "？",
+                                      {
+                                        title: "更改默认模型",
+                                        confirmLabel: "更改模型",
+                                      },
                                     ))
                                   ) {
                                     await api("saveProfile", {
@@ -1218,6 +1322,11 @@ export function Control({
                                         "确定为 " +
                                           quota.account.email +
                                           " 消耗 1 次重置额度？此操作无法撤回。",
+                                        {
+                                          title: "重置使用额度",
+                                          confirmLabel: "消耗次数并重置",
+                                          tone: "danger",
+                                        },
                                       )
                                     ) {
                                       await api("resetQuota", {
@@ -1298,6 +1407,13 @@ export function Control({
           {pending ? "处理中…" : result}
         </div>
       )}
+    </>
+  );
+  return embedded ? (
+    <div className="controlEmbedded">{content}</div>
+  ) : (
+    <Modal title="工具与计价" close={close} wide>
+      {content}
     </Modal>
   );
 }

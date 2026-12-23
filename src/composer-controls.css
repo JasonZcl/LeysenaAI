@@ -1,0 +1,56 @@
+/* The native select fills the entire control. Decorative icons must not steal
+   the pointer activation needed to open the picker in desktop WebViews. */
+.composeTools .composeSelect {
+  position: relative;
+  height: 34px;
+  min-width: 0;
+  padding: 0;
+  gap: 0;
+  flex: 0 1 auto;
+}
+.composeTools .composeSelect select {
+  display: block;
+  height: 34px;
+  min-height: 34px;
+  max-width: 150px;
+  margin: 0;
+  padding: 6px 25px 6px 30px;
+  border: 0;
+  border-radius: inherit;
+  text-overflow: ellipsis;
+  line-height: 20px;
+}
+.composeTools .composeSelect > svg {
+  position: absolute;
+  top: 50%;
+  left: 8px;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.composeTools .composeSelect > svg:last-child {
+  left: auto;
+  right: 7px;
+}
+.composeTools .composeSelectConnection {
+  max-width: min(185px, 36%);
+  overflow: visible;
+}
+.composeTools .composeSelectConnection select {
+  width: 100%;
+  max-width: 185px;
+  padding-left: 8px;
+}
+.composeTools .composeSelect:has(select:disabled) > svg {
+  opacity: 0.56;
+}
+.composeTools .composeSelect:has(select:disabled):hover {
+  background: transparent;
+  cursor: default;
+}
+.composeTools .composeAction {
+  min-height: 34px;
+  padding: 6px 8px;
+}
+.composeTools .composeAction > * {
+  pointer-events: none;
+}

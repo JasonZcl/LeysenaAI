@@ -265,6 +265,7 @@ pub async fn request(
         url: p.url.clone(),
         key: String::new(),
     };
+    crate::capabilities::validate(&adapter)?;
     let (mut path, mut body) = adapter.payload(history, sys);
     if let Some(o) = body.as_object_mut() {
         o.remove("stream");

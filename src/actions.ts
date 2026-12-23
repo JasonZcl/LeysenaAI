@@ -39,7 +39,7 @@ export function followup(text: string) {
 }
 export function wantsCode(text: string) {
   return (
-    /代码|源码|源文件|代码库|仓库|项目功能|项目结构|工作区|编译|函数|组件|接口|重构|单元测试|\b(?:source|code|repo|codebase|refactor)\b|[\w-]+\.(?:cs|xaml|py|tsx?|jsx?|vue|rs|go|java|md)\b/i.test(
+    /代码|源码|源文件|代码库|仓库|项目功能|项目结构|工作区|编译|函数|组件|接口|重构|单元测试|\b(?:source|code|repo|codebase|refactor|Dockerfile|Makefile)\b|[\w-]+\.(?:cs|csproj|slnx|fs|fsproj|vb|vbproj|props|targets|xaml|pyi?|tsx?|jsx?|[cm]js|vue|rs|go|java|md)\b/i.test(
       text,
     ) ||
     /(修改|重构|修复|分析|检查|优化|实现|添加|调整).*(项目|文件|模块|界面|页面|报错|\b(?:feature|module|bug|tests?)\b)/.test(

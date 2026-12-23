@@ -45,6 +45,8 @@ fn allowed(path: &str) -> bool {
                         | "bin"
                         | "obj"
                         | "__pycache__"
+                        | "coverage"
+                        | "packages"
                         | "credentials"
                         | "secrets"
                 )
@@ -66,45 +68,57 @@ fn allowed(path: &str) -> bool {
     {
         return false;
     }
-    matches!(
-        name.rsplit('.').next().unwrap_or(""),
-        "rs" | "ts"
-            | "tsx"
-            | "js"
-            | "jsx"
-            | "vue"
-            | "svelte"
-            | "css"
-            | "scss"
-            | "html"
-            | "json"
-            | "toml"
-            | "xml"
-            | "go"
-            | "py"
-            | "swift"
-            | "java"
-            | "kt"
-            | "cs"
-            | "h"
-            | "cpp"
-            | "c"
-            | "hpp"
-            | "md"
-            | "txt"
-            | "yml"
-            | "yaml"
-            | "sql"
-            | "lua"
-            | "rb"
-            | "php"
-            | "sh"
-            | "ps1"
-            | "mjs"
-            | "dart"
-            | "xaml"
-            | "gradle"
-    )
+    let filename = name.rsplit('/').next().unwrap_or("");
+    matches!(filename, "dockerfile" | "makefile")
+        || matches!(
+            name.rsplit('.').next().unwrap_or(""),
+            "rs" | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "vue"
+                | "svelte"
+                | "css"
+                | "scss"
+                | "html"
+                | "json"
+                | "toml"
+                | "xml"
+                | "go"
+                | "py"
+                | "pyi"
+                | "swift"
+                | "java"
+                | "kt"
+                | "cs"
+                | "csproj"
+                | "slnx"
+                | "fs"
+                | "fsproj"
+                | "vb"
+                | "vbproj"
+                | "props"
+                | "targets"
+                | "h"
+                | "cpp"
+                | "c"
+                | "hpp"
+                | "md"
+                | "txt"
+                | "yml"
+                | "yaml"
+                | "sql"
+                | "lua"
+                | "rb"
+                | "php"
+                | "sh"
+                | "ps1"
+                | "mjs"
+                | "cjs"
+                | "dart"
+                | "xaml"
+                | "gradle"
+        )
 }
 fn validate(root: &Path, name: &str) -> Result<PathBuf> {
     if !allowed(name) || root.canonicalize().map_err(err)? != root {
@@ -303,6 +317,56 @@ fn check_receipt(db: &Connection, mid: i64, project: &str, receipt: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn project_and_build_files_are_selectable_and_writable() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let paths = [
+            "App/App.csproj",
+            "App/App.slnx",
+            "App/main.fs",
+            "App/App.fsproj",
+            "App/main.vb",
+            "App/App.vbproj",
+            "App/Directory.Build.props",
+            "App/Directory.Build.targets",
+            "types/api.pyi",
+            "scripts/setup.cjs",
+            "Dockerfile",
+            "build-tools/Makefile",
+            "scripts/Dockerfile",
+        ];
+        for path in paths {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "original").unwrap();
+            assert!(allowed(path), "{path}");
+        }
+        for path in [
+            "coverage/main.fs",
+            "packages/Package.csproj",
+            "secrets/Dockerfile",
+            "App/appsettings.json",
+            ".git/Makefile",
+            "App/credentials.props",
+        ] {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "excluded").unwrap();
+            assert!(!allowed(path), "{path}");
+        }
+        let mut actual = Vec::new();
+        scan(&root, "", &mut actual, &mut 35000);
+        actual.sort();
+        let mut expected = paths.map(String::from).to_vec();
+        expected.sort();
+        assert_eq!(actual, expected);
+        for path in paths {
+            write_checked(&root, path, "original", "updated").unwrap();
+            assert!(write_checked(&root, path, "original", "conflict").is_err());
+            write_checked(&root, path, "updated", "original").unwrap();
+        }
+    }
     #[test]
     fn review_must_match_completed_reply_and_original_project() {
         let db = Connection::open_in_memory().unwrap();

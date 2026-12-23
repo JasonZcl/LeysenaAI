@@ -1,8 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod account;
 mod acp;
+mod appearance;
+mod capabilities;
 #[cfg(test)]
 mod checks;
+mod choices;
+#[cfg(all(windows, not(feature = "smoke")))]
+mod cli;
 mod code;
 mod connections;
 mod import;
@@ -16,12 +21,17 @@ mod signin;
 mod snippets;
 mod stock;
 mod store;
+mod usage_status;
 mod website;
 use serde_json::{json, Value as V};
 use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
 use store::{connect, err, text, Result};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
+
+#[cfg(feature = "smoke")]
+static READ_COUNTS: std::sync::LazyLock<Mutex<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 struct Workspace {
     path: PathBuf,
@@ -38,6 +48,32 @@ struct Workspace {
 async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V> {
     if window.label() != "main" {
         return Err("此窗口无权访问工作区".into());
+    }
+    if text(&a, "op") == "startupStatus" {
+        return Ok(json!({"ready": app.try_state::<Workspace>().is_some()}));
+    }
+    if text(&a, "op") == "appearance" {
+        let dark = a["dark"].as_bool().ok_or("无效的外观设置")?;
+        appearance::apply(&window, dark).await?;
+        return Ok(V::Null);
+    }
+    if app.try_state::<Workspace>().is_none() {
+        if text(&a, "op") == "closeStartup" {
+            window.close().map_err(err)?;
+            return Ok(V::Null);
+        }
+        return Err("工作区尚未就绪，请切回已启动的 LeysenaAI。".into());
+    }
+    #[cfg(feature = "smoke")]
+    {
+        let op = text(&a, "op");
+        if op == "testReadCounts" {
+            return Ok(json!(*READ_COUNTS.lock().map_err(err)?));
+        }
+        if matches!(op, "modelChoices" | "connectionUsage") {
+            let key = format!("{}:{}", op, text(&a, "id"));
+            *READ_COUNTS.lock().map_err(err)?.entry(key).or_default() += 1;
+        }
     }
     if matches!(text(&a, "op"), "signInChatGPT" | "cancelChatGPT") {
         let ws = app.state::<Workspace>();
@@ -65,6 +101,12 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
     }
     if text(&a, "op") == "checkMember" {
         return signin::check_member(&app.state::<Workspace>().path, text(&a, "id")).await;
+    }
+    if text(&a, "op") == "modelChoices" {
+        return choices::list(&app.state::<Workspace>(), text(&a, "id"), text(&a, "model")).await;
+    }
+    if text(&a, "op") == "connectionUsage" {
+        return usage_status::read(&app, text(&a, "id")).await;
     }
     if text(&a, "op") == "website" {
         return website::handle(&app, &a).await;
@@ -119,6 +161,10 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
               let _=app.emit_to("main","changed",json!({"id":"long","mid":0,"finished":true}));
               Ok(V::Null)
             }
+            #[cfg(feature="smoke")]
+            "testPreview"=>Ok(V::Bool(std::env::var("LEYSENA_SMOKE_PREVIEW").as_deref()==Ok("model-options"))),
+            #[cfg(feature="smoke")]
+            "testPreviewMode"=>Ok(V::String(std::env::var("LEYSENA_SMOKE_PREVIEW").unwrap_or_default())),
             #[cfg(feature="smoke")]
             "testReport"=>{
               let report=ws.path.with_file_name("report.json");
@@ -260,13 +306,14 @@ fn main() {
                 .truncate(false)
                 .write(true)
                 .open(root.join("workspace.lock"))?;
+            #[cfg(feature = "smoke")]
+            if std::env::var("LEYSENA_SMOKE_PREVIEW").as_deref() == Ok("startup-locked") {
+                return Ok(());
+            }
             if lock.try_lock().is_err() {
-                use tauri_plugin_dialog::MessageDialogKind;
-                app.dialog()
-                    .message("工作区已被占用，请切回已启动的 LeysenaAI。")
-                    .kind(MessageDialogKind::Info)
-                    .blocking_show();
-                std::process::exit(0)
+                // Let the main window display the same themed notice as the app.
+                // No workspace commands or scheduled jobs run without the lock.
+                return Ok(());
             }
             let path = root.join("workspace.sqlite3");
             let db = connect(&path)?;

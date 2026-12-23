@@ -1,5 +1,10 @@
 import { followup } from "./actions";
+import { connectionEvent } from "./connection-events";
 import { connectionLabel } from "./providers";
+import { ModelOptions, type Selection } from "./ModelOptions";
+import { AppSettings, type Appearance } from "./AppSettings";
+import { UsageQuick } from "./UsageQuick";
+import { StartupGate } from "./Startup";
 import { BindJobs, scheduleDraft, scheduleIntent } from "./schedule";
 import {
   CodePicker,
@@ -13,8 +18,8 @@ import {
   registerReview,
   toolLabels,
 } from "./tools";
-import { Control, useBudget, QuotaRing } from "./control";
-import { confirm } from "@tauri-apps/plugin-dialog";
+import { useBudget } from "./control";
+import { confirm, ConfirmationHost, FeedbackToast } from "./dialogs";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
@@ -41,17 +46,14 @@ import {
   Pin,
   Plus,
   Search,
-  Settings2,
   Square,
   SquarePen,
-  Sun,
-  Moon,
+  Settings as SettingsIcon,
+  Plug,
   X,
   Bookmark,
   FilePenLine,
   ClipboardList,
-  ChartNoAxesColumn,
-  Database,
   RotateCcw,
 } from "lucide-react";
 import {
@@ -79,11 +81,11 @@ import {
   Message,
   Modal,
   Result,
-  Settings,
   Tasks,
   useRows,
 } from "./views";
 import "./style.css";
+import "./composer-controls.css";
 const nav = [
   ["工作台", House],
   ["任务中心", ListChecks],
@@ -95,11 +97,11 @@ const logo = "/logo.png";
 const init: Meta = { profiles: [], folders: [], jobs: [], paused: [] };
 type Pop =
   | "settings"
+  | "preferences"
   | "usage"
   | "control"
   | "code"
   | "voice"
-  | "membership"
   | { plans: "list" | "bind" | "remove"; previous?: string }
   | { folder: Folder }
   | { chat: Chat }
@@ -183,6 +185,23 @@ function App() {
     [first, setFirst] = useState(1000000);
   const [model, choose] = useState<string>(localStorage.model || ""),
     [dark, theme] = useState(localStorage.dark === "true");
+  const [appearance, setAppearance] = useState<Appearance>(() =>
+    ["system", "light", "dark"].includes(localStorage.appearance)
+      ? (localStorage.appearance as Appearance)
+      : localStorage.getItem("dark") == null
+        ? "system"
+        : localStorage.dark === "true"
+          ? "dark"
+          : "light",
+  );
+  const [replyDetails, setReplyDetails] = useState(
+    localStorage.replyDetails === "true",
+  );
+  const [selections, setSelections] = useState<Record<string, Selection>>({});
+  const selectionPending = useRef(new Map<string, number>());
+  const [pendingSelectionKeys, setPendingSelectionKeys] = useState<string[]>(
+    [],
+  );
   const [fold, toggle] = useState(false),
     [q, search] = useState(""),
     [pop, show] = useState<Pop>(null);
@@ -201,12 +220,25 @@ function App() {
   const id = chat?.id || "",
     target = chat ? chat.folder : folder;
   const baseProfile = meta.profiles.find((p) => p.id === model);
+  const selectionKey = JSON.stringify([id || "new:" + folder, model]);
+  const fixedSelection = chat?.profile === model && !!chat.fixedModel;
+  const selection: Selection = selections[selectionKey] || {
+    model: (fixedSelection && chat?.fixedModel) || baseProfile?.model || "",
+    reasoningEffort: fixedSelection
+      ? chat?.reasoningEffort || ""
+      : baseProfile?.reasoningEffort || "",
+    serviceTier: fixedSelection
+      ? chat?.serviceTier || ""
+      : baseProfile?.serviceTier || "",
+  };
   const profile = React.useMemo(
-    () =>
-      baseProfile && chat?.profile === model && chat.fixedModel
-        ? { ...baseProfile, model: chat.fixedModel }
-        : baseProfile,
-    [baseProfile, model, chat?.profile, chat?.fixedModel],
+    () => (baseProfile ? { ...baseProfile, ...selection } : undefined),
+    [
+      baseProfile,
+      selection.model,
+      selection.reasoningEffort,
+      selection.serviceTier,
+    ],
   );
   const budget = useBudget(tick, profile);
   function selectTool(tool: string) {
@@ -236,7 +268,63 @@ function App() {
   );
   const refresh = useCallback(() => update((v) => v + 1), []);
   const info = useCallback((s: string) => notice(s), []);
-  const [membershipId, targetMember] = useState("");
+  function markSelectionPending(key: string, delta: number) {
+    const count = (selectionPending.current.get(key) || 0) + delta;
+    if (count > 0) selectionPending.current.set(key, count);
+    else selectionPending.current.delete(key);
+    setPendingSelectionKeys([...selectionPending.current.keys()]);
+  }
+  async function selectGeneration(value: Selection) {
+    markSelectionPending(selectionKey, 1);
+    try {
+      if (chat?.profile === model) {
+        await api("setSelection", { id, profile: model, ...value });
+        current((previous) =>
+          previous?.id === id && previous.profile === model
+            ? {
+                ...previous,
+                fixedModel: value.model,
+                reasoningEffort: value.reasoningEffort,
+                serviceTier: value.serviceTier,
+              }
+            : previous,
+        );
+        refresh();
+      }
+      setSelections((previous) => {
+        const next = { ...previous };
+        next[selectionKey] = value;
+        return next;
+      });
+    } finally {
+      markSelectionPending(selectionKey, -1);
+    }
+  }
+  async function resetGeneration() {
+    if (selectionPending.current.has(selectionKey)) return;
+    markSelectionPending(selectionKey, 1);
+    try {
+      await api("clearSelection", { id });
+      setSelections((previous) => {
+        const next = { ...previous };
+        delete next[selectionKey];
+        return next;
+      });
+      current((previous) =>
+        previous?.id === id && previous.profile === model
+          ? {
+              ...previous,
+              fixedModel: undefined,
+              reasoningEffort: null,
+              serviceTier: null,
+            }
+          : previous,
+      );
+      refresh();
+    } finally {
+      markSelectionPending(selectionKey, -1);
+    }
+  }
   const [loginError, failLogin] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
@@ -281,8 +369,23 @@ function App() {
     }
   }
   useEffect(() => {
+    localStorage.appearance = appearance;
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const sync = () =>
+      theme(appearance === "system" ? media.matches : appearance === "dark");
+    sync();
+    if (appearance === "system") media.addEventListener("change", sync);
+    return () => media.removeEventListener("change", sync);
+  }, [appearance]);
+  useEffect(() => {
+    localStorage.replyDetails = String(replyDetails);
+  }, [replyDetails]);
+  useEffect(() => {
     document.documentElement.dataset.mode = dark ? "dark" : "light";
     localStorage.dark = String(dark);
+    void api("appearance", { dark }).catch((e) =>
+      info("窗口外观同步失败 · " + String(e)),
+    );
   }, [dark]);
   useEffect(() => {
     localStorage.expandedFolders = JSON.stringify(expanded);
@@ -335,6 +438,7 @@ function App() {
     const events = [
       listen<Change>("changed", ({ payload: p }) => {
         if (p.finished) {
+          connectionEvent("connection-usage-changed");
           stream.current.delete(p.mid);
           if (p.mid) {
             void archive();
@@ -461,7 +565,7 @@ function App() {
     loadMessages((prev) => [...r, ...prev.filter((m) => m.id >= before)]);
   }
   async function send() {
-    if (sending || busy) return;
+    if (sending || busy || selectionPending.current.has(selectionKey)) return;
     const intent =
       !draft.tool || draft.tool === "search"
         ? scheduleIntent(draft.body, meta.jobs)
@@ -565,6 +669,7 @@ function App() {
         id,
         folder,
         profile: profile.id,
+        selection,
       }).catch(async (e) => {
         await discard();
         throw e;
@@ -572,6 +677,11 @@ function App() {
       if (ready.review?.reviewId)
         registerReview(sent.mid, ready.review, refresh);
       drafts.current.delete(id || "new:" + folder);
+      setSelections((previous) => {
+        const next = { ...previous };
+        delete next[selectionKey];
+        return next;
+      });
       if (idRef.current !== id) return;
       write(empty());
       if (!id) {
@@ -622,18 +732,24 @@ function App() {
           {bot && (
             <div className="byline">
               <b>LeysenaAI</b>
-              <span>{m.model}</span>
-              {m.input != null && (
-                <button
-                  className="meter"
-                  title={"输入 " + m.input + " · 输出 " + (m.output ?? "未知")}
-                  onClick={() => show("usage")}
-                >
-                  {(m.input + (m.output || 0)).toLocaleString()} tokens
-                </button>
-              )}
-              {m.elapsed != null && (
-                <span>{(m.elapsed / 1000).toFixed(1)} 秒</span>
+              {replyDetails && (
+                <>
+                  <span>{m.model}</span>
+                  {m.input != null && (
+                    <button
+                      className="meter"
+                      title={
+                        "输入 " + m.input + " · 输出 " + (m.output ?? "未知")
+                      }
+                      onClick={() => show("usage")}
+                    >
+                      {(m.input + (m.output || 0)).toLocaleString()} tokens
+                    </button>
+                  )}
+                  {m.elapsed != null && (
+                    <span>{(m.elapsed / 1000).toFixed(1)} 秒</span>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -901,12 +1017,18 @@ function App() {
               }}
             />
           </label>
-          <button title="引用资料库" onClick={() => go(3)}>
-            <BookOpen />
+          <button
+            type="button"
+            className="composeAction"
+            title="引用资料库"
+            aria-label="引用资料库"
+            onClick={() => go(3)}
+          >
+            <BookOpen aria-hidden="true" />
             <span>资料</span>
           </button>
-          <label className="pick" title="选择工作流">
-            <FilePenLine />
+          <label className="pick composeSelect" title="选择工作流">
+            <FilePenLine aria-hidden="true" />
             <select
               aria-label="工作流"
               value={draft.workflow ?? ""}
@@ -921,20 +1043,23 @@ function App() {
                 </option>
               ))}
             </select>
-            <ChevronDown />
+            <ChevronDown aria-hidden="true" />
           </label>
-          <QuotaRing id={model} tick={tick} open={() => show("control")} />
           <ToolSelect value={draft.tool || ""} onChange={selectTool} />
           <div className="grow" />
           {meta.profiles.length ? (
-            <label className="pick model" title={profile?.url}>
+            <label
+              className="pick model composeSelect composeSelectConnection"
+              title={profile?.url}
+            >
               <select
-                aria-label="选择模型"
+                aria-label="选择连接"
                 value={model}
+                disabled={sending || busy}
                 onChange={(e) => {
                   if (e.target.value === "manage") show("settings");
                   else if (e.target.value === "reset")
-                    void api("clearSelection", { id }).then(refresh);
+                    void resetGeneration().catch((e) => info(String(e)));
                   else choose(e.target.value);
                 }}
               >
@@ -944,7 +1069,6 @@ function App() {
                     {p.member || p.access
                       ? "（" + connectionLabel(p) + "）"
                       : ""}{" "}
-                    · {(chat?.profile === p.id && chat.fixedModel) || p.model}
                   </option>
                 ))}
                 {chat?.fixedModel && chat.profile === model && (
@@ -952,10 +1076,23 @@ function App() {
                 )}
                 <option value="manage">管理连接…</option>
               </select>
-              <ChevronDown />
+              <ChevronDown aria-hidden="true" />
             </label>
           ) : (
             <span className="offlineLabel">尚未连接</span>
+          )}
+          {profile && (
+            <ModelOptions
+              key={selectionKey}
+              profile={profile}
+              value={selection}
+              onChange={selectGeneration}
+              pending={pendingSelectionKeys.includes(selectionKey)}
+              onPendingChange={(pending) =>
+                markSelectionPending(selectionKey, pending ? 1 : -1)
+              }
+              disabled={sending || busy}
+            />
           )}
           {busy && (
             <button
@@ -971,7 +1108,7 @@ function App() {
           <button
             id="send"
             title={busy ? "停止生成" : "发送 · Enter"}
-            disabled={sending}
+            disabled={sending || pendingSelectionKeys.includes(selectionKey)}
             className="send"
             onClick={() =>
               busy ? api("stop", { id, mid: generating?.id }) : send()
@@ -1148,16 +1285,28 @@ function App() {
             {more && <button onClick={load}>更多会话</button>}
           </div>
           <footer>
-            <button title="模型中心与旧版导入" onClick={() => show("settings")}>
-              <Settings2 />
-              模型中心
+            <button
+              className="connectionsEntry"
+              title="模型连接"
+              onClick={() => show("settings")}
+            >
+              <Plug />
+              模型连接
             </button>
             <div className="grow" />
-            <button title="用量" onClick={() => show("usage")}>
-              <ChartNoAxesColumn />
-            </button>
-            <button title="切换外观" onClick={() => theme((v) => !v)}>
-              {dark ? <Sun /> : <Moon />}
+            <UsageQuick
+              profile={baseProfile}
+              tick={tick}
+              onManage={() => show("usage")}
+              onConnect={() => show("settings")}
+            />
+            <button
+              className="settingsEntry"
+              title="设置"
+              onClick={() => show("preferences")}
+            >
+              <SettingsIcon />
+              设置
             </button>
           </footer>
         </aside>
@@ -1192,22 +1341,22 @@ function App() {
               语音
             </button>
           )}
-          <button
-            title="工具与计价、网络代理与会员"
-            onClick={() => show("control")}
-          >
-            <Settings2 />
-            工具与计价
-          </button>
+          {fold && (
+            <>
+              <UsageQuick
+                profile={baseProfile}
+                tick={tick}
+                onManage={() => show("usage")}
+                onConnect={() => show("settings")}
+              />
+              <button title="设置" onClick={() => show("preferences")}>
+                <SettingsIcon />
+              </button>
+            </>
+          )}
           {page === 0 && chat && (
             <button title="会话管理" onClick={() => show({ chat })}>
               <MoreHorizontal />
-            </button>
-          )}
-          {page === 0 && !chat && (
-            <button title="选择旧工作区根目录" onClick={() => show("settings")}>
-              <Database />
-              导入与连接
             </button>
           )}
           {page !== 0 && (
@@ -1283,22 +1432,29 @@ function App() {
           />
         )}
       </main>
-      {pop === "settings" ? (
-        <Settings
+      {pop === "settings" ||
+      pop === "preferences" ||
+      pop === "usage" ||
+      pop === "control" ? (
+        <AppSettings
+          key={pop}
           {...shared}
-          active={model}
-          signIn={signIn}
+          initial={
+            pop === "usage"
+              ? "usage"
+              : pop === "settings"
+                ? "models"
+                : pop === "control"
+                  ? "tools"
+                  : "general"
+          }
+          model={model}
           choose={choose}
-          manage={(id) => {
-            targetMember(id || "");
-            show("membership");
-          }}
-        />
-      ) : pop === "usage" || pop === "control" || pop === "membership" ? (
-        <Control
-          {...shared}
-          initial={pop === "membership" ? 4 : pop === "usage" ? 1 : 0}
-          model={pop === "membership" ? membershipId || model : model}
+          signIn={signIn}
+          appearance={appearance}
+          onAppearance={setAppearance}
+          details={replyDetails}
+          onDetails={setReplyDetails}
         />
       ) : pop === "voice" ? (
         <Voice profiles={meta.profiles} p={profile} close={close} />
@@ -1407,15 +1563,18 @@ function App() {
           )}
         </Modal>
       )}
-      {toast && (
-        <button role="alert" className="toast" onClick={() => notice("")}>
-          {toast}
-          <X />
-        </button>
-      )}
+      <FeedbackToast message={toast} onDismiss={() => notice("")} />
     </div>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
-if (import.meta.env.MODE === "smoke")
-  void import("./smoke").then((s) => s.run());
+createRoot(document.getElementById("root")!).render(
+  <StartupGate
+    onReady={() => {
+      if (import.meta.env.MODE === "smoke")
+        void import("./smoke").then((s) => s.run());
+    }}
+  >
+    <App />
+    <ConfirmationHost />
+  </StartupGate>,
+);

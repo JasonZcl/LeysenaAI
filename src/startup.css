@@ -1,0 +1,69 @@
+.startupScreen {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--muted);
+  background: var(--bg);
+}
+.startupScreen img {
+  width: 44px;
+  height: 44px;
+}
+.startupScreen strong {
+  color: var(--text);
+  font-size: 18px;
+}
+.startupScreen p {
+  font-size: 13px;
+}
+.appScrim > .dialog.startupDialog {
+  width: min(460px, 100%);
+}
+.startupNotice {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  line-height: 1.8;
+}
+.startupNoticeIcon {
+  flex: 0 0 34px;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  color: var(--accent);
+  background: var(--active);
+}
+.startupNoticeIcon svg {
+  width: 19px;
+  height: 19px;
+}
+.startupNotice p {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.startupNotice small {
+  display: block;
+  margin-top: 9px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.startupActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 24px;
+}
+.startupActions button {
+  min-height: 36px;
+  padding: 8px 16px;
+}
+.startupError {
+  margin-top: 12px;
+  color: var(--danger);
+  font-size: 12px;
+}

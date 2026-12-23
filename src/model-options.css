@@ -1,0 +1,352 @@
+.composeTools:has(.modelOptionsTrigger) {
+  flex-wrap: wrap;
+}
+.modelOptionsTrigger,
+.composeTools .modelOptionsTrigger {
+  min-width: 0;
+  max-width: 100%;
+  gap: 6px;
+  color: var(--text);
+}
+.modelOptionsTrigger .modelOptionsName {
+  display: inline;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 170px;
+  font-weight: 500;
+}
+.modelOptionsTrigger .modelOptionsSummary {
+  display: inline;
+  font-size: 11px;
+  color: var(--muted);
+}
+.modelOptionsTrigger > svg:last-child {
+  width: 13px;
+  height: 13px;
+}
+.modelQuickPopover {
+  --model-control-accent: var(--purple);
+  position: fixed;
+  z-index: 65;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100dvh - 16px);
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, var(--line) 82%, var(--muted));
+  border-radius: 16px;
+  background: var(--paper);
+  color: var(--text);
+  box-shadow:
+    0 12px 35px #15102224,
+    0 2px 6px #15102212;
+  font-size: 13px;
+  line-height: 1.45;
+  isolation: isolate;
+}
+:root[data-mode="dark"] .modelQuickPopover {
+  box-shadow:
+    0 12px 35px #06050c55,
+    0 2px 6px #06050c33;
+}
+.modelQuickPopover button {
+  font-size: 12px;
+  padding: 5px 7px;
+  min-width: 0;
+  border-radius: 7px;
+}
+.modelQuickPopover button:focus-visible,
+.modelQuickPopover input:focus-visible {
+  outline: 2px solid var(--accent) !important;
+  outline-offset: 2px;
+}
+.modelQuickHeader {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.modelQuickPopover .modelQuickSpeed {
+  width: 30px;
+  height: 30px;
+  padding: 6px;
+  flex: 0 0 30px;
+  color: var(--muted);
+}
+.modelQuickSpeed > svg {
+  width: 16px;
+  height: 16px;
+}
+.modelQuickPopover .modelQuickSpeed[data-active="true"] {
+  color: var(--accent);
+  background: var(--active);
+}
+.modelQuickPopover .modelQuickModel {
+  min-width: 0;
+  flex: 1;
+  height: 30px;
+  justify-content: flex-start;
+  gap: 5px;
+}
+.modelQuickName {
+  font-size: 13px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.modelQuickEffort {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.modelQuickModel > svg:last-child {
+  width: 12px;
+  height: 12px;
+  margin-left: auto;
+  color: var(--muted);
+}
+.modelQuickReasoning {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 40px;
+  padding: 8px 0;
+}
+.modelQuickPopover input.modelQuickSlider[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  position: relative;
+  display: block;
+  z-index: 1;
+  flex: 1;
+  width: 100%;
+  height: 24px;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 20px;
+  background: transparent;
+  cursor: pointer;
+  touch-action: pan-y;
+}
+.modelQuickSlider::-webkit-slider-runnable-track {
+  height: 14px;
+  border-radius: 20px;
+  background: linear-gradient(
+    to right,
+    var(--model-control-accent) 0 var(--progress, 0%),
+    color-mix(in srgb, var(--muted) 30%, var(--shade)) var(--progress, 0%) 100%
+  );
+}
+.modelQuickSlider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 24px;
+  height: 24px;
+  margin-top: -5px;
+  border: 1px solid #0000000d;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 5px #00000026;
+}
+.modelQuickSlider::-moz-range-track {
+  height: 14px;
+  border-radius: 20px;
+  background: color-mix(in srgb, var(--muted) 30%, var(--shade));
+}
+.modelQuickSlider::-moz-range-progress {
+  height: 14px;
+  border-radius: 20px;
+  background: var(--model-control-accent);
+}
+.modelQuickSlider::-moz-range-thumb {
+  width: 22px;
+  height: 22px;
+  border: 1px solid #0000000d;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 5px #00000026;
+}
+.modelQuickPopover .modelQuickSlider:focus:not(:focus-visible) {
+  outline: none !important;
+}
+.modelQuickTicks {
+  position: absolute;
+  z-index: 2;
+  top: 50%;
+  left: 12px;
+  right: 12px;
+  display: flex;
+  justify-content: space-between;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.modelQuickTicks > span {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: #ffffff66;
+}
+.modelQuickFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 22px;
+}
+.modelQuickFooter button {
+  padding: 3px 5px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.modelQuickFooter button:only-child {
+  margin-left: auto;
+}
+.modelQuickFooter svg,
+.modelQuickListHeader svg {
+  width: 14px;
+  height: 14px;
+}
+.modelQuickListHeader {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+.modelQuickListHeader > span {
+  flex: 1;
+  font-size: 12px;
+  font-weight: 600;
+}
+.modelQuickListHeader button {
+  color: var(--muted);
+}
+.modelQuickPopover .modelQuickSearch:not([hidden]) {
+  height: 33px;
+  padding: 6px 9px;
+  margin-bottom: 7px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.modelQuickList {
+  max-height: 230px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  display: grid;
+  gap: 3px;
+  padding: 2px;
+  margin: 0 -2px;
+}
+.modelQuickPopover .modelQuickOption {
+  width: 100%;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 34px;
+  padding: 7px 9px;
+  text-align: left;
+}
+.modelQuickOption > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.modelQuickOption > svg {
+  width: 14px;
+  height: 14px;
+}
+.modelQuickPopover .modelQuickOption[aria-pressed="true"] {
+  background: var(--active);
+  color: var(--accent);
+}
+.modelQuickManual {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 9px;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+}
+.modelQuickPopover .modelQuickManual input:not([hidden]) {
+  flex: 1;
+  min-width: 0;
+  height: 33px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.modelQuickManual button {
+  flex-shrink: 0;
+  color: var(--accent);
+  min-height: 33px;
+}
+.modelQuickNotice {
+  display: block;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.modelQuickStatus {
+  display: grid;
+  justify-items: start;
+  align-content: start;
+  gap: 8px;
+  padding: 8px 4px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.modelQuickStatus strong {
+  color: var(--text);
+  font-weight: 500;
+}
+.modelQuickStatus button {
+  color: var(--accent);
+  background: var(--shade);
+}
+.modelQuickError {
+  color: var(--danger);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.modelQuickPopover > .modelQuickError {
+  padding: 6px 4px 0;
+}
+.modelOptionsSpinning {
+  animation: model-options-spin 1s linear infinite;
+}
+@keyframes model-options-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (max-width: 1100px) {
+  .modelOptionsTrigger .modelOptionsSummary {
+    display: none;
+  }
+}
+@media (max-width: 970px) {
+  .composeTools .modelOptionsTrigger .modelOptionsName {
+    display: inline;
+    max-width: 140px;
+  }
+}
+@media (max-width: 480px) {
+  .modelOptionsTrigger .modelOptionsName {
+    max-width: 120px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .modelOptionsSpinning {
+    animation: none;
+  }
+  .modelQuickPopover button {
+    transition: none;
+  }
+}

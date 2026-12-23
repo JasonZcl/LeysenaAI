@@ -1,6 +1,9 @@
 import { api, type Meta, type Msg, type Chat, readFile } from "./core";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export async function run() {
+  const previewModelOptions = await api<boolean>("testPreview");
+  const previewMode = await api<string>("testPreviewMode");
+  let previewReady = false;
   const milestones: string[] = [];
   const report = (point: string) =>
     api("testReport", {
@@ -19,7 +22,9 @@ export async function run() {
       await sleep(50);
     }
     throw Error(
-      msg + " timeout " + document.querySelector("[role=alert]")?.textContent,
+      msg +
+        " timeout " +
+        document.querySelector("[role=alert], .appFeedbackToast")?.textContent,
     );
   };
   const button = (txt: string) =>
@@ -33,6 +38,90 @@ export async function run() {
     )!.set!.call(node, s);
     node.dispatchEvent(new Event("input", { bubbles: true }));
   };
+  const changeSelect = (node: HTMLSelectElement, value: string) => {
+    node.value = value;
+    node.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  const checkComposerTargets = () => {
+    for (const label of document.querySelectorAll<HTMLElement>(
+      ".composeSelect",
+    )) {
+      const select = label.querySelector("select")!;
+      const box = label.getBoundingClientRect();
+      for (const x of [
+        box.left + 2,
+        box.left + 12,
+        (box.left + box.right) / 2,
+        box.right - 12,
+        box.right - 2,
+      ]) {
+        const hit = document.elementFromPoint(x, box.top + box.height / 2);
+        if (hit !== select)
+          throw Error(
+            "composer hit target " + select.getAttribute("aria-label"),
+          );
+      }
+    }
+    const library =
+      document.querySelector<HTMLButtonElement>(".composeAction")!;
+    const box = library.getBoundingClientRect();
+    for (const x of [box.left + 2, box.left + 12, box.right - 2]) {
+      const hit = document.elementFromPoint(x, box.top + box.height / 2);
+      if (!hit || hit.closest("button") !== library)
+        throw Error("library icon and padding must open the same action");
+    }
+  };
+  const confirmation = () => document.querySelector<HTMLElement>(".appConfirm");
+  const confirmButton = (action: "cancel" | "accept") =>
+    confirmation()!.querySelector<HTMLButtonElement>(
+      `[data-confirm-action="${action}"]`,
+    )!;
+  const escape = () =>
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  const usageButton = () =>
+    document.querySelector<HTMLButtonElement>('button[aria-label="用量概览"]')!;
+  const usageCard = () =>
+    document.querySelector<HTMLElement>(".usageQuickPopover");
+  const usageIdle = () =>
+    !!usageCard() && usageCard()!.getAttribute("aria-busy") === "false";
+  const closeUsage = async () => {
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    await wait(() => !usageCard(), "usage-quick-dismissed");
+  };
+  const settingsPage = async (section: string) => {
+    document
+      .querySelector<HTMLButtonElement>(
+        `button[data-settings-section="${section}"]`,
+      )!
+      .click();
+    await wait(
+      () =>
+        !!document.querySelector(`[data-settings-page="${section}"]`) &&
+        !document
+          .querySelector(".controlEmbedded")
+          ?.textContent?.includes("读取设置中"),
+      "settings-page-" + section,
+    );
+  };
+  const closeSettings = async () => {
+    document
+      .querySelector<HTMLButtonElement>(
+        '[role="dialog"][aria-label="设置"] [title="关闭"]',
+      )!
+      .click();
+    await wait(
+      () => !document.querySelector('[role="dialog"][aria-label="设置"]'),
+      "settings-closed",
+    );
+  };
   try {
     const cleanChat = () =>
       !!document.querySelector(".newChat #prompt") &&
@@ -43,9 +132,262 @@ export async function run() {
       !button("使用 ChatGPT 登录") &&
       !button("重新连接 ChatGPT") &&
       !button("使用 API 密钥连接");
-    await wait(() => cleanChat() && !!button("模型中心"), "home");
+    await wait(() => cleanChat() && !!button("模型连接"), "home");
     await report("home");
     await sleep(3500);
+    checkComposerTargets();
+    const workflow =
+      document.querySelector<HTMLSelectElement>('[aria-label="工作流"]')!;
+    changeSelect(workflow, "0");
+    await wait(
+      () =>
+        workflow.value === "0" &&
+        !!document.querySelector(".composer .selection"),
+      "composer-workflow-select",
+    );
+    changeSelect(workflow, "");
+    await wait(
+      () => !document.querySelector(".composer .selection"),
+      "composer-workflow-reset",
+    );
+    const tool =
+      document.querySelector<HTMLSelectElement>('[aria-label="工具"]')!;
+    changeSelect(tool, "search");
+    await wait(
+      () => tool.value === "search" && !!button("联网搜索"),
+      "composer-tool-select",
+    );
+    changeSelect(tool, "");
+    await wait(() => !button("联网搜索"), "composer-tool-reset");
+    document.querySelector<HTMLElement>(".composeAction span")!.click();
+    await wait(
+      () =>
+        document.querySelector("main > .top > strong")?.textContent ===
+          "资料库" &&
+        !!document.querySelector(".page .docgrid") &&
+        !!document.querySelector('.page .toolbar input[type="file"]'),
+      "composer-library-click",
+    );
+    button("工作台")!.click();
+    await wait(cleanChat, "composer-targets-restored");
+    usageButton().click();
+    await wait(usageIdle, "usage-unconfigured");
+    if (
+      usageButton().dataset.remaining !== "unknown" ||
+      usageCard()!.textContent?.includes("%") ||
+      document.querySelector("[role=dialog]")
+    )
+      throw Error(
+        "unconfigured usage must not invent a quota or open a dialog",
+      );
+    await closeUsage();
+    button("设置")!.click();
+    await wait(
+      () => !!document.querySelector(".appSettings"),
+      "settings-general-opened",
+    );
+    if (
+      document.querySelectorAll(".appSettingsNav button[data-settings-section]")
+        .length !== 8
+    )
+      throw Error("unified settings sections missing");
+    if (previewMode === "app-settings") {
+      await report("app-settings-preview");
+      previewReady = true;
+      return;
+    }
+    for (const appearance of ["dark", "light", "system"]) {
+      document
+        .querySelector<HTMLButtonElement>(
+          `button[data-appearance="${appearance}"]`,
+        )!
+        .click();
+      await wait(
+        () =>
+          document
+            .querySelector(`button[data-appearance="${appearance}"]`)
+            ?.getAttribute("aria-pressed") === "true" &&
+          document.documentElement.dataset.mode ===
+            (appearance === "system"
+              ? matchMedia("(prefers-color-scheme: dark)").matches
+                ? "dark"
+                : "light"
+              : appearance),
+        "appearance-" + appearance,
+      );
+    }
+    if (
+      document
+        .querySelector('[role=switch][aria-label="显示回复统计"]')
+        ?.getAttribute("aria-checked") !== "false"
+    )
+      throw Error("reply statistics should be hidden by default");
+    if (previewMode === "confirm-dialog") {
+      document
+        .querySelector<HTMLButtonElement>('[data-appearance="dark"]')!
+        .click();
+    }
+    await settingsPage("tools");
+    const originalApproval = await api<string | null>("pref", {
+      id: "approval",
+    });
+    const approval = document.querySelector<HTMLSelectElement>(
+      ".controlEmbedded .panel > select",
+    )!;
+    const saveTools = () =>
+      document.querySelector<HTMLButtonElement>(
+        ".controlEmbedded .panel .bar > button",
+      )!;
+    changeSelect(approval, "assist");
+    await wait(() => approval.value === "assist", "tool-permission-draft");
+    saveTools().focus();
+    saveTools().click();
+    await wait(() => !!confirmation(), "themed-permission-confirm");
+    if (previewMode === "confirm-dialog") {
+      await report("confirm-dialog-preview");
+      previewReady = true;
+      return;
+    }
+    if (
+      confirmation()!.getAttribute("role") !== "alertdialog" ||
+      !confirmation()!.textContent?.includes("允许自动执行部分工具") ||
+      confirmation()!.scrollWidth > confirmation()!.clientWidth + 2
+    )
+      throw Error("permission confirmation missing or overflowing");
+    await wait(
+      () => document.activeElement === confirmButton("cancel"),
+      "confirm-default-cancel-focus",
+    );
+    window.dispatchEvent(
+      new PromiseRejectionEvent("unhandledrejection", {
+        promise: Promise.resolve(),
+        reason: "界面提示层级验证",
+      }),
+    );
+    await wait(
+      () => !!confirmation()?.querySelector(".appFeedbackToast"),
+      "feedback-follows-top-dialog",
+    );
+    const feedback =
+      confirmation()!.querySelector<HTMLElement>(".appFeedbackToast")!;
+    const feedbackBox = feedback.getBoundingClientRect();
+    const feedbackHit = document.elementFromPoint(
+      feedbackBox.left + 18,
+      feedbackBox.top + feedbackBox.height / 2,
+    );
+    if (
+      !feedbackHit ||
+      !feedback.contains(feedbackHit) ||
+      feedback.closest('[inert], [aria-hidden="true"]') ||
+      document.activeElement !== confirmButton("cancel")
+    )
+      throw Error("feedback hidden below modal or stole confirmation focus");
+    if (previewMode === "feedback-layer") {
+      await report("feedback-layer-preview");
+      previewReady = true;
+      return;
+    }
+    feedback
+      .querySelector<HTMLButtonElement>('[aria-label="关闭提示"]')!
+      .click();
+    await wait(
+      () => !document.querySelector(".appFeedbackToast"),
+      "feedback-dismissed",
+    );
+    const accept = confirmButton("accept");
+    accept.focus();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Tab",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    if (
+      !confirmation()!.contains(document.activeElement) ||
+      document.activeElement === accept
+    )
+      throw Error("confirmation keyboard focus escaped the dialog");
+    escape();
+    await wait(
+      () => !confirmation() && !saveTools().disabled,
+      "confirm-escape-cancels-only-top",
+    );
+    if (
+      !document.querySelector(".appSettings") ||
+      (await api<string | null>("pref", { id: "approval" })) !==
+        originalApproval
+    )
+      throw Error("cancel changed permission or closed parent settings");
+    saveTools().click();
+    await wait(() => !!confirmation(), "confirm-reopened-after-cancel");
+    confirmButton("cancel").click();
+    await wait(
+      () => !confirmation() && !saveTools().disabled,
+      "confirm-button-cancels",
+    );
+    if (
+      (await api<string | null>("pref", { id: "approval" })) !==
+      originalApproval
+    )
+      throw Error("cancel button saved an unapproved permission");
+    saveTools().click();
+    await wait(() => !!confirmation(), "confirm-explicit-permission");
+    confirmButton("accept").click();
+    await wait(
+      () => !confirmation() && !saveTools().disabled,
+      "confirm-explicit-save-completed",
+    );
+    if ((await api<string | null>("pref", { id: "approval" })) !== "assist")
+      throw Error("explicit confirmation did not save permission");
+    changeSelect(approval, "ask");
+    await wait(() => approval.value === "ask", "permission-reset-draft");
+    saveTools().click();
+    await sleep(80);
+    await wait(() => !saveTools().disabled, "permission-reset-completed");
+    if ((await api<string | null>("pref", { id: "approval" })) !== "ask")
+      throw Error("permission reset was not saved");
+    const { confirm: confirmDialog } = await import("./dialogs");
+    const firstConfirmation = confirmDialog("第一条测试确认", {
+      title: "队列测试一",
+    });
+    const secondConfirmation = confirmDialog("第二条测试确认", {
+      title: "队列测试二",
+    });
+    await wait(
+      () => confirmation()?.getAttribute("aria-label") === "队列测试一",
+      "confirm-queue-first",
+    );
+    if (document.querySelectorAll(".appConfirm").length !== 1)
+      throw Error("confirmation queue showed multiple active dialogs");
+    confirmButton("cancel").click();
+    if (await firstConfirmation)
+      throw Error("queued cancellation approved an action");
+    await wait(
+      () =>
+        confirmation()?.getAttribute("aria-label") === "队列测试二" &&
+        document.activeElement === confirmButton("cancel"),
+      "confirm-queue-next-cancel-focus",
+    );
+    confirmButton("accept").click();
+    if (!(await secondConfirmation))
+      throw Error("queued explicit acceptance failed");
+    await wait(
+      () => !confirmation() && !!document.querySelector(".appSettings"),
+      "confirm-queue-completed",
+    );
+    await settingsPage("data");
+    if (!button("导入旧版数据") || !button("补齐旧版成果"))
+      throw Error("data operations missing");
+    await settingsPage("models");
+    if (
+      document
+        .querySelector(".settings")
+        ?.textContent?.includes("导入旧版数据") ||
+      document.querySelector(".settings")?.textContent?.includes("补齐旧版成果")
+    )
+      throw Error("data operations remained in model connection sidebar");
+    await closeSettings();
     const draftBox = document.querySelector<HTMLTextAreaElement>("#prompt")!;
     set(draftBox, "登录草稿");
     await sleep(80);
@@ -67,9 +409,7 @@ export async function run() {
       "chatgpt-cancel",
     );
     document
-      .querySelector<HTMLButtonElement>(
-        '[aria-label="模型中心"] [title="关闭"]',
-      )!
+      .querySelector<HTMLButtonElement>('[aria-label="设置"] [title="关闭"]')!
       .click();
     await wait(cleanChat, "clean-chat-after-cancel");
     if (
@@ -77,7 +417,7 @@ export async function run() {
       draftBox.value !== "登录草稿"
     )
       throw Error("cancel changed workspace");
-    button("模型中心")!.click();
+    button("模型连接")!.click();
     await wait(
       () =>
         !!centerButton("使用 ChatGPT 登录") &&
@@ -100,11 +440,10 @@ export async function run() {
     await wait(
       () =>
         !!document
-          .querySelector(".toast")
+          .querySelector('.connectionTestResult[data-state="error"]')
           ?.textContent?.includes("尚未填写 API 密钥"),
       "no-key-no-request",
     );
-    document.querySelector<HTMLButtonElement>(".toast")!.click();
     centerButton("账号登录")!.click();
     await wait(
       () => !!centerButton("使用 ChatGPT 登录"),
@@ -124,6 +463,8 @@ export async function run() {
         '.model select option[value]:not([value="manage"])',
       );
     await wait(connectedChat, "chatgpt-connected");
+    checkComposerTargets();
+    milestones.push("composer-connected-targets");
     const [member] = (await api<Meta>("overview")).profiles;
     const billing = await api<
       Record<string, { isolated: boolean; mode: string }>
@@ -137,7 +478,45 @@ export async function run() {
       !billing[member.id].isolated
     )
       throw Error("member configuration");
-    button("模型中心")!.click();
+    await wait(
+      () => usageButton().dataset.remaining === "88",
+      "usage-prefetched-before-opening",
+    );
+    if (usageCard() || usageButton().getAttribute("aria-expanded") === "true")
+      throw Error("background usage prefetch opened the card");
+    const usageReadKey = "connectionUsage:" + member.id;
+    const usageReads = (await api<Record<string, number>>("testReadCounts"))[
+      usageReadKey
+    ];
+    usageButton().click();
+    await wait(
+      () =>
+        usageIdle() && !!usageCard()?.querySelector('[aria-label="套餐额度"]'),
+      "usage-member-quota",
+    );
+    if (
+      !usageCard()!.textContent?.includes("剩余 98%") ||
+      !usageCard()!.textContent?.includes("剩余 88%") ||
+      !usageCard()!.textContent?.includes("ChatGPT") ||
+      usageButton().dataset.kind !== "quota" ||
+      usageCard()!.querySelector('[aria-label="API 限流"]')
+    )
+      throw Error("member usage source or windows incorrect");
+    if (previewMode === "usage-overview") {
+      await report("usage-overview-preview");
+      previewReady = true;
+      return;
+    }
+    await closeUsage();
+    usageButton().click();
+    await wait(usageIdle, "usage-reopened-from-cache");
+    await closeUsage();
+    if (
+      (await api<Record<string, number>>("testReadCounts"))[usageReadKey] !==
+      usageReads
+    )
+      throw Error("opening fresh usage cache repeated the remote read");
+    button("模型连接")!.click();
     await wait(
       () =>
         !!centerButton("测试连接") &&
@@ -158,7 +537,7 @@ export async function run() {
       throw Error("unexpected member models");
     centerButton("使用此连接")!.click();
     await wait(() => !document.querySelector(".settings"), "member-use");
-    button("模型中心")!.click();
+    button("模型连接")!.click();
     await wait(
       () => !!centerButton("使用 ChatGPT 登录"),
       "member-reconnect-entry",
@@ -170,14 +549,286 @@ export async function run() {
       draftBox.value !== "登录草稿"
     )
       throw Error("reconnect duplicated profile");
+    const generationButton = () =>
+      document.querySelector<HTMLButtonElement>(
+        'button[aria-label="模型与生成设置"]',
+      )!;
+    const quickPopover = () =>
+      document.querySelector<HTMLElement>(".modelQuickPopover");
+    const effortField = () =>
+      document.querySelector<HTMLInputElement>(
+        '.modelQuickPopover input[type="range"][aria-label="思考强度"]',
+      );
+    const speedField = () =>
+      document.querySelector<HTMLButtonElement>(
+        '.modelQuickPopover button[aria-label="生成速度"]',
+      );
+    const modelSwitch = () =>
+      document.querySelector<HTMLButtonElement>(
+        '.modelQuickPopover button[aria-label="切换模型"]',
+      );
+    const quickIdle = () =>
+      !!quickPopover() &&
+      quickPopover()!.dataset.saving !== "true" &&
+      quickPopover()!.getAttribute("aria-busy") !== "true";
+    const openModelList = async () => {
+      modelSwitch()!.click();
+      await wait(
+        () =>
+          !!document.querySelector(
+            '.modelQuickPopover button[data-model]:not([aria-label="切换模型"])',
+          ),
+        "quick-model-list",
+      );
+    };
+    const selectOption = async (label: string, value: string) => {
+      if (label === "模型") {
+        await openModelList();
+        const item = [
+          ...document.querySelectorAll<HTMLButtonElement>(
+            '.modelQuickPopover button[data-model]:not([aria-label="切换模型"])',
+          ),
+        ].find((button) => button.dataset.model === value);
+        if (!item) throw Error("model option missing: " + value);
+        item.click();
+      } else if (label === "思考强度") {
+        const field = effortField()!;
+        const values: string[] = JSON.parse(field.dataset.values || "[]");
+        const index = values.indexOf(value);
+        if (index < 0) throw Error("reasoning option missing: " + value);
+        set(field, String(index));
+        field.dispatchEvent(new Event("change", { bubbles: true }));
+      } else {
+        const field = speedField()!;
+        if (field.dataset.value !== value) {
+          const values: string[] = JSON.parse(field.dataset.values || "[]");
+          field.click();
+          if (values.length > 2) {
+            await wait(
+              () =>
+                !!document.querySelector(
+                  ".modelQuickPopover button[data-tier]",
+                ),
+              "quick-speed-list",
+            );
+            const item = [
+              ...document.querySelectorAll<HTMLButtonElement>(
+                ".modelQuickPopover button[data-tier]",
+              ),
+            ].find((button) => button.dataset.tier === value);
+            if (!item) throw Error("speed option missing: " + value);
+            item.click();
+          }
+        }
+      }
+      await sleep(60);
+      await wait(
+        () =>
+          quickIdle() &&
+          (label === "模型"
+            ? modelSwitch()?.dataset.model === value
+            : label === "思考强度"
+              ? effortField()?.getAttribute("aria-valuetext") === value
+              : speedField()?.dataset.value === value),
+        "quick-option-applied-" + label,
+      );
+    };
+    const openOptions = async () => {
+      generationButton().click();
+      await wait(
+        () => quickIdle() && !!modelSwitch(),
+        "chat-model-options-loaded",
+      );
+    };
+    const closeOptions = async () => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+      );
+      await wait(() => !quickPopover(), "quick-options-dismissed");
+    };
+    await wait(
+      () => generationButton().dataset.catalogReady === "true",
+      "model-prefetched-before-opening",
+    );
+    if (quickPopover())
+      throw Error("background model prefetch opened the menu");
+    const modelReadKey = "modelChoices:" + member.id;
+    const modelReads = (await api<Record<string, number>>("testReadCounts"))[
+      modelReadKey
+    ];
+    await openOptions();
+    await closeOptions();
+    await openOptions();
+    if (
+      (await api<Record<string, number>>("testReadCounts"))[modelReadKey] !==
+      modelReads
+    )
+      throw Error("opening fresh model cache repeated the remote read");
+    await selectOption("模型", "model-a");
+    const effortOptions: string[] = JSON.parse(
+      effortField()!.dataset.values || "[]",
+    );
+    const speedOptions: string[] = JSON.parse(
+      speedField()!.dataset.values || "[]",
+    );
+    if (
+      speedOptions.length !== 2 ||
+      speedOptions[0] !== "" ||
+      speedOptions[1] !== "fast" ||
+      new Set(speedOptions.map((value) => value.toLowerCase())).size !==
+        speedOptions.length
+    )
+      throw Error("duplicate or inconsistent speed labels");
+    await selectOption("思考强度", "ultra");
+    const popoverBox = quickPopover()!.getBoundingClientRect();
+    const triggerBox = generationButton().getBoundingClientRect();
+    if (
+      document.querySelector("[role=dialog]") ||
+      button("保存设置") ||
+      popoverBox.width > 360 ||
+      popoverBox.height > 260 ||
+      popoverBox.left < 0 ||
+      popoverBox.right > innerWidth ||
+      popoverBox.top < 0 ||
+      popoverBox.bottom > innerHeight ||
+      Math.min(
+        Math.abs(popoverBox.bottom - triggerBox.top),
+        Math.abs(popoverBox.top - triggerBox.bottom),
+      ) > 20
+    )
+      throw Error("quick options must be compact and anchored without a modal");
+    if (previewModelOptions) {
+      document.documentElement.dataset.mode = "dark";
+      await api("appearance", { dark: true });
+      await report("model-options-preview");
+      previewReady = true;
+      return;
+    }
+    milestones.push("model-options-english-compact-no-save-dialog");
+    if (
+      !effortOptions.includes("ultra") ||
+      effortField()!.getAttribute("aria-valuetext") !== "ultra"
+    )
+      throw Error("catalog reasoning effort lost");
+    await selectOption("思考强度", "high");
+    await selectOption("生成速度", "fast");
+    await closeOptions();
+    set(draftBox, "登录草稿 模型参数验证");
+    await sleep(80);
     document.getElementById("send")!.click();
     await wait(
       () => document.body.innerText.includes("会员通道验证成功"),
       "chatgpt-member-reply",
     );
+    await wait(() => !generationButton().disabled, "chat-options-ready");
+    const [memberChat] = (await api<Chat[]>("chats")).filter(
+      (c) => c.profile === member.id,
+    );
+    if (
+      memberChat.fixedModel !== "model-a" ||
+      memberChat.reasoningEffort !== "high" ||
+      memberChat.serviceTier !== "fast" ||
+      (await api<Meta>("overview")).profiles[0].model !== "default-model"
+    )
+      throw Error("chat options were not isolated from connection");
     document.querySelector<HTMLButtonElement>("button.new")!.click();
     await wait(connectedChat, "clean-new-chat");
-    button("模型中心")!.click();
+    if (generationButton().dataset.model !== "default-model")
+      throw Error("new chat inherited previous options");
+    document
+      .querySelector<HTMLButtonElement>(
+        '.entry button[title="' + memberChat.title + '"]',
+      )!
+      .click();
+    await wait(
+      () => generationButton().dataset.model === "model-a",
+      "chat-options-restored",
+    );
+    await openOptions();
+    if (
+      effortField()?.getAttribute("aria-valuetext") !== "high" ||
+      speedField()?.dataset.value !== "fast"
+    )
+      throw Error("reopened chat lost options");
+    const savedSlider = effortField()!;
+    const savedLevels: string[] = JSON.parse(
+      savedSlider.dataset.values || "[]",
+    );
+    for (const level of ["ultra", "low", "high"]) {
+      set(savedSlider, String(savedLevels.indexOf(level)));
+      savedSlider.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    await sleep(60);
+    await wait(
+      () =>
+        quickIdle() && effortField()?.getAttribute("aria-valuetext") === "high",
+      "quick-slider-latest-value",
+    );
+    const [immediateChat] = await api<Chat[]>("chat", { id: memberChat.id });
+    if (
+      immediateChat.reasoningEffort !== "high" ||
+      immediateChat.serviceTier !== "fast"
+    )
+      throw Error("quick settings not persisted immediately");
+    document
+      .querySelector<HTMLTextAreaElement>("#prompt")!
+      .dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    await wait(() => !quickPopover(), "quick-options-outside-dismiss");
+    await openOptions();
+    if (
+      modelSwitch()?.dataset.model !== "model-a" ||
+      effortField()?.getAttribute("aria-valuetext") !== "high" ||
+      speedField()?.dataset.value !== "fast"
+    )
+      throw Error("dismissing quick options reverted applied values");
+    document
+      .querySelector<HTMLButtonElement>(
+        '.modelQuickPopover button[aria-label="恢复默认思考强度"]',
+      )!
+      .click();
+    await sleep(60);
+    await wait(() => quickIdle(), "quick-effort-reset");
+    const [defaultEffortChat] = await api<Chat[]>("chat", {
+      id: memberChat.id,
+    });
+    if (
+      defaultEffortChat.reasoningEffort ||
+      defaultEffortChat.serviceTier !== "fast"
+    )
+      throw Error("resetting thought level changed unrelated settings");
+    await selectOption("思考强度", "high");
+    await selectOption("模型", "default-model");
+    await closeOptions();
+    const [resetChat] = await api<Chat[]>("chat", { id: memberChat.id });
+    if (
+      resetChat.fixedModel !== "default-model" ||
+      resetChat.reasoningEffort ||
+      resetChat.serviceTier
+    )
+      throw Error("default chat options not persisted");
+    const defaultsReply = await api<{ mid: number }>("send", {
+      id: memberChat.id,
+      profile: member.id,
+      body: "登录草稿 默认参数验证",
+    });
+    let defaultsDone = false;
+    for (let i = 0; i < 80; i++) {
+      const result = (await api<Msg[]>("messages", { id: memberChat.id })).find(
+        (m) => m.id === defaultsReply.mid,
+      );
+      if (result?.state === "done") {
+        defaultsDone = true;
+        break;
+      }
+      if (result?.state === "error")
+        throw Error("default options reply failed: " + result.body);
+      await sleep(50);
+    }
+    if (!defaultsDone) throw Error("default options reply timed out");
+    milestones.push("chat-model-effort-speed-end-to-end");
+    document.querySelector<HTMLButtonElement>("button.new")!.click();
+    await wait(connectedChat, "clean-new-chat-after-options");
+    button("模型连接")!.click();
     await wait(() => !!centerButton("添加连接"), "add-saved");
     centerButton("添加连接")!.click();
     await wait(() => !!centerButton("API 密钥"), "api-alternative");
@@ -239,14 +890,64 @@ export async function run() {
     )!;
     if (kimi.model !== "kimi-alt" || kimi.protocol !== "acp")
       throw Error("ACP selection");
-    const response = await api<{ mid: number }>("send", {
-      profile: kimi.id,
-      body: "客户端测试",
-    });
-    if ((await finished(response.mid)).body !== "ACP 模拟回复")
-      throw Error("ACP message");
-    milestones.push("acp-chat");
-    button("模型中心")!.click();
+    await openOptions();
+    await selectOption("思考强度", "high");
+    await selectOption("生成速度", "priority");
+    await selectOption("模型", "kimi-default");
+    if (effortField() || speedField())
+      throw Error("ACP model inherited unsupported options");
+    await selectOption("模型", "kimi-alt");
+    await wait(() => !!effortField(), "acp-model-capabilities-restored");
+    if (
+      effortField()?.getAttribute("aria-valuetext") !== "low" ||
+      speedField()?.dataset.value
+    )
+      throw Error("ACP switch retained old overrides");
+    await selectOption("思考强度", "high");
+    await selectOption("生成速度", "priority");
+    await closeOptions();
+    set(
+      document.querySelector<HTMLTextAreaElement>("#prompt")!,
+      "客户端测试 客户端参数验证",
+    );
+    await sleep(80);
+    document.getElementById("send")!.click();
+    await wait(
+      () => document.body.innerText.includes("ACP 模拟回复"),
+      "acp-options-reply",
+    );
+    await wait(() => !generationButton().disabled, "acp-options-ready");
+    usageButton().click();
+    await wait(
+      () =>
+        usageIdle() &&
+        !!usageCard()?.querySelector('[aria-label="本机本月用量"]'),
+      "usage-client-overview",
+    );
+    if (
+      usageButton().dataset.remaining !== "unknown" ||
+      usageCard()!.querySelector(
+        '[aria-label="套餐额度"], [aria-label="API 限流"]',
+      ) ||
+      !usageCard()!.textContent?.includes("官方客户端")
+    )
+      throw Error(
+        "client usage must report unavailable service quota honestly",
+      );
+    await closeUsage();
+    const acpChat = (await api<Chat[]>("chats")).find(
+      (c) => c.profile === kimi.id,
+    )!;
+    if (
+      acpChat.fixedModel !== "kimi-alt" ||
+      acpChat.reasoningEffort !== "high" ||
+      acpChat.serviceTier !== "priority"
+    )
+      throw Error("ACP chat options were not saved");
+    document.querySelector<HTMLButtonElement>("button.new")!.click();
+    await wait(connectedChat, "acp-new-chat");
+    milestones.push("acp-chat-model-options");
+    button("模型连接")!.click();
     await wait(() => !!centerButton("添加连接"), "reopen-acp");
     centerButton("添加连接")!.click();
     await sleep(110);
@@ -283,7 +984,22 @@ export async function run() {
       router.remember
     )
       throw Error("router profile");
-    button("模型中心")!.click();
+    await openOptions();
+    if (!effortField() || speedField())
+      throw Error("OpenRouter capability filtering");
+    await openModelList();
+    if (
+      document.querySelector(
+        '.modelQuickPopover input[aria-label="自定义模型 ID"]',
+      )
+    )
+      throw Error("account connection must use account model catalog");
+    await closeOptions();
+    await openOptions();
+    await selectOption("思考强度", "enabled");
+    await closeOptions();
+    milestones.push("openrouter-model-capabilities");
+    button("模型连接")!.click();
     await wait(
       () =>
         !!centerButton("测试连接") &&
@@ -309,6 +1025,79 @@ export async function run() {
     await sleep(50);
     set(inputs[2], "offline-test");
     await sleep(70);
+    const testResultVisible = () => {
+      const result = document.querySelector<HTMLElement>(
+        ".connectionTestResult",
+      );
+      const viewport = result?.closest(".appSettingsMain");
+      if (!result || !viewport) return false;
+      const box = result.getBoundingClientRect();
+      const clip = viewport.getBoundingClientRect();
+      return (
+        box.top >= clip.top &&
+        box.bottom <= clip.bottom &&
+        document
+          .elementFromPoint(box.left + 12, box.top + 12)
+          ?.closest(".connectionTestResult") === result
+      );
+    };
+    centerButton("测试 API 连接")!.click();
+    await wait(() => !!confirmation(), "api-test-confirm");
+    confirmButton("accept").click();
+    await wait(
+      () =>
+        !!document.querySelector(
+          '.settings .connectionTestResult[data-state="success"]',
+        ),
+      "api-test-inline-success",
+    );
+    if (
+      !document
+        .querySelector(".connectionTestResult")
+        ?.textContent?.includes("模拟回复")
+    )
+      throw Error("API test reply missing from current form");
+    await wait(testResultVisible, "api-test-success-visible-without-scroll");
+    if (previewMode === "api-feedback") {
+      await report("api-feedback-preview");
+      previewReady = true;
+      return;
+    }
+    set(inputs[2], "case-401");
+    await wait(
+      () => !document.querySelector(".connectionTestResult"),
+      "api-test-edit-clears-result",
+    );
+    centerButton("测试 API 连接")!.click();
+    await wait(() => !!confirmation(), "api-error-confirm");
+    confirmButton("accept").click();
+    await wait(
+      () =>
+        !!document.querySelector(
+          '.settings .connectionTestResult[data-state="error"]',
+        ),
+      "api-test-inline-error",
+    );
+    await wait(testResultVisible, "api-test-error-visible-without-scroll");
+    set(inputs[2], "offline-test");
+    await wait(
+      () => !document.querySelector(".connectionTestResult"),
+      "api-error-cleared-on-edit",
+    );
+    centerButton("测试 API 连接")!.click();
+    await wait(() => !!confirmation(), "api-late-result-confirm");
+    confirmButton("accept").click();
+    await wait(
+      () =>
+        !!document.querySelector('.connectionTestResult[data-state="loading"]'),
+      "api-test-inline-loading",
+    );
+    set(inputs[2], "custom-chat-test");
+    await sleep(350);
+    if (document.querySelector(".connectionTestResult"))
+      throw Error("old API result appeared after connection settings changed");
+    set(inputs[2], "offline-test");
+    await sleep(60);
     button("保存并使用")!.click();
     await wait(() => !document.querySelector("[role=dialog]"), "saved");
     const p = (await api<Meta>("overview")).profiles.find(
@@ -320,6 +1109,50 @@ export async function run() {
       await sleep(80);
       document.getElementById("send")!.click();
     }
+    await openOptions();
+    if (effortField() || speedField())
+      throw Error("unknown API exposed unsupported advanced options");
+    await openModelList();
+    set(
+      document.querySelector<HTMLInputElement>(
+        'input[aria-label="自定义模型 ID"]',
+      )!,
+      "custom-chat-test",
+    );
+    await sleep(80);
+    [...quickPopover()!.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent?.trim() === "使用")!
+      .click();
+    await wait(
+      () =>
+        quickIdle() && generationButton().dataset.model === "custom-chat-test",
+      "manual-api-model-ready",
+    );
+    await closeOptions();
+    await send("通用选模验证");
+    await wait(
+      () =>
+        !!document.querySelector(".bot .md")?.textContent?.includes("模拟回复"),
+      "manual-api-model-reply",
+    );
+    await wait(() => !generationButton().disabled, "api-options-ready");
+    const customChat = (await api<Chat[]>("chats")).find(
+      (c) => c.profile === p.id,
+    )!;
+    if (
+      customChat.fixedModel !== "custom-chat-test" ||
+      customChat.reasoningEffort ||
+      customChat.serviceTier ||
+      (await api<Meta>("overview")).profiles.find((x) => x.id === p.id)!
+        .model !== "offline-test"
+    )
+      throw Error("API chat options leaked into connection defaults");
+    document.querySelector<HTMLButtonElement>("button.new")!.click();
+    await wait(
+      () => generationButton().dataset.model === "offline-test",
+      "api-new-chat-default",
+    );
+    milestones.push("api-manual-model-isolated");
     await send("本地验证");
     await wait(
       () =>
@@ -328,6 +1161,33 @@ export async function run() {
     );
     const c = (await api<Chat[]>("chats"))[0];
     if (!c) throw Error("chat not saved");
+    if (document.querySelector(".bot .byline .meter, .bot .byline span"))
+      throw Error("reply statistics visible by default");
+    button("设置")!.click();
+    await wait(
+      () =>
+        !!document.querySelector('[role=switch][aria-label="显示回复统计"]'),
+      "reply-statistics-setting",
+    );
+    document
+      .querySelector<HTMLButtonElement>(
+        '[role=switch][aria-label="显示回复统计"]',
+      )!
+      .click();
+    await wait(
+      () => !!document.querySelector(".bot .byline .meter"),
+      "reply-statistics-visible",
+    );
+    document
+      .querySelector<HTMLButtonElement>(
+        '[role=switch][aria-label="显示回复统计"]',
+      )!
+      .click();
+    await wait(
+      () => !document.querySelector(".bot .byline .meter, .bot .byline span"),
+      "reply-statistics-hidden",
+    );
+    await closeSettings();
     await send("第二轮");
     await wait(
       () => document.querySelectorAll(".bot .md").length === 2,
@@ -426,8 +1286,11 @@ export async function run() {
       field: "data.balance",
     });
     if (balance !== 21.5) throw Error("balance field");
-    const toast = document.querySelector<HTMLElement>('[role="alert"]');
-    if (toast?.innerText.includes("已保存并选用 offline-test")) toast.click();
+    const toast = document.querySelector<HTMLElement>(".appFeedbackToast");
+    if (toast?.innerText.includes("已保存并选用 offline-test"))
+      toast
+        .querySelector<HTMLButtonElement>('[aria-label="关闭提示"]')
+        ?.click();
     milestones.push("catalog-balance");
     const profile = await api<string>("saveProfile", {
       name: "模拟工具",
@@ -631,7 +1494,107 @@ export async function run() {
     if (favorites[0]?.id !== code) throw Error("snippet metadata");
     milestones.push("snippet-catalog");
 
-    button("工具与计价")!.click();
+    button("成果库")!.click();
+    await wait(() => !!button("管理文件夹"), "artifact-folder-entry");
+    button("管理文件夹")!.click();
+    await wait(() => !!button("创建文件夹"), "artifact-folder-create-editor");
+    const folderName = "空文件夹冒烟";
+    const renamedFolder = "空文件夹冒烟已改名";
+    const folderInput = () =>
+      document.querySelector<HTMLInputElement>(
+        '[role="dialog"][aria-label="管理成果文件夹"] input',
+      )!;
+    set(folderInput(), folderName);
+    await sleep(70);
+    button("创建文件夹")!.click();
+    await wait(
+      () => !document.querySelector("[role=dialog]"),
+      "artifact-folder-create-saved",
+    );
+    const categories = () => api<{ category: string }[]>("categories");
+    if (
+      !(await categories()).some((item) => item.category === folderName) ||
+      (await api<unknown[]>("artifacts", { category: folderName })).length
+    )
+      throw Error("empty artifact folder was not persisted");
+    button("工作台")!.click();
+    await sleep(120);
+    button("成果库")!.click();
+    await wait(
+      () =>
+        [...document.querySelectorAll(".filters option")].some(
+          (item) => item.textContent === folderName,
+        ),
+      "artifact-empty-folder-survives-navigation",
+    );
+    button("管理文件夹")!.click();
+    await wait(() => !!button("创建文件夹"), "artifact-folder-reopen-editor");
+    const folderSelect = document.querySelector<HTMLSelectElement>(
+      'select[aria-label="管理成果文件夹"]',
+    )!;
+    folderSelect.value = folderName;
+    folderSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    await wait(
+      () => !!button("保存名称") && folderInput().value === folderName,
+      "artifact-folder-rename-editor",
+    );
+    set(folderInput(), renamedFolder);
+    await sleep(70);
+    button("保存名称")!.click();
+    await wait(
+      () => !document.querySelector("[role=dialog]"),
+      "artifact-folder-rename-saved",
+    );
+    const renamedCategories = await categories();
+    if (
+      renamedCategories.some((item) => item.category === folderName) ||
+      !renamedCategories.some((item) => item.category === renamedFolder)
+    )
+      throw Error("artifact folder rename did not persist");
+    await api("artifactFolder", { action: "delete", previous: renamedFolder });
+    if ((await categories()).some((item) => item.category === renamedFolder))
+      throw Error("artifact folder cleanup failed");
+    document
+      .querySelector<HTMLButtonElement>(
+        '.appFeedbackToast [aria-label="关闭提示"]',
+      )
+      ?.click();
+    milestones.push("artifact-empty-folder-lifecycle");
+
+    usageButton().click();
+    await wait(
+      () =>
+        usageIdle() &&
+        !!usageCard()?.querySelector('[aria-label="API 限流"]') &&
+        !!usageCard()?.querySelector('[aria-label="本机本月用量"]'),
+      "usage-api-overview",
+    );
+    if (
+      usageButton().dataset.kind !== "rate" ||
+      usageButton().dataset.remaining !== "92.5" ||
+      usageCard()!.querySelector('[aria-label="套餐额度"]') ||
+      !usageCard()!.textContent?.includes("API 预估费用")
+    )
+      throw Error("API usage confused rate limits with subscription quota");
+    button("管理用量")!.click();
+    await wait(
+      () =>
+        !!document.querySelector(".usageChart") &&
+        document.querySelectorAll(".usagePoint").length ===
+          new Date().getDate(),
+      "usage-sidebar-daily-trend",
+    );
+    if (document.body.scrollWidth > innerWidth)
+      throw Error("usage trend layout overflow");
+    document
+      .querySelector<HTMLButtonElement>('[role="dialog"] [title="关闭"]')!
+      .click();
+    await wait(
+      () => !document.querySelector("[role=dialog]"),
+      "usage-trend-close",
+    );
+
+    button("设置")!.click();
     await wait(() => !!button("模型计价"), "settings-hub");
     for (const label of [
       "用量与预算",
@@ -643,6 +1606,81 @@ export async function run() {
       button(label)!.click();
       await sleep(150);
       const panel = document.querySelector(".dialog")!;
+      if (label === "网络代理") {
+        const chooseProbe = async (value: string) => {
+          const selector = document.querySelector<HTMLSelectElement>(
+            '.panel > select:not([aria-label="代理方式"])',
+          )!;
+          selector.value = value;
+          selector.dispatchEvent(new Event("change", { bubbles: true }));
+          await sleep(80);
+        };
+        await chooseProbe(member.id);
+        if (
+          !document.querySelector('[data-proxy-route="codex"]') ||
+          button("测试网络可达性")
+        )
+          throw Error("member connection treated as API network");
+        button("检查 ChatGPT 授权")!.click();
+        await wait(
+          () =>
+            document
+              .querySelector("[role=status]")
+              ?.textContent?.includes("授权账号与模型目录可读取") === true,
+          "proxy-member-authorization-only",
+        );
+        if (
+          !document
+            .querySelector("[role=status]")
+            ?.textContent?.includes("尚未验证生成服务")
+        )
+          throw Error("member check overclaimed network status");
+        const clientProfile = (await api<Meta>("overview")).profiles.find(
+          (profile) => profile.protocol === "acp",
+        )!;
+        await chooseProbe(clientProfile.id);
+        if (
+          !document.querySelector('[data-proxy-route="client"]') ||
+          button("测试网络可达性") ||
+          button("检查 ChatGPT 授权")
+        )
+          throw Error("client connection treated as API network");
+        await chooseProbe(router.id);
+        if (!button("测试网络可达性") || button("检查 ChatGPT 授权"))
+          throw Error("gateway account lost API network check");
+        await chooseProbe(p.id);
+        if (document.querySelector("[role=status]"))
+          throw Error("old connection result remained");
+        button("测试网络可达性")!.click();
+        await wait(
+          () =>
+            document
+              .querySelector("[role=status]")
+              ?.textContent?.includes("HTTP 421") === true,
+          "proxy-421-explained",
+        );
+        const probeResult =
+          document.querySelector("[role=status]")?.textContent || "";
+        if (
+          !probeResult.includes(p.url) ||
+          !probeResult.includes("未验证模型授权或生成")
+        )
+          throw Error("proxy diagnostic missing actual target or limitations");
+        const mode = document.querySelector<HTMLSelectElement>(
+          '[aria-label="代理方式"]',
+        )!;
+        mode.value = "direct";
+        mode.dispatchEvent(new Event("change", { bubbles: true }));
+        const carryProvider = document.querySelector<HTMLSelectElement>(
+          '.controlEmbedded .panel > select:not([aria-label="代理方式"])',
+        )!;
+        carryProvider.value = router.id;
+        carryProvider.dispatchEvent(new Event("change", { bubbles: true }));
+        await sleep(70);
+        if (document.querySelector("[role=status]"))
+          throw Error("old proxy configuration result remained");
+        milestones.push("proxy-routes-and-stale-result-clear");
+      }
       if (label === "余额与会员") {
         const quotas = await api<{ windows: { used: number }[] }>("limits", {
           id: p.id,
@@ -650,6 +1688,23 @@ export async function run() {
         if (quotas?.windows[0]?.used !== 7.5)
           throw Error("missing API headers");
         milestones.push("limits");
+        if (
+          button("粘贴额度") ||
+          document
+            .querySelector(".controlEmbedded")
+            ?.textContent?.includes("ChatGPT 官网用量")
+        )
+          throw Error("gateway API should not show ChatGPT account controls");
+        const accountSelector = document.querySelector<HTMLSelectElement>(
+          ".controlEmbedded .panel > select",
+        )!;
+        if (accountSelector.value !== router.id)
+          throw Error("settings navigation reset the selected connection");
+        accountSelector.value = member.id;
+        accountSelector.dispatchEvent(new Event("change", { bubbles: true }));
+        await wait(() => !!button("粘贴额度"), "account-provider-scoped");
+        if (document.querySelector('[aria-label="余额路径"]'))
+          throw Error("membership should not show API balance fields");
         button("粘贴额度")!.click();
         await wait(
           () => !!document.querySelector('[aria-label="官网额度文字"]'),
@@ -659,7 +1714,7 @@ export async function run() {
           document.querySelector<HTMLTextAreaElement>(
             '[aria-label="官网额度文字"]',
           )!,
-          "当前套餐\nChatGPT Plus\n每月 $20\n每周限额 剩余 92%\n可重置次数 0 次",
+          "test@example.invalid\n当前套餐\nChatGPT Plus\n每月 $20\n每周限额 剩余 92%\n可重置次数 0 次",
         );
         await sleep(70);
         button("识别额度")!.click();
@@ -706,6 +1761,21 @@ export async function run() {
           throw Error("password guard");
         box.remove();
         milestones.push("usage-webview");
+        await settingsPage("network");
+        await wait(
+          () =>
+            document.querySelector<HTMLSelectElement>(
+              '.controlEmbedded .panel > select:not([aria-label="代理方式"])',
+            )?.value === member.id,
+          "settings-connection-retained",
+        );
+        if (
+          document.querySelector<HTMLSelectElement>('[aria-label="代理方式"]')
+            ?.value !== "direct"
+        )
+          throw Error(
+            "settings navigation discarded the unsaved network preference",
+          );
       }
       if (!panel || panel.scrollWidth > panel.clientWidth + 4)
         throw Error(
@@ -717,6 +1787,31 @@ export async function run() {
             panel.scrollWidth,
         );
     }
+    await settingsPage("models");
+    const memberEntry = [
+      ...document.querySelectorAll<HTMLButtonElement>(".settings aside button"),
+    ].find(
+      (entry) =>
+        entry.textContent?.includes(member.name) &&
+        entry.textContent?.includes(member.model),
+    );
+    if (!memberEntry) throw Error("member connection entry missing");
+    memberEntry.click();
+    await wait(
+      () =>
+        document
+          .querySelector(".settings aside button.active")
+          ?.textContent?.includes(member.name) === true,
+      "settings-select-managed-account",
+    );
+    centerButton("余额与会员")!.click();
+    await wait(
+      () =>
+        document.querySelector<HTMLSelectElement>(
+          ".controlEmbedded .panel > select",
+        )?.value === member.id && !!button("粘贴额度"),
+      "settings-manage-target-account",
+    );
     (document.querySelector('[title="关闭"]') as HTMLButtonElement).click();
     await sleep(150);
     if (document.querySelector("[role=alert]"))
@@ -853,8 +1948,105 @@ export async function run() {
     await sleep(180);
     button("新建计划")!.click();
     await wait(() => !!button("保存并启用"), "schedule-editor");
-    (document.querySelector('[title="关闭"]') as HTMLButtonElement).click();
-    await sleep(120);
+    const planField = (label: string) =>
+      [...document.querySelectorAll("[role=dialog] form label")]
+        .find(
+          (node) =>
+            [...node.childNodes]
+              .filter((child) => child.nodeType === Node.TEXT_NODE)
+              .map((child) => child.textContent?.trim())
+              .join("") === label,
+        )!
+        .querySelector<
+          HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement
+        >("input, textarea, select")!;
+    const planToggle = () => planField("启用定时运行") as HTMLInputElement;
+    const pausedPlanName = "暂停保存冒烟";
+    const planCard = () =>
+      [...document.querySelectorAll<HTMLButtonElement>(".page .taskbody")].find(
+        (node) => node.querySelector("b")?.textContent === pausedPlanName,
+      );
+    if (!planToggle().checked)
+      throw Error("new plan should initially be enabled");
+    set(planField("任务名称") as HTMLInputElement, pausedPlanName);
+    await sleep(70);
+    set(planField("任务要求") as HTMLTextAreaElement, "暂停期间不要执行");
+    await sleep(70);
+    const planProfile = planField("模型连接") as HTMLSelectElement;
+    planProfile.value = p.id;
+    planProfile.dispatchEvent(new Event("change", { bubbles: true }));
+    await sleep(70);
+    const earlier = new Date(Date.now() - 3600000);
+    const earlierLocal = new Date(
+      +earlier - earlier.getTimezoneOffset() * 60000,
+    )
+      .toISOString()
+      .slice(0, 16);
+    const earlierAt = +new Date(earlierLocal);
+    set(planField("首次执行") as HTMLInputElement, earlierLocal);
+    await sleep(70);
+    planToggle().click();
+    await wait(
+      () => !planToggle().checked && !!button("保存为暂停"),
+      "schedule-disable-in-editor",
+    );
+    button("保存为暂停")!.click();
+    await wait(
+      () => !document.querySelector("[role=dialog]") && !!planCard(),
+      "schedule-create-paused",
+    );
+    const pausedPlan = (await api<Meta>("overview")).jobs.find(
+      (j) => j.name === pausedPlanName,
+    )!;
+    if (!pausedPlan || pausedPlan.enabled || pausedPlan.at !== earlierAt)
+      throw Error("paused plan did not preserve its time and state");
+    planCard()!.click();
+    await wait(
+      () => !!button("保存为暂停") && !planToggle().checked,
+      "schedule-paused-editor-restores-state",
+    );
+    set(planField("任务要求") as HTMLTextAreaElement, "编辑后仍保持暂停");
+    await sleep(70);
+    button("保存为暂停")!.click();
+    await wait(
+      () =>
+        !document.querySelector("[role=dialog]") &&
+        !!planCard()?.textContent?.includes("编辑后仍保持暂停"),
+      "schedule-edit-keeps-paused",
+    );
+    const savedPlan = (await api<Meta>("overview")).jobs.find(
+      (j) => j.id === pausedPlan.id,
+    )!;
+    if (
+      savedPlan.enabled ||
+      savedPlan.at !== earlierAt ||
+      savedPlan.prompt !== "编辑后仍保持暂停"
+    )
+      throw Error("editing a paused plan changed its execution state");
+    planCard()!.click();
+    await wait(() => !!button("保存为暂停"), "schedule-reopen-for-enable");
+    planToggle().click();
+    await wait(
+      () => planToggle().checked && !!button("保存并启用"),
+      "schedule-enable-in-editor",
+    );
+    button("保存并启用")!.click();
+    await wait(
+      () =>
+        !document.querySelector("[role=dialog]") &&
+        !!planCard()?.textContent?.includes("已启用"),
+      "schedule-save-enabled",
+    );
+    const enabledPlan = (await api<Meta>("overview")).jobs.find(
+      (j) => j.id === pausedPlan.id,
+    )!;
+    if (
+      !enabledPlan.enabled ||
+      enabledPlan.at <= Date.now() ||
+      (await api<unknown[]>("runs", { id: pausedPlan.id })).length
+    )
+      throw Error("enabled recurring plan replayed an elapsed occurrence");
+    await api("deleteJob", { id: pausedPlan.id });
     button("工作台")!.click();
     await sleep(180);
     const sidebar = (name: string) =>
@@ -916,7 +2108,7 @@ export async function run() {
         document.querySelector<HTMLTextAreaElement>("#prompt")?.value ===
           command &&
         !!document
-          .querySelector('[role="alert"]')
+          .querySelector(".appFeedbackToast")
           ?.textContent?.includes("草稿已保留"),
       "schedule-keeps-attachments",
     );
@@ -966,6 +2158,6 @@ export async function run() {
     await report("error " + String(e));
     await sleep(750);
   } finally {
-    await api("testExit");
+    if (!previewReady) await api("testExit");
   }
 }

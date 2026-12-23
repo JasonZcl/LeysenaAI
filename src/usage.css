@@ -1,0 +1,32 @@
+.usageChart .usagePoint {
+  position: relative;
+  min-width: 42px;
+  padding-top: 4px;
+}
+.usageChart .usageTrack {
+  display: flex;
+  align-items: flex-end;
+  height: 90px;
+  border-bottom: 1px solid var(--line);
+}
+.usageChart .usageTrack i {
+  width: 100%;
+  min-height: 0;
+}
+.usageChart .incomplete i {
+  background: repeating-linear-gradient(
+    135deg,
+    var(--purple) 0 5px,
+    var(--active) 5px 9px
+  );
+}
+.usageChart .usageTrack span {
+  width: 100%;
+  color: var(--muted);
+  font-size: 12px;
+}
+.usageChart .usagePoint:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 5px;
+}

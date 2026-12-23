@@ -8,7 +8,7 @@ import {
 } from "./actions";
 import { track } from "./activity";
 import { useEffect, useState, useRef } from "react";
-import { confirm } from "@tauri-apps/plugin-dialog";
+import { confirm } from "./dialogs";
 import { diffLines } from "diff";
 import {
   api,
@@ -826,8 +826,8 @@ export function ToolSelect({
   onChange: (s: string) => void;
 }) {
   return (
-    <label className="pick" title="工具">
-      <Globe />
+    <label className="pick composeSelect" title="工具">
+      <Globe aria-hidden="true" />
       <select
         aria-label="工具"
         value={value}
@@ -843,7 +843,7 @@ export function ToolSelect({
           ))}
         <option value="settings">工具与计价…</option>
       </select>
-      <ChevronDown />
+      <ChevronDown aria-hidden="true" />
     </label>
   );
 }

@@ -130,6 +130,17 @@ impl SignIn {
 // Account diagnostics use the same login directory and email check as member chat.
 // No prompts, API calls, or account changes are needed to verify a connection.
 pub async fn check_member(path: &Path, key: &str) -> Result<Value> {
+    let result = model_choices(path, key).await?;
+    let models: Vec<_> = result["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| text(m, "model"))
+        .collect();
+    Ok(json!({"email":result["email"],"models":models}))
+}
+
+pub async fn model_choices(path: &Path, key: &str) -> Result<Value> {
     let (expected, home) = {
         let db = connect(path)?;
         let billing = pref(&db, "billing")?;
@@ -158,7 +169,7 @@ pub async fn check_member(path: &Path, key: &str) -> Result<Value> {
         if text(&user, "email") != expected {
             return Err("当前 ChatGPT 账号与绑定账号不符，请在余额与会员中核对".into());
         }
-        let models = session.models().await?;
+        let models = session.model_choices().await?;
         if models.is_empty() {
             return Err("账号已登录，但未找到可用的会员模型".into());
         }

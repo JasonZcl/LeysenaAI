@@ -427,15 +427,15 @@ fn expired_recurring_plans_resume_and_locked_plans_do_not() {
 #[test]
 fn preserved_options_and_code_report_versions() {
     let p = model::Profile {
-        model: "demo".into(),
+        model: "gpt-6.3-astra".into(),
         protocol: "responses".into(),
         url: "https://api.openai.com/v1".into(),
         key: String::new(),
-        options: json!({"reasoningEffort":"high","serviceTier":"priority"}),
+        options: json!({"reasoningEffort":"high","serviceTier":"fast"}),
     };
     let (_, payload) = p.payload(&[], "");
     assert_eq!(payload["reasoning"]["effort"], "high");
-    assert_eq!(payload["service_tier"], "priority");
+    assert_eq!(payload["service_tier"], "fast");
     let mut db = Connection::open_in_memory().unwrap();
     setup(&db).unwrap();
     db.execute_batch("INSERT INTO chats(id) VALUES('chat'); INSERT INTO messages(id,chat,user,state,created) VALUES(1,'chat',0,'done',1);").unwrap();
@@ -598,6 +598,126 @@ fn mixed_resume_skips_elapsed_once_without_replaying_old_runs() {
     assert!(jobs["jobs"][1]["at"].as_i64().unwrap() > now());
     assert_eq!(query(&mut db, &json!({"op":"runs"})).unwrap(), json!([]));
 }
+#[test]
+fn saving_paused_plans_preserves_state_and_elapsed_dates() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch("INSERT INTO profiles VALUES('p','local','chat','http://localhost','llm',0);")
+        .unwrap();
+    let past = now() - 7200000;
+    let mut plan = json!({"op":"job","id":"paused","name":"暂停简报","profile":"p",
+        "prompt":"整理","repeat":"once","at":past,"enabled":0});
+    query(&mut db, &plan).unwrap();
+    let stored = list(&db, "SELECT enabled,at FROM jobs WHERE id='paused'", []).unwrap();
+    assert_eq!(stored[0], json!({"enabled":0,"at":past}));
+    assert_eq!(
+        list(
+            &db,
+            "SELECT id FROM jobs WHERE enabled=1 AND at<=?",
+            [now()]
+        )
+        .unwrap(),
+        json!([])
+    );
+
+    // Editing a paused plan, including older callers omitting this field, cannot enable it.
+    plan["editing"] = true.into();
+    plan["name"] = "修改后的暂停简报".into();
+    plan.as_object_mut().unwrap().remove("enabled");
+    query(&mut db, &plan).unwrap();
+    let stored = list(
+        &db,
+        "SELECT name,enabled,at FROM jobs WHERE id='paused'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        stored[0],
+        json!({"name":"修改后的暂停简报","enabled":0,"at":past})
+    );
+
+    // Turning off an enabled plan through the editor is also persisted.
+    plan["at"] = (now() + 3600000).into();
+    plan["enabled"] = 1.into();
+    query(&mut db, &plan).unwrap();
+    plan["enabled"] = false.into();
+    query(&mut db, &plan).unwrap();
+    assert_eq!(
+        list(&db, "SELECT enabled FROM jobs WHERE id='paused'", []).unwrap()[0]["enabled"],
+        0
+    );
+}
+
+#[test]
+fn enabling_saved_plans_advances_cycles_without_running_elapsed_once() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch("INSERT INTO profiles VALUES('p','local','chat','http://localhost','llm',0);")
+        .unwrap();
+    let current = now();
+    let past = current - 86400000 * 14 - 120000;
+    for repeat in ["once", "daily", "weekdays", "weekly", "interval"] {
+        let mut plan = json!({"op":"job","id":repeat,"name":repeat,"profile":"p",
+            "prompt":"整理","repeat":repeat,"at":past,"minutes":5,"enabled":0});
+        query(&mut db, &plan).unwrap();
+        plan["editing"] = true.into();
+        plan["enabled"] = 1.into();
+        if repeat == "once" {
+            plan["name"] = "不可保存的修改".into();
+            assert!(query(&mut db, &plan).is_err());
+            assert_eq!(
+                list(&db, "SELECT name,enabled,at FROM jobs WHERE id=?", [repeat]).unwrap()[0],
+                json!({"name":"once","enabled":0,"at":past})
+            );
+            continue;
+        }
+        query(&mut db, &plan).unwrap();
+        let expected = if repeat == "interval" {
+            crate::runner::interval(past, current, 5)
+        } else {
+            crate::runner::next(past, repeat, current)
+        }
+        .unwrap();
+        let stored = list(&db, "SELECT enabled,at FROM jobs WHERE id=?", [repeat]).unwrap();
+        assert_eq!(stored[0], json!({"enabled":1,"at":expected}));
+        assert!(expected > now());
+    }
+    assert_eq!(list(&db, "SELECT id FROM runs", []).unwrap(), json!([]));
+}
+
+#[test]
+fn paused_plan_saves_still_validate_schedule_and_references() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch("INSERT INTO profiles VALUES('p','local','chat','http://localhost','llm',0);")
+        .unwrap();
+    let base = json!({"op":"job","id":"invalid","name":"暂停简报","profile":"p",
+        "prompt":"整理","repeat":"interval","at":now()-60000,"minutes":5,"enabled":0});
+    for (key, invalid) in [
+        ("at", json!(0)),
+        ("at", json!(i64::MAX)),
+        ("enabled", json!(2)),
+        ("enabled", json!("false")),
+        ("minutes", json!(0)),
+        ("repeat", json!("unknown")),
+        ("docs", json!(["deleted"])),
+    ] {
+        let mut plan = base.clone();
+        plan[key] = invalid;
+        assert!(query(&mut db, &plan).is_err(), "accepted invalid {key}");
+        assert_eq!(list(&db, "SELECT id FROM jobs", []).unwrap(), json!([]));
+    }
+    let mut future = base;
+    future["enabled"] = true.into();
+    future["repeat"] = "once".into();
+    future["at"] = (now() + 3600000).into();
+    query(&mut db, &future).unwrap();
+    assert_eq!(
+        list(&db, "SELECT enabled,at FROM jobs", []).unwrap()[0],
+        json!({"enabled":1,"at":future["at"]})
+    );
+}
+
 #[test]
 fn removing_connection_invalidates_old_chat_selection() {
     let mut db = Connection::open_in_memory().unwrap();

@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { confirm } from "@tauri-apps/plugin-dialog";
+import { confirm } from "./dialogs";
 import {
   api,
   when,
@@ -291,6 +291,11 @@ export function Runs({
                   if (
                     !(await confirm(
                       "移除这次运行记录？计划、对话和成果会保留。",
+                      {
+                        title: "移除运行记录",
+                        confirmLabel: "移除记录",
+                        tone: "danger",
+                      },
                     ))
                   )
                     return;
@@ -374,6 +379,119 @@ export function PlanBatch({
     </div>
   );
 }
+export const unfiledCategory = "\u0000";
+
+export function ArtifactFolders({
+  categories,
+  current,
+  changed,
+  close,
+  info,
+}: {
+  categories: string[];
+  current: string;
+  changed: (previous: string, next: string) => void;
+  close: () => void;
+  info: (s: string) => void;
+}) {
+  const initial = categories.includes(current) ? current : "";
+  const [selected, select] = useState(initial),
+    [name, setName] = useState(initial),
+    [busy, wait] = useState(false);
+  async function save(remove = false) {
+    wait(true);
+    try {
+      if (
+        remove &&
+        !(await confirm(
+          `删除文件夹「${selected}」？其中的成果和代码片段（包括回收站内的项目）会移回未分类。成果内容和历史版本会保留。`,
+          { title: "删除文件夹", confirmLabel: "删除文件夹", tone: "danger" },
+        ))
+      )
+        return;
+      await api("artifactFolder", {
+        action: remove ? "delete" : selected ? "rename" : "create",
+        previous: selected,
+        name: name.trim(),
+      });
+      changed(selected, remove ? unfiledCategory : name.trim());
+      info(
+        remove
+          ? "文件夹已删除，成果已移回未分类"
+          : selected
+            ? "文件夹已重命名"
+            : "已创建文件夹",
+      );
+      close();
+    } catch (e) {
+      info(String(e));
+    } finally {
+      wait(false);
+    }
+  }
+  return (
+    <Modal title="管理成果文件夹" close={close}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save();
+        }}
+      >
+        <label>
+          选择文件夹
+          <select
+            aria-label="管理成果文件夹"
+            value={selected}
+            disabled={busy}
+            onChange={(e) => {
+              select(e.target.value);
+              setName(e.target.value);
+            }}
+          >
+            <option value="">新建文件夹</option>
+            {categories.map((category) => (
+              <option key={category}>{category}</option>
+            ))}
+          </select>
+        </label>
+        <label>
+          {selected ? "新的文件夹名称" : "文件夹名称"}
+          <input
+            value={name}
+            maxLength={100}
+            disabled={busy}
+            onChange={(e) => setName(e.target.value)}
+            autoFocus
+          />
+        </label>
+        <p className="muted">
+          文件夹可以暂时为空。重命名会同步更新其中的成果和代码片段。
+        </p>
+        <div className="bar">
+          {selected && (
+            <button
+              type="button"
+              className="danger"
+              disabled={busy}
+              onClick={() => void save(true)}
+            >
+              删除文件夹
+            </button>
+          )}
+          <div className="grow" />
+          <button
+            type="submit"
+            className="primary"
+            disabled={busy || !name.trim()}
+          >
+            {busy ? "正在保存…" : selected ? "保存名称" : "创建文件夹"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
 export function Organize({
   rows,
   ids,
@@ -381,6 +499,7 @@ export function Organize({
   refresh,
   trash,
   info,
+  categories,
 }: {
   rows: Task[];
   ids: number[];
@@ -388,6 +507,7 @@ export function Organize({
   refresh: () => void;
   trash: boolean;
   info: (s: string) => void;
+  categories: string[];
 }) {
   const [value, set] = useState(""),
     [busy, wait] = useState(false);
@@ -434,7 +554,13 @@ export function Organize({
         value={value}
         onChange={(e) => set(e.target.value)}
         placeholder="名称或文件夹"
+        list="artifact-folder-options"
       />
+      <datalist id="artifact-folder-options">
+        {categories.map((category) => (
+          <option key={category} value={category} />
+        ))}
+      </datalist>
       <button
         disabled={!ids.length}
         onClick={() => apply({ category: value.trim() })}

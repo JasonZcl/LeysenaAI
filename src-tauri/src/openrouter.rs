@@ -34,9 +34,16 @@ fn prefix(family: &str) -> Result<&'static str> {
         _ => return Err("该服务不能通过 OpenRouter 授权".into()),
     })
 }
+#[cfg(test)]
 fn catalog(data: &Value, family: &str) -> Result<Vec<String>> {
+    Ok(catalog_entries(data, family)?
+        .iter()
+        .map(|entry| text(entry, "id").to_owned())
+        .collect())
+}
+fn catalog_entries(data: &Value, family: &str) -> Result<Vec<Value>> {
     let prefix = prefix(family)?;
-    let mut models = vec![];
+    let mut models = std::collections::BTreeMap::new();
     for row in data["data"].as_array().ok_or("无法读取 OpenRouter 目录")? {
         let model = text(row, "id");
         if model.starts_with(prefix)
@@ -46,24 +53,32 @@ fn catalog(data: &Value, family: &str) -> Result<Vec<String>> {
                 .as_array()
                 .is_none_or(|v| v.iter().any(|t| t == "text"))
         {
-            models.push(model.to_owned());
+            models
+                .entry(model.to_owned())
+                .or_insert_with(|| row.clone());
         }
     }
-    models.sort();
-    models.dedup();
     if models.is_empty() {
         return Err("此账号没有匹配的文字模型，请更换服务商或检查 OpenRouter 权限".into());
     }
-    Ok(models)
+    Ok(models.into_values().collect())
 }
 #[cfg(not(feature = "smoke"))]
 pub async fn models(c: &Client, key: &str, family: &str) -> Result<Vec<String>> {
+    Ok(model_entries(c, key, family)
+        .await?
+        .iter()
+        .map(|entry| text(entry, "id").to_owned())
+        .collect())
+}
+#[cfg(not(feature = "smoke"))]
+pub async fn model_entries(c: &Client, key: &str, family: &str) -> Result<Vec<Value>> {
     if key.is_empty() {
         return Err("OpenRouter 授权已失效，请重新登录".into());
     }
     let data =
         crate::network::json_req(c.get(format!("{BASE}/models/user")).bearer_auth(key)).await?;
-    catalog(&data, family)
+    catalog_entries(&data, family)
 }
 #[cfg(any(test, not(feature = "smoke")))]
 fn challenge(verifier: &str) -> String {
@@ -183,12 +198,20 @@ pub async fn login(c: &Client, family: &str) -> Result<(String, Vec<String>)> {
 }
 
 #[cfg(feature = "smoke")]
-pub async fn models(_: &Client, key: &str, family: &str) -> Result<Vec<String>> {
+pub async fn models(c: &Client, key: &str, family: &str) -> Result<Vec<String>> {
+    Ok(model_entries(c, key, family)
+        .await?
+        .iter()
+        .map(|entry| text(entry, "id").to_owned())
+        .collect())
+}
+#[cfg(feature = "smoke")]
+pub async fn model_entries(_: &Client, key: &str, family: &str) -> Result<Vec<Value>> {
     if key != "mock-router-grant" {
         return Err("mock session missing".into());
     }
-    catalog(
-        &json!({"data":[{"id":"deepseek/mock"},{"id":"anthropic/claude-test"},{"id":"google/gemini-test"},{"id":"moonshotai/kimi-test"},{"id":"qwen/one"}]}),
+    catalog_entries(
+        &json!({"data":[{"id":"deepseek/mock","supported_parameters":["reasoning"]},{"id":"anthropic/claude-test","supported_parameters":["reasoning"]},{"id":"google/gemini-test","supported_parameters":["reasoning"]},{"id":"moonshotai/kimi-test"},{"id":"qwen/one"}]}),
         family,
     )
 }
@@ -259,5 +282,17 @@ mod tests {
         assert_eq!(catalog(&data, "gemini").unwrap(), ["google/gemini-a"]);
         assert!(catalog(&data, "unknown").is_err());
         assert!(catalog(&data, "claude").is_err());
+    }
+    #[test]
+    fn account_catalog_preserves_declared_parameters() {
+        let data = json!({"data":[
+            {"id":"anthropic/claude-test","name":"Claude Test","supported_parameters":["reasoning"],"architecture":{"output_modalities":["text"]}},
+            {"id":"google/gemini-test","supported_parameters":["temperature"]}
+        ]});
+        let models = catalog_entries(&data, "claude").unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "anthropic/claude-test");
+        assert_eq!(models[0]["name"], "Claude Test");
+        assert_eq!(models[0]["supported_parameters"], json!(["reasoning"]));
     }
 }

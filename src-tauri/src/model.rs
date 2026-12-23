@@ -36,18 +36,32 @@ pub fn valid_url(input: &str) -> Result<String> {
 pub fn valid_model(s: &str) -> bool {
     !s.is_empty() && s.len() <= 200 && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
+pub fn valid_option(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 80
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+pub fn selection(a: &V) -> Result<V> {
+    let model = text(a, "model");
+    if !valid_model(model) {
+        return Err("请检查模型 ID".into());
+    }
+    let mut out = json!({"model":model});
+    for key in ["reasoningEffort", "serviceTier"] {
+        match a.get(key) {
+            None | Some(V::Null) => (),
+            Some(V::String(value)) if value.is_empty() => (),
+            Some(V::String(value)) if valid_option(value) => out[key] = value.clone().into(),
+            _ => return Err("模型思考强度或速度选项无效".into()),
+        }
+    }
+    Ok(out)
+}
 pub fn options(a: &V, local: bool) -> V {
     let mut out = json!({});
-    for (key, valid) in [
-        ("serviceTier", &["default", "priority", "auto", "flex"][..]),
-        (
-            "reasoningEffort",
-            &[
-                "enabled", "disabled", "low", "medium", "high", "xhigh", "max",
-            ][..],
-        ),
-    ] {
-        if valid.contains(&text(a, key)) {
+    for key in ["serviceTier", "reasoningEffort"] {
+        if valid_option(text(a, key)) {
             out[key] = a[key].clone();
         }
     }
@@ -313,49 +327,26 @@ impl Profile {
             if !valid_model(model) {
                 return Err("模型 ID 无效".into());
             }
+            if model != self.model {
+                for key in ["reasoningEffort", "serviceTier"] {
+                    self.options[key] = V::Null;
+                }
+            }
             self.model = model.to_string();
         }
         if selection.is_object() {
+            let selected = crate::model::selection(
+                &json!({"model":self.model,"serviceTier":selection["serviceTier"],"reasoningEffort":selection["reasoningEffort"]}),
+            )?;
             for k in ["serviceTier", "reasoningEffort"] {
-                self.options[k] = selection[k].clone();
+                self.options[k] = selected[k].clone();
             }
         }
         Ok(())
     }
     pub fn payload(&self, history: &[V], sys: &str) -> (String, V) {
         let (path, mut body) = self.base_payload(history, sys);
-        if !matches!(self.protocol.as_str(), "responses" | "chat") {
-            return (path, body);
-        }
-        let opts = &self.options;
-        let effort = text(opts, "reasoningEffort");
-        let u = Url::parse(&self.url).ok();
-        let host = u.as_ref().and_then(|s| s.host_str()).unwrap_or("");
-        if !text(opts, "serviceTier").is_empty() {
-            body["service_tier"] = opts["serviceTier"].clone();
-        }
-        if !effort.is_empty() {
-            match host {
-                "dashscope.aliyuncs.com" | "api.siliconflow.cn" | "api.siliconflow.com" => {
-                    body["enable_thinking"] = (effort == "enabled").into()
-                }
-                "open.bigmodel.cn"
-                | "api.z.ai"
-                | "tokenhub.tencentmaas.com"
-                | "ark.cn-beijing.volces.com" => body["thinking"] = json!({"type":effort}),
-                _ if self.protocol == "responses" || host == "openrouter.ai" => {
-                    body["reasoning"] = json!({"effort":if effort=="disabled"{"none"}else{effort}})
-                }
-                "api.deepseek.com" => {
-                    body["thinking"] =
-                        json!({"type":if effort=="disabled"{"disabled"}else{"enabled"}});
-                    if !matches!(effort, "enabled" | "disabled") {
-                        body["reasoning_effort"] = effort.into();
-                    }
-                }
-                _ => body["reasoning_effort"] = effort.into(),
-            }
-        }
+        crate::capabilities::apply(self, &mut body);
         (path, body)
     }
     fn base_payload(&self, history: &[V], sys: &str) -> (String, V) {
@@ -421,6 +412,7 @@ impl Profile {
         if self.protocol == "acp" {
             return Err("官方客户端连接不支持 API 请求".into());
         }
+        crate::capabilities::validate(self)?;
         let (path, mut payload) = self.payload(history, sys);
         if self.protocol == "chat"
             && (self.url == "https://api.openai.com/v1"
@@ -630,6 +622,37 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selecting_a_model_clears_previous_chat_options() {
+        let mut profile = Profile {
+            model: "old".into(),
+            protocol: "responses".into(),
+            url: "https://api.openai.com/v1".into(),
+            key: String::new(),
+            options: json!({"reasoningEffort":"high","serviceTier":"fast","requestStreamUsage":true}),
+        };
+        let selected =
+            selection(&json!({"model":"new","reasoningEffort":"","serviceTier":null})).unwrap();
+        profile.select(text(&selected, "model"), &selected).unwrap();
+        assert_eq!(profile.model, "new");
+        assert!(profile.options["reasoningEffort"].is_null());
+        assert!(profile.options["serviceTier"].is_null());
+        assert_eq!(profile.options["requestStreamUsage"], true);
+        assert!(selection(&json!({"model":"new","serviceTier":{"id":"fast"}})).is_err());
+        assert_eq!(
+            options(
+                &json!({"reasoningEffort":"ultra","serviceTier":"fast"}),
+                false
+            ),
+            json!({"reasoningEffort":"ultra","serviceTier":"fast"})
+        );
+        profile.options["reasoningEffort"] = "high".into();
+        profile.options["serviceTier"] = "fast".into();
+        profile.select("another-model", &V::Null).unwrap();
+        assert!(profile.options["reasoningEffort"].is_null());
+        assert!(profile.options["serviceTier"].is_null());
+        assert_eq!(profile.options["requestStreamUsage"], true);
+    }
     #[test]
     fn url_policy() {
         assert!(valid_url("http://localhost:11434/v1/").is_ok());

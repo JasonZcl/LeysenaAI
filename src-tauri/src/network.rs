@@ -16,6 +16,54 @@ use tauri::{AppHandle, Manager};
 pub fn client(settings: &V, pass: &str, endpoint: &str) -> Result<Client> {
     builder(settings, pass, endpoint)?.build().map_err(err)
 }
+fn proxy_probe_message(status: u16) -> String {
+    let detail = match status {
+        200..=299 => "该地址已响应探测。",
+        300..=399 => "服务要求跳转；测试未跟随跳转，请核对服务地址。",
+        401 => "该地址要求鉴权；此次探测不携带 API 密钥，不能据此判断密钥是否有效。",
+        403 => "服务拒绝访问，请核对网络出口及服务限制。",
+        404 => "该地址没有此资源，请核对服务地址；这不等于模型接口不可用。",
+        405 => "该地址不接受 HEAD 探测；这不等于模型接口不可用。",
+        407 => "代理要求认证，请核对代理用户名和密码。",
+        421 => "请求路由不匹配，请核对代理、网络出口及服务地址；本次探测未成功。",
+        429 => "服务限制了请求频率或额度，请稍后再试；本次探测无法区分具体原因。",
+        500..=599 => "服务端或网关返回错误，请稍后再试或核对网络出口。",
+        _ => "服务没有接受此次探测，请核对服务地址及网络设置。",
+    };
+    format!("HTTP {status}：{detail} 此结果仅表示收到 HTTP 响应，未验证模型授权或生成。")
+}
+
+// Probe the configured address itself without model credentials or redirects.
+// A response to HEAD is a network diagnostic, never proof that generation works.
+async fn proxy_probe(settings: &V, pass: &str, endpoint: &str) -> Result<V> {
+    let endpoint = model::valid_url(endpoint)?;
+    #[cfg(feature = "smoke")]
+    if !matches!(
+        Url::parse(&endpoint).map_err(err)?.host_str(),
+        Some("localhost" | "127.0.0.1" | "[::1]")
+    ) {
+        return Err("桌面自测只允许探测本机模拟服务".into());
+    }
+    let response = client(settings, pass, &endpoint)?
+        .head(&endpoint)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                "连接测试超时，请核对网络和代理设置"
+            } else if error.is_connect() {
+                "无法建立连接，请核对服务地址、代理及网络出口"
+            } else {
+                "网络请求失败，请核对代理和连接设置"
+            }
+        })?;
+    let status = response.status().as_u16();
+    Ok(
+        json!({"status":status,"endpoint":endpoint,"method":"HEAD","message":proxy_probe_message(status)}),
+    )
+}
+
 fn builder(settings: &V, pass: &str, endpoint: &str) -> Result<reqwest::ClientBuilder> {
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(18))
@@ -224,6 +272,136 @@ pub fn auth(p: &Profile, mut req: RequestBuilder) -> RequestBuilder {
         _ => req.bearer_auth(&p.key),
     }
 }
+#[cfg(feature = "smoke")]
+fn smoke_read_client(endpoint: &str) -> Result<Client> {
+    let url = Url::parse(endpoint).map_err(err)?;
+    let host = url.host_str().unwrap_or_default();
+    let loopback = host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !matches!(url.scheme(), "http" | "https") || !loopback {
+        return Err("桌面自测的目录与用量查询仅允许本机模拟服务".into());
+    }
+    Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(err)
+}
+// Keep model capability metadata for chat settings. Pagination tokens are only
+// applied to the original catalog URL, never to a URL returned by the server.
+pub async fn catalog_entries(p: &Profile, c: &Client) -> Result<Vec<V>> {
+    #[cfg(feature = "smoke")]
+    let c = {
+        let _configured_client = c;
+        smoke_read_client(&p.url)?
+    };
+    let base = &p.url;
+    let mut paths = vec![format!("{base}/models")];
+    if !base.ends_with("/v1") {
+        paths.push(format!("{base}/v1/models"));
+    } else if let Some(root) = base.strip_suffix("/v1") {
+        paths.push(format!("{root}/models"));
+    }
+    let mut last = "此接口没有可读取的模型列表".to_string();
+    for path in paths {
+        let origin = Url::parse(&path).map_err(err)?;
+        let mut next = origin.clone();
+        let mut seen = std::collections::HashSet::new();
+        let mut entries = std::collections::BTreeMap::new();
+        for _ in 0..10 {
+            let page = match json_req(auth(p, c.get(next.clone()))).await {
+                Ok(page) => page,
+                Err(e) => {
+                    last = e;
+                    break;
+                }
+            };
+            for entry in catalog_page(base, &page) {
+                entries
+                    .entry(text(&entry, "id").to_lowercase())
+                    .or_insert(entry);
+                if entries.len() >= 10000 {
+                    break;
+                }
+            }
+            if entries.len() >= 10000 {
+                break;
+            }
+            let Some((parameter, token)) = catalog_cursor(p, &page) else {
+                break;
+            };
+            if token.len() > 4096
+                || token.chars().any(char::is_control)
+                || !seen.insert((parameter, token.to_owned()))
+            {
+                break;
+            }
+            next = origin.clone();
+            next.query_pairs_mut().append_pair(parameter, token);
+        }
+        if !entries.is_empty() {
+            return Ok(entries.into_values().collect());
+        }
+    }
+    Err(last)
+}
+fn catalog_cursor<'a>(p: &Profile, page: &'a V) -> Option<(&'static str, &'a str)> {
+    if p.protocol == "gemini" && !text(page, "nextPageToken").is_empty() {
+        Some(("pageToken", text(page, "nextPageToken")))
+    } else if page["has_more"] == true && !text(page, "last_id").is_empty() {
+        Some((
+            if p.protocol == "claude" {
+                "after_id"
+            } else {
+                "after"
+            },
+            text(page, "last_id"),
+        ))
+    } else {
+        None
+    }
+}
+fn catalog_page(base: &str, page: &V) -> Vec<V> {
+    let day = chrono::Utc::now().format("%F").to_string();
+    page["data"]
+        .as_array()
+        .or(page["models"].as_array())
+        .or(page.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            if matches!(
+                text(item, "status").to_ascii_lowercase().as_str(),
+                "retired" | "deprecated" | "deleted" | "disabled" | "offline" | "unavailable"
+            ) || matches!(text(item, "lifecycle"), "retired" | "deprecated")
+                || item["active"] == false
+                || item["deprecated"] == true
+            {
+                return None;
+            }
+            let name = item["id"]
+                .as_str()
+                .or(item["name"].as_str())
+                .or(item["model"].as_str())
+                .or(item.as_str())?
+                .trim_start_matches("models/");
+            if !model::valid_model(name) || !available(base, name, &day) {
+                return None;
+            }
+            let mut entry = if item.is_object() {
+                item.clone()
+            } else {
+                json!({})
+            };
+            entry["id"] = name.into();
+            Some(entry)
+        })
+        .collect()
+}
 pub async fn json_req(req: RequestBuilder) -> Result<V> {
     json_with_limits(req, &mut None).await
 }
@@ -326,16 +504,10 @@ pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
             json!({"mode":a["mode"],"url":a["url"],"user":a["user"],"domestic":a["domestic"]});
         let pass = text(a, "password");
         let url = model::valid_url(text(a, "endpoint"))?;
-        let c = client(&cfg, pass, &url)?;
         if op == "testProxy" {
-            let r = c
-                .head(Url::parse(&url).map_err(err)?.join("/").map_err(err)?)
-                .timeout(Duration::from_secs(15))
-                .send()
-                .await
-                .map_err(|_| "无法建立连接")?;
-            return Ok(json!(r.status().as_u16()));
+            return proxy_probe(&cfg, pass, &url).await;
         }
+        client(&cfg, pass, &url)?;
         let db = store::connect(&ws.path)?;
         if !pass.is_empty() && text(&cfg, "mode") == "custom" {
             model::vault("proxy")?
@@ -426,6 +598,18 @@ pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
         (p, c)
     };
     let base = &p.url;
+    #[cfg(feature = "smoke")]
+    let c = if matches!(op, "providerPlan" | "balance") {
+        if op == "providerPlan" && base == crate::openrouter::BASE {
+            if p.key != "mock-router-grant" {
+                return Err("mock session missing".into());
+            }
+            return plan("openrouter.ai", &json!({"data":{"limit_remaining":12.5}}));
+        }
+        smoke_read_client(base)?
+    } else {
+        c
+    };
     match op {
         "testModel" | "selectSources" | "routeTools" => {
             let mut out = model::Reply::default();
@@ -495,57 +679,11 @@ pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
             Ok(json!(names))
         }
         "catalog" => {
-            let mut paths = vec![format!("{base}/models")];
-            if !base.ends_with("/v1") {
-                paths.push(format!("{base}/v1/models"))
-            } else if let Some(root) = base.strip_suffix("/v1") {
-                paths.push(format!("{root}/models"))
-            }
-            let day = chrono::Utc::now().format("%F").to_string();
-            let mut last = "此接口没有可读取的模型列表".to_string();
-            for url in paths {
-                let v = match json_req(auth(&p, c.get(url))).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        last = e;
-                        continue;
-                    }
-                };
-                let Some(raw) = v["data"]
-                    .as_array()
-                    .or(v["models"].as_array())
-                    .or(v.as_array())
-                else {
-                    continue;
-                };
-                let mut names = std::collections::BTreeMap::new();
-                for m in raw {
-                    if matches!(
-                        text(m, "status").to_ascii_lowercase().as_str(),
-                        "retired"
-                            | "deprecated"
-                            | "deleted"
-                            | "disabled"
-                            | "offline"
-                            | "unavailable"
-                    ) || m["active"] == false
-                        || m["deprecated"] == true
-                    {
-                        continue;
-                    }
-                    let Some(name) = m["id"].as_str().or(m["name"].as_str()).or(m.as_str()) else {
-                        continue;
-                    };
-                    let name = name.trim_start_matches("models/");
-                    if model::valid_model(name) && available(base, name, &day) {
-                        names.entry(name.to_lowercase()).or_insert(name);
-                    }
-                }
-                if !names.is_empty() {
-                    return Ok(json!(names.into_values().collect::<Vec<_>>()));
-                }
-            }
-            Err(last)
+            let entries = catalog_entries(&p, &c).await?;
+            Ok(json!(entries
+                .iter()
+                .map(|entry| text(entry, "id"))
+                .collect::<Vec<_>>()))
         }
         "providerPlan" => {
             let parsed = Url::parse(base).map_err(err)?;
@@ -647,6 +785,70 @@ pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn proxy_probe_preserves_endpoint_and_does_not_send_credentials() {
+        for status in [421, 401] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}/v1/custom", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut chunk = [0u8; 1024];
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    assert!(read > 0 && request.len() < 16384);
+                    request.extend_from_slice(&chunk[..read]);
+                    if request.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                stream.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                String::from_utf8(request).unwrap()
+            });
+            let result = proxy_probe(&json!({"mode":"direct"}), "unused-proxy-secret", &endpoint)
+                .await
+                .unwrap();
+            assert_eq!(result["status"], status);
+            assert_eq!(result["endpoint"], endpoint);
+            assert_eq!(result["method"], "HEAD");
+            assert!(text(&result, "message").contains("未验证模型授权或生成"));
+            if status == 421 {
+                assert!(text(&result, "message").contains("请求路由不匹配"));
+            }
+            let request = server.await.unwrap().to_ascii_lowercase();
+            assert!(request.starts_with("head /v1/custom http/1.1\r\n"));
+            assert!(!request.contains("authorization:"));
+            assert!(!request.contains("unused-proxy-secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_probe_does_not_follow_redirects() {
+        let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let location = format!("http://{}/redirected", destination.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            stream.read(&mut request).await.unwrap();
+            stream.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        });
+        let result = proxy_probe(&json!({"mode":"direct"}), "", &endpoint)
+            .await
+            .unwrap();
+        assert_eq!(result["status"], 302);
+        assert!(text(&result, "message").contains("未跟随跳转"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), destination.accept())
+                .await
+                .is_err()
+        );
+        server.await.unwrap();
+    }
+
     #[test]
     fn pages_and_balance() {
         for s in [
@@ -703,6 +905,91 @@ fn available(base: &str, name: &str, day: &str) -> bool {
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn catalog_preserves_capabilities_and_non_chat_models_for_tools() {
+        let rows = catalog_page(
+            "https://custom.example/v1",
+            &json!({"models":[
+                {"name":"models/gemini-text","thinking":true,"supportedGenerationMethods":["generateContent"]},
+                {"id":"offline-image","architecture":{"output_modalities":["image"]}},
+                {"id":"embedding","supportedGenerationMethods":["embedContent"]},
+                {"id":"claude-text","capabilities":{"effort":{"supported":true}}},
+                {"id":"disabled-model","active":false}
+            ]}),
+        );
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["id"], "gemini-text");
+        assert_eq!(rows[0]["thinking"], true);
+        assert_eq!(rows[1]["id"], "offline-image");
+        assert_eq!(rows[2]["id"], "embedding");
+        assert_eq!(rows[3]["capabilities"]["effort"]["supported"], true);
+    }
+
+    #[tokio::test]
+    async fn catalog_pagination_keeps_auth_on_the_configured_endpoint() {
+        for (protocol, parameter, auth_header) in [
+            ("claude", "after_id", "x-api-key"),
+            ("gemini", "pageToken", "x-goog-api-key"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut requests = vec![];
+                for index in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    loop {
+                        let mut chunk = [0u8; 1024];
+                        let read = stream.read(&mut chunk).await.unwrap();
+                        assert!(read > 0 && request.len() < 16384);
+                        request.extend_from_slice(&chunk[..read]);
+                        if request.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    requests.push(String::from_utf8(request).unwrap());
+                    // Both tokens intentionally repeat on page two. The remote
+                    // URL must never be used, and the repeated token must stop.
+                    let body = json!({"data":[{"id":format!("model-{index}"),"thinking":true}],"has_more":true,"last_id":"cursor-one","nextPageToken":"cursor-one","next":"https://unrelated.invalid/models"}).to_string();
+                    stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                }
+                requests
+            });
+            let profile = Profile {
+                model: "model-0".into(),
+                url: endpoint,
+                protocol: protocol.into(),
+                key: "local-catalog-fixture-key".into(),
+                options: json!({}),
+            };
+            let client = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            let rows =
+                tokio::time::timeout(Duration::from_secs(5), catalog_entries(&profile, &client))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1]["thinking"], true);
+            let requests = server.await.unwrap();
+            assert!(requests[0].starts_with("GET /v1/models HTTP/1.1\r\n"));
+            assert!(requests[1].starts_with(&format!(
+                "GET /v1/models?{parameter}=cursor-one HTTP/1.1\r\n"
+            )));
+            for request in requests {
+                assert!(request
+                    .to_ascii_lowercase()
+                    .contains(&format!("{auth_header}: local-catalog-fixture-key\r\n")));
+                assert!(!request.contains("unrelated.invalid"));
+            }
+        }
+    }
+
     #[test]
     fn dated_removals_are_specific_to_vendor() {
         let base = "https://api.openai.com/v1";

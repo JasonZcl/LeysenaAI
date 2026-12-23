@@ -1,6 +1,6 @@
 //! ACP v1 for installed vendor clients. Never accept a command, arguments, or cwd from IPC.
 use crate::{
-    model::{valid_model, Reply},
+    model::{valid_model, valid_option, Reply},
     store::{err, text, Result},
 };
 use serde_json::{json, Value as V};
@@ -60,6 +60,120 @@ struct Session {
     models: Vec<String>,
     current: String,
     selector: Option<String>,
+    config: Vec<V>,
+    metadata: V,
+}
+fn values(items: &V) -> Vec<V> {
+    fn collect(items: &V, out: &mut Vec<V>, depth: usize) {
+        if depth > 8 {
+            return;
+        }
+        for item in items.as_array().into_iter().flatten() {
+            if item["options"].is_array() {
+                collect(&item["options"], out, depth + 1);
+            } else if !text(item, "value").is_empty()
+                && !out.iter().any(|v| v["value"] == item["value"])
+            {
+                out.push(item.clone());
+            }
+        }
+    }
+    let mut out = vec![];
+    collect(items, &mut out, 0);
+    out
+}
+fn advanced<'a>(config: &'a [V], category: &str) -> Option<&'a V> {
+    config.iter().find(|o| {
+        o["category"] == category
+            && !text(o, "id").is_empty()
+            && (o["type"] == "select" || category == "speed" && o["type"] == "boolean")
+    })
+}
+fn option_values(option: Option<&V>) -> Vec<V> {
+    match option {
+        Some(o) if o["type"] == "boolean" => vec![
+            json!({"value":"standard","name":"Standard","description":""}),
+            json!({"value":"fast","name":"Fast","description":""}),
+        ],
+        Some(o) => values(&o["options"])
+            .into_iter()
+            .filter(|v| valid_option(text(v, "value")))
+            .collect(),
+        None => vec![],
+    }
+}
+fn option_current(option: Option<&V>) -> V {
+    match option {
+        Some(o) if o["type"] == "boolean" => match o["currentValue"].as_bool() {
+            Some(true) => "fast".into(),
+            Some(false) => "standard".into(),
+            None => V::Null,
+        },
+        Some(o)
+            if option_values(Some(o))
+                .iter()
+                .any(|v| v["value"] == o["currentValue"]) =>
+        {
+            o["currentValue"].clone()
+        }
+        _ => V::Null,
+    }
+}
+fn selected_option(config: &[V], category: &str, value: &str) -> Result<(String, V, bool)> {
+    let option =
+        advanced(config, category).ok_or("所选客户端模型不支持此思考强度或速度，请重新选择")?;
+    if !option_values(Some(option))
+        .iter()
+        .any(|o| text(o, "value") == value)
+    {
+        return Err("客户端模型选项已变化，请重新选择思考强度和速度".into());
+    }
+    let boolean = option["type"] == "boolean";
+    Ok((
+        text(option, "id").into(),
+        if boolean {
+            (value == "fast").into()
+        } else {
+            value.into()
+        },
+        boolean,
+    ))
+}
+fn model_choice(model: &str, data: &V, config: Option<&[V]>) -> V {
+    let model_option = data["configOptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|o| o["category"] == "model" || o["id"] == "model");
+    let model_values = model_option
+        .map(|o| values(&o["options"]))
+        .unwrap_or_default();
+    let metadata = model_values
+        .iter()
+        .find(|v| text(v, "value") == model)
+        .or_else(|| {
+            data["models"]["availableModels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|v| text(v, "modelId") == model)
+        });
+    let label = metadata
+        .map(|v| text(v, "name"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(model);
+    let description = metadata.map(|v| text(v, "description")).unwrap_or("");
+    let config = config.unwrap_or(&[]);
+    let effort = advanced(config, "thought_level");
+    let speed = advanced(config, "speed");
+    let efforts: Vec<_> = option_values(effort)
+        .iter()
+        .map(|v| json!({"reasoningEffort":v["value"],"description":text(v,"description")}))
+        .collect();
+    let tiers: Vec<_> = option_values(speed).iter().map(|v| json!({"id":v["value"],"label":if text(v,"name").is_empty(){text(v,"value")}else{text(v,"name")},"description":text(v,"description")})).collect();
+    json!({"model":model,"displayName":label,"description":description,
+        "defaultReasoningEffort":option_current(effort),"supportedReasoningEfforts":efforts,
+        "defaultServiceTier":option_current(speed),"serviceTiers":tiers})
 }
 fn collect(items: &V, models: &mut Vec<String>) {
     for item in items.as_array().into_iter().flatten() {
@@ -158,8 +272,10 @@ impl Session {
             current: String::new(),
             models: vec![],
             selector: None,
+            config: vec![],
+            metadata: V::Null,
         };
-        let init=s.call("initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"leysenaai","version":env!("CARGO_PKG_VERSION")}}), |_|{}).await?;
+        let init=s.call("initialize",json!({"protocolVersion":1,"clientCapabilities":{"session":{"configOptions":{"boolean":{}}}},"clientInfo":{"name":"leysenaai","version":env!("CARGO_PKG_VERSION")}}), |_|{}).await?;
         if init["protocolVersion"] != 1 {
             return Err("客户端不支持 ACP v1，请更新客户端".into());
         }
@@ -205,6 +321,11 @@ impl Session {
             return Err("客户端没有返回会话编号".into());
         }
         (s.selector, s.current, s.models) = catalog(&data);
+        s.config = data["configOptions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        s.metadata = data;
         Ok(s)
     }
     async fn call(&mut self, method: &str, params: V, mut delta: impl FnMut(&str)) -> Result<V> {
@@ -222,6 +343,23 @@ impl Session {
         loop {
             let mut line = String::new();
             if self.output.read_line(&mut line).await.map_err(err)? == 0 {
+                #[cfg(feature = "smoke")]
+                {
+                    // Report only the internal protocol stage and exit code. Never
+                    // include request data or stderr, even in isolated smoke runs.
+                    let exit = match timeout(Duration::from_millis(250), self._child.wait()).await {
+                        Ok(Ok(status)) => status
+                            .code()
+                            .map(|code| code.to_string())
+                            .unwrap_or_else(|| "signal".into()),
+                        Ok(Err(_)) => "unavailable".into(),
+                        Err(_) => "pending".into(),
+                    };
+                    return Err(format!(
+                        "官方客户端已退出，请检查版本和登录状态（smoke stage={method}, exit={exit}）"
+                    ));
+                }
+                #[cfg(not(feature = "smoke"))]
                 return Err("官方客户端已退出，请检查版本和登录状态".into());
             }
             let Ok(event) = serde_json::from_str::<V>(&line) else {
@@ -231,6 +369,15 @@ impl Session {
                 // Never approve a tool, file, terminal or extension call from the agent.
                 if !event["id"].is_null() {
                     return Err("账号对话不接受客户端的工具或权限请求".into());
+                }
+                if event["method"] == "session/update"
+                    && event["params"]["sessionId"] == self.sid
+                    && event["params"]["update"]["sessionUpdate"] == "config_option_update"
+                {
+                    self.config = event["params"]["update"]["configOptions"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
                 }
                 if method == "session/prompt"
                     && event["method"] == "session/update"
@@ -277,6 +424,11 @@ impl Session {
             if catalog(&updated).1 != model {
                 return Err("客户端未应用所选模型".into());
             }
+            self.config = updated["configOptions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            (self.selector, self.current, self.models) = catalog(&updated);
         } else {
             self.call(
                 "session/set_model",
@@ -284,6 +436,50 @@ impl Session {
                 |_| {},
             )
             .await?;
+            self.config.clear();
+            self.current = model.into();
+        }
+        Ok(())
+    }
+    async fn configure(&mut self, options: &V) -> Result<()> {
+        for (category, key) in [
+            ("thought_level", "reasoningEffort"),
+            ("speed", "serviceTier"),
+        ] {
+            let value = text(options, key);
+            if value.is_empty() {
+                continue;
+            }
+            let (config_id, raw, boolean) = selected_option(&self.config, category, value)?;
+            let mut params = json!({"sessionId":self.sid,"configId":config_id,"value":raw});
+            if boolean {
+                params["type"] = "boolean".into();
+            }
+            let updated = self
+                .call("session/set_config_option", params, |_| {})
+                .await?;
+            self.config = updated["configOptions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if option_current(advanced(&self.config, category)) != value {
+                return Err("客户端未应用所选思考强度或速度".into());
+            }
+        }
+        // Changing one option can invalidate another; never silently generate
+        // with a different model or value from the user's explicit selection.
+        let updated_model = catalog(&json!({"configOptions":self.config})).1;
+        if self.selector.is_some() && updated_model != self.current {
+            return Err("客户端在应用设置时更换了模型，请重新选择".into());
+        }
+        for (category, key) in [
+            ("thought_level", "reasoningEffort"),
+            ("speed", "serviceTier"),
+        ] {
+            let value = text(options, key);
+            if !value.is_empty() && option_current(advanced(&self.config, category)) != value {
+                return Err("客户端的思考强度和速度选项不能同时应用，请重新选择".into());
+            }
         }
         Ok(())
     }
@@ -291,9 +487,41 @@ impl Session {
 pub async fn models(source: &str, login: bool) -> Result<Vec<String>> {
     Ok(Session::open(source, login).await?.models)
 }
+pub async fn model_choices(source: &str, requested_model: &str) -> Result<Vec<V>> {
+    timeout(Duration::from_secs(45), async {
+        let mut s = Session::open(source, false).await?;
+        let metadata = s.metadata.clone();
+        let models = s.models.clone();
+        let selected = if models.iter().any(|m| m == requested_model) {
+            requested_model.to_owned()
+        } else {
+            s.current.clone()
+        };
+        if !selected.is_empty() {
+            s.select(&selected).await?;
+        }
+        Ok(models
+            .iter()
+            .map(|model| {
+                model_choice(
+                    model,
+                    &metadata,
+                    if model == &selected {
+                        Some(&s.config)
+                    } else {
+                        None
+                    },
+                )
+            })
+            .collect())
+    })
+    .await
+    .map_err(|_| "读取客户端模型选项超时，请重试".to_string())?
+}
 pub async fn chat(
     source: &str,
     model: &str,
+    options: &V,
     history: &[V],
     system: &str,
     out: &mut Reply,
@@ -302,6 +530,7 @@ pub async fn chat(
     timeout(Duration::from_secs(300), async {
         let mut s = Session::open(source, false).await?;
         s.select(model).await?;
+        s.configure(options).await?;
         let mut prompt = format!("只回答文本，禁止调用工具、访问文件或执行命令。\n{system}\n");
         for m in history {
             prompt.push_str(if m["user"] == true {
@@ -357,5 +586,149 @@ mod tests {
                 .2,
             ["x", "z"]
         );
+    }
+    #[test]
+    fn advanced_choices_use_only_standard_categories_and_exposed_values() {
+        let config = json!([
+            {"id":"reasoning","category":"mode","type":"select","currentValue":"auto","options":[{"value":"auto"}]},
+            {"id":"thinking","category":"thinking","type":"select","currentValue":"high","options":[{"value":"high"}]},
+            {"id":"level","category":"thought_level","type":"select","currentValue":"high","options":[{"name":"Levels","options":[{"value":"low"},{"value":"high","description":"More reasoning"},{"value":"bad value"}]}]},
+            {"id":"tier","category":"speed","type":"select","currentValue":"priority","options":[{"value":"standard","name":"Standard"},{"value":"priority","name":"Priority"}]}
+        ]);
+        let config = config.as_array().unwrap();
+        let choice = model_choice("a", &json!({}), Some(config));
+        assert_eq!(
+            choice["supportedReasoningEfforts"],
+            json!([
+                {"reasoningEffort":"low","description":""},
+                {"reasoningEffort":"high","description":"More reasoning"}
+            ])
+        );
+        assert_eq!(choice["defaultReasoningEffort"], "high");
+        assert_eq!(choice["defaultServiceTier"], "priority");
+        assert_eq!(
+            selected_option(config, "thought_level", "high").unwrap(),
+            ("level".into(), "high".into(), false)
+        );
+        assert_eq!(
+            selected_option(config, "speed", "priority").unwrap(),
+            ("tier".into(), "priority".into(), false)
+        );
+        assert!(selected_option(config, "thought_level", "auto").is_err());
+        let unknown = model_choice("b", &json!({}), Some(&config[..2]));
+        assert_eq!(unknown["supportedReasoningEfforts"], json!([]));
+        assert_eq!(unknown["serviceTiers"], json!([]));
+        assert!(unknown["defaultReasoningEffort"].is_null());
+    }
+    #[test]
+    fn boolean_speed_uses_the_current_value_without_inventing_reasoning() {
+        let config = json!([
+            {"id":"fast","category":"speed","type":"boolean","currentValue":true},
+            {"id":"thinking","category":"thought_level","type":"boolean","currentValue":true}
+        ]);
+        let config = config.as_array().unwrap();
+        let choice = model_choice("a", &json!({}), Some(config));
+        assert_eq!(choice["defaultServiceTier"], "fast");
+        assert_eq!(choice["serviceTiers"][0]["id"], "standard");
+        assert_eq!(choice["serviceTiers"][1]["id"], "fast");
+        assert_eq!(choice["supportedReasoningEfforts"], json!([]));
+        assert_eq!(
+            selected_option(config, "speed", "fast").unwrap(),
+            ("fast".into(), true.into(), true)
+        );
+        assert_eq!(
+            selected_option(config, "speed", "standard").unwrap(),
+            ("fast".into(), false.into(), true)
+        );
+        assert!(selected_option(config, "speed", "priority").is_err());
+    }
+    #[test]
+    fn unselected_models_never_inherit_another_models_options() {
+        let data = json!({"configOptions":[{"id":"model","category":"model","options":[{"value":"a","name":"Model A"},{"value":"b","name":"Model B","description":"Second model"}]}]});
+        let choice = model_choice("b", &data, None);
+        assert_eq!(choice["displayName"], "Model B");
+        assert_eq!(choice["description"], "Second model");
+        assert_eq!(choice["supportedReasoningEfforts"], json!([]));
+        assert_eq!(choice["serviceTiers"], json!([]));
+        assert!(choice["defaultServiceTier"].is_null());
+        let invalid_current =
+            json!({"type":"select","currentValue":"removed","options":[{"value":"low"}]});
+        assert!(option_current(Some(&invalid_current)).is_null());
+    }
+    #[cfg(feature = "smoke")]
+    #[tokio::test]
+    async fn mock_exit_reports_stage_and_code_without_request_data() {
+        let mut session = Session::open("kimi", false).await.unwrap();
+        let error = session
+            .call(
+                "fixture/unexpected",
+                json!({"private":"must-not-appear-in-diagnostics"}),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "官方客户端已退出，请检查版本和登录状态（smoke stage=fixture/unexpected, exit=6）"
+        );
+    }
+    #[cfg(feature = "smoke")]
+    #[tokio::test]
+    async fn mock_catalog_queries_only_the_selected_models_capabilities() {
+        let choices = model_choices("qwen", "qwen-alt").await.unwrap();
+        let basic = choices
+            .iter()
+            .find(|m| m["model"] == "qwen-default")
+            .unwrap();
+        let advanced = choices.iter().find(|m| m["model"] == "qwen-alt").unwrap();
+        assert_eq!(basic["supportedReasoningEfforts"], json!([]));
+        assert_eq!(advanced["defaultReasoningEffort"], "low");
+        assert_eq!(
+            advanced["supportedReasoningEfforts"][1]["reasoningEffort"],
+            "high"
+        );
+        assert_eq!(advanced["defaultServiceTier"], "standard");
+        assert_eq!(advanced["serviceTiers"][1]["id"], "fast");
+        let choices = model_choices("qwen", "removed-model").await.unwrap();
+        assert_eq!(choices.len(), 2);
+        assert!(
+            choices
+                .iter()
+                .all(|m| m["supportedReasoningEfforts"] == json!([])
+                    && m["serviceTiers"] == json!([]))
+        );
+    }
+    #[cfg(feature = "smoke")]
+    #[tokio::test]
+    async fn mock_chat_applies_boolean_and_select_options_and_rejects_stale_options() {
+        for (source, speed) in [("qwen", "fast"), ("kimi", "priority")] {
+            let mut reply = Reply::default();
+            chat(
+                source,
+                &format!("{source}-alt"),
+                &json!({"reasoningEffort":"high","serviceTier":speed}),
+                &[json!({"user":true,"body":"客户端测试 客户端参数验证"})],
+                "",
+                &mut reply,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply.body, "ACP 模拟回复");
+        }
+        let mut reply = Reply::default();
+        let error = chat(
+            "qwen",
+            "qwen-default",
+            &json!({"reasoningEffort":"high"}),
+            &[json!({"user":true,"body":"客户端测试"})],
+            "",
+            &mut reply,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("不支持"));
+        assert!(reply.body.is_empty());
     }
 }

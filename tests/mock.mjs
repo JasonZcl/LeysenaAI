@@ -1,6 +1,9 @@
 import http from "node:http";
-let n = 0;
 const server = http.createServer((req, res) => {
+  if (req.method === "HEAD" && req.url === "/v1") {
+    res.writeHead(req.headers.authorization ? 500 : 421);
+    return res.end();
+  }
   if (req.url === "/v1/containers/c1/files/f1/content") {
     res.writeHead(200);
     res.end("item,quantity\nA,18");
@@ -88,7 +91,6 @@ const server = http.createServer((req, res) => {
   req.on("data", (t) => (bytes += t));
   req.on("end", () => {
     const data = JSON.parse(bytes);
-    n++;
     const current = data.messages?.at(-1)?.content || "";
     const all = JSON.stringify(data.messages);
     if (
@@ -112,8 +114,11 @@ const server = http.createServer((req, res) => {
       (data.messages?.at(-1)?.content === "核对项目上下文" &&
         (!data.messages[0].content.includes("这是项目指令") ||
           !data.messages[0].content.includes("模拟回复"))) ||
-      data.model !== "offline-test" ||
-      (n === 2 && data.messages.length !== 4)
+      data.model !==
+        (current === "通用选模验证" ? "custom-chat-test" : "offline-test") ||
+      (current === "通用选模验证" &&
+        (data.reasoning_effort || data.reasoning || data.service_tier)) ||
+      (current === "第二轮" && data.messages.length !== 4)
     ) {
       res.writeHead(400);
       res.end();
@@ -158,7 +163,7 @@ const server = http.createServer((req, res) => {
           ) +
             'data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":2}}}\n\ndata: [DONE]\n\n',
         ),
-      n === 3 ? 3000 : 180,
+      current === "暂停测试" ? 3000 : 180,
     );
   });
 });

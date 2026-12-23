@@ -11,6 +11,26 @@ import {
   followup,
 } from "../src/actions.ts";
 const now = new Date(2026, 11, 17, 7);
+test("Recognize supported project, build and module filenames as code requests", () => {
+  for (const name of [
+    "App.csproj",
+    "App.slnx",
+    "main.fs",
+    "App.fsproj",
+    "main.vb",
+    "App.vbproj",
+    "Directory.Build.props",
+    "Build.targets",
+    "types/api.pyi",
+    "scripts/setup.cjs",
+    "scripts/setup.mjs",
+    "Dockerfile",
+    "Makefile",
+  ]) {
+    assert.equal(wantsCode("修改 " + name), true, name);
+  }
+  assert.equal(wantsCode("帮我整理今天的会议纪要"), false);
+});
 const draft = (body) =>
   scheduleDraft(
     {

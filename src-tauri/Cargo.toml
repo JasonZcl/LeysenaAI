@@ -29,6 +29,9 @@ sha2 = "0.11"
 tempfile = "3"
 scraper = "0.24"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm"] }
+
 [features]
 smoke = []
 custom-protocol = ["tauri/custom-protocol"]

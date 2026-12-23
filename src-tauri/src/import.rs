@@ -125,6 +125,7 @@ pub fn repair(db: &mut Connection, root: &Path) -> Result<V> {
         return Err("请选择旧工作区根目录".into());
     }
     let index = read(&root.join("ArtifactCatalog/index.json")).unwrap_or(V::Null);
+    crate::store::import_artifact_folders(db, &index)?;
     let (mut matched, mut skipped) = (0, 0);
     for file in fs::read_dir(&chats).map_err(err)? {
         let p = file.map_err(err)?.path();
@@ -324,6 +325,7 @@ pub fn workspace(db: &mut Connection, root: &Path) -> Result<V> {
     } else {
         read(&root.join("ArtifactCatalog/index.json")).unwrap_or(V::Null)
     };
+    crate::store::import_artifact_folders(db, &index)?;
     let profiles = models(db, root)?;
     for kind in ["Conversations", "Library"] {
         let folder = root.join(kind);
@@ -361,6 +363,41 @@ pub fn workspace(db: &mut Connection, root: &Path) -> Result<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn imports_empty_artifact_folders_and_repairs_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("Conversations")).unwrap();
+        fs::create_dir_all(root.join("ArtifactCatalog")).unwrap();
+        let index = root.join("ArtifactCatalog/index.json");
+        fs::write(
+            &index,
+            json!({"folders":["空文件夹","Work","work","",null,"bad\nname"],"items":{}})
+                .to_string(),
+        )
+        .unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::store::setup(&db).unwrap();
+        workspace(&mut db, root).unwrap();
+        workspace(&mut db, root).unwrap();
+        let folders = crate::store::query(&mut db, &json!({"op":"categories"})).unwrap();
+        assert_eq!(folders.as_array().unwrap().len(), 2);
+        fs::write(
+            &index,
+            json!({"folders":["空文件夹","补齐的空文件夹"],"items":{}}).to_string(),
+        )
+        .unwrap();
+        repair(&mut db, root).unwrap();
+        repair(&mut db, root).unwrap();
+        assert_eq!(
+            crate::store::query(&mut db, &json!({"op":"categories"}))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
     #[test]
     fn import_is_idempotent() {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
@@ -808,20 +845,40 @@ fn settings(db: &mut Connection, root: &Path, profiles: usize) -> Result<V> {
             if !v["At"].is_string() {
                 continue;
             }
+            let legacy_id = format!("legacy:{file}:{n}:{}", digest(line.as_bytes()));
+            let member = v["ChatGptPlan"] == true;
+            let reported = v["Reported"] != false;
+            let activity = if member {
+                "member"
+            } else {
+                text(&v, "Activity")
+            };
+            let input = if reported { v["Input"].as_i64() } else { None };
+            let cached = if reported { v["Cached"].as_i64() } else { None };
+            let output = if reported { v["Output"].as_i64() } else { None };
+            let cost = if member { None } else { v["Cost"].as_f64() };
+            // Repair only the identical source record imported by an earlier preview.
+            if v["Reported"].is_boolean() || v["ChatGptPlan"].is_boolean() {
+                tx.execute(
+                    "UPDATE ledger SET tool=?2,input=?3,cached=?4,output=?5,cost=?6 WHERE id=?1",
+                    params![legacy_id, activity, input, cached, output, cost],
+                )
+                .map_err(err)?;
+            }
             usage += tx
                 .execute(
                     "INSERT OR IGNORE INTO ledger VALUES(?,NULL,?,?,?,?,?,?,?,?,?)",
                     params![
-                        format!("legacy:{file}:{n}:{}", digest(line.as_bytes())),
+                        legacy_id,
                         date(&v, "At"),
                         text(&v, "ConnectionId"),
                         text(&v, "Provider"),
                         text(&v, "Model"),
-                        text(&v, "Activity"),
-                        v["Input"].as_i64(),
-                        v["Cached"].as_i64(),
-                        v["Output"].as_i64(),
-                        v["Cost"].as_f64()
+                        activity,
+                        input,
+                        cached,
+                        output,
+                        cost
                     ],
                 )
                 .map_err(err)?;
@@ -1011,6 +1068,51 @@ mod legacy_tests {
                 "f1"
             )
         );
+    }
+    #[test]
+    fn legacy_usage_preserves_reported_zero_and_membership() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("Conversations")).unwrap();
+        let entries = [
+            json!({"At":"2026-01-01T09:30:00Z","Model":"unknown","Activity":"聊天","Reported":false,"Input":0,"Cached":0,"Output":0}),
+            json!({"At":"2026-01-01T09:30:00Z","Model":"zero","Activity":"聊天","Reported":true,"Input":0,"Cached":0,"Output":0,"Cost":0}),
+            json!({"At":"2026-01-01T09:30:00Z","Model":"member","Activity":"聊天","Reported":true,"Input":4,"Cached":0,"Output":2,"ChatGptPlan":true,"Cost":5}),
+            json!({"At":"2026-01-01T09:30:00Z","Model":"early","Input":3,"Output":1}),
+        ];
+        fs::write(
+            root.join("usage-2026-01.jsonl"),
+            entries
+                .iter()
+                .map(V::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
+        setup(&db).unwrap();
+        assert_eq!(workspace(&mut db, root).unwrap()["extra"]["usage"], 4);
+        let check = |db: &Connection| {
+            let rows = crate::store::list(
+                db,
+                "SELECT model,tool,input,output,cost FROM ledger ORDER BY model",
+                [],
+            )
+            .unwrap();
+            assert_eq!(rows[0]["input"], 3);
+            assert_eq!(rows[1]["tool"], "member");
+            assert_eq!(rows[1]["input"], 4);
+            assert!(rows[1]["cost"].is_null());
+            assert!(rows[2]["input"].is_null());
+            assert!(rows[2]["output"].is_null());
+            assert_eq!(rows[3]["input"], 0);
+            assert_eq!(rows[3]["cost"], 0.0);
+        };
+        check(&db);
+        // Emulate records imported before the flags were supported, then re-import.
+        db.execute_batch("UPDATE ledger SET input=0,output=0 WHERE model='unknown'; UPDATE ledger SET tool='聊天',cost=5 WHERE model='member'").unwrap();
+        assert_eq!(workspace(&mut db, root).unwrap()["extra"]["usage"], 0);
+        check(&db);
     }
     #[test]
     fn preserves_legacy_data_without_activating_it() {

@@ -1,0 +1,212 @@
+.usageQuickTrigger {
+  width: 34px;
+  height: 34px;
+  padding: 5px;
+  color: var(--muted);
+  flex: 0 0 34px;
+}
+.usageQuickTrigger:hover,
+.usageQuickTrigger[aria-expanded="true"] {
+  color: var(--text);
+  background: var(--shade);
+}
+.usageQuickRing {
+  width: 23px;
+  height: 23px;
+  fill: none;
+  stroke-width: 2.4;
+  transform: rotate(-90deg);
+}
+.usageQuickRingTrack {
+  stroke: color-mix(in srgb, var(--muted) 30%, transparent);
+}
+.usageQuickRingValue {
+  stroke: var(--accent);
+  stroke-linecap: round;
+}
+.usageQuickPopover {
+  position: fixed;
+  z-index: 70;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100dvh - 16px);
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--paper);
+  box-shadow:
+    0 14px 40px #17122629,
+    0 2px 8px #17122614;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+:root[data-mode="dark"] .usageQuickPopover {
+  box-shadow:
+    0 14px 40px #03030b66,
+    0 2px 8px #03030b33;
+}
+.usageQuickHeader {
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+.usageQuickHeader > div {
+  min-width: 0;
+}
+.usageQuickHeader strong {
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.usageQuickHeader small {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.usageQuickHeader button {
+  flex-shrink: 0;
+  padding: 5px;
+  color: var(--muted);
+}
+.usageQuickHeader svg {
+  width: 15px;
+  height: 15px;
+}
+.usageQuickPopover h3 {
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+.usageQuickLimits,
+.usageQuickBalances,
+.usageQuickLocal {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.usageQuickRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+  min-width: 0;
+}
+.usageQuickRow > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.usageQuickRow strong {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.usageQuickWindow + .usageQuickWindow {
+  margin-top: 8px;
+}
+.usageQuickWindow progress {
+  display: block;
+  width: 100%;
+  height: 5px;
+  margin: 5px 0 3px;
+  border: 0;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--shade);
+  accent-color: var(--purple);
+}
+.usageQuickWindow progress::-webkit-progress-bar {
+  background: var(--shade);
+}
+.usageQuickWindow progress::-webkit-progress-value {
+  border-radius: 8px;
+  background: var(--purple);
+}
+.usageQuickWindow progress::-moz-progress-bar {
+  border-radius: 8px;
+  background: var(--purple);
+}
+.usageQuickWindow small,
+.usageQuickLocal small {
+  font-size: 10px;
+  line-height: 1.65;
+}
+.usageQuickWindow[data-stale="true"] strong {
+  color: var(--muted);
+}
+.usageQuickBalances .usageQuickRow + .usageQuickRow {
+  margin-top: 8px;
+}
+.usageQuickCredits {
+  margin-top: 6px;
+}
+.usageQuickLocal h3 {
+  display: flex;
+  justify-content: space-between;
+}
+.usageQuickLocal h3 span {
+  font-weight: 400;
+}
+.usageQuickLocal .usageQuickRow {
+  margin: 6px 0;
+}
+.usageQuickLocal .usageQuickRow > span {
+  color: var(--muted);
+}
+.usageQuickLocalCompact {
+  margin-top: 6px;
+  padding-top: 0;
+  border-top: 0;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.6;
+}
+.usageQuickNote,
+.usageQuickError {
+  margin: 12px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.usageQuickError {
+  color: var(--danger);
+}
+.usageQuickUpdated {
+  margin-top: 2px;
+  font-size: 10px;
+}
+.usageQuickPopover .usageQuickActions {
+  display: grid;
+  gap: 2px;
+  margin: 8px -6px -4px;
+  padding: 4px 0 0;
+  border-top: 1px solid var(--line);
+}
+.usageQuickActions button {
+  justify-content: space-between;
+  padding: 6px;
+  font-size: 12px;
+  text-align: left;
+}
+.usageQuickActions svg {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}
+.usageQuickSpinning {
+  animation: usage-quick-spin 1s linear infinite;
+}
+@keyframes usage-quick-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .usageQuickSpinning {
+    animation: none;
+  }
+}

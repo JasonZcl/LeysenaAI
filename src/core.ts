@@ -1,7 +1,25 @@
 import { sheetText, readSheets } from "./sheets";
 import { invoke } from "@tauri-apps/api/core";
-export const api = <T = void>(op: string, params: object = {}) =>
-  invoke<T>("action", { a: { ...params, op } });
+import { connectionChange, connectionEvent } from "./connection-events";
+export const api = async <T = void>(op: string, params: object = {}) => {
+  const result = await invoke<T>("action", { a: { ...params, op } });
+  const change = connectionChange(
+    op,
+    params as Record<string, unknown>,
+    result,
+  );
+  if (change) connectionEvent("connection-config-changed", change);
+  if (op === "resetQuota" || op === "testModel") {
+    const { id, localProfile } = params as {
+      id?: string;
+      localProfile?: string;
+    };
+    connectionEvent("connection-usage-changed", {
+      id: id || localProfile || undefined,
+    });
+  }
+  return result;
+};
 export type Profile = {
   member?: number;
   access?: import("./providers").Access;
@@ -36,6 +54,8 @@ export type Chat = {
   profile: string;
   folderName?: string;
   fixedModel?: string;
+  reasoningEffort?: string | null;
+  serviceTier?: string | null;
 };
 export type Job = {
   id: string;

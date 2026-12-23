@@ -101,7 +101,7 @@ pub(super) fn installed(program: &str) -> Command {
     }
     #[cfg(windows)]
     {
-        Command::new(format!("{program}.exe"))
+        crate::cli::installed(program)
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -152,7 +152,11 @@ impl Session {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(|_| "找不到 Codex，请先安装官方 Codex CLI 并确保可从 PATH 启动")?;
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => "未找到官方 Codex CLI，请安装后重试",
+                std::io::ErrorKind::PermissionDenied => "无法启动 Codex CLI，请检查程序的运行权限",
+                _ => "Codex CLI 启动失败，请检查安装是否完整后重试",
+            })?;
         let mut s = Self {
             input: child.stdin.take().ok_or("无法打开 Codex")?,
             lines: BufReader::new(child.stdout.take().ok_or("无法读取 Codex")?).lines(),
@@ -194,7 +198,7 @@ impl Session {
         }
     }
     // Keep the server's visible default first. Older CLI versions may omit isDefault.
-    pub(super) async fn models(&mut self) -> Result<Vec<String>> {
+    pub(super) async fn model_choices(&mut self) -> Result<Vec<V>> {
         let mut models = Vec::new();
         let mut cursor = V::Null;
         for _ in 0..10 {
@@ -205,14 +209,15 @@ impl Session {
                 let name = text(item, "model");
                 if item["hidden"] == true
                     || !crate::model::valid_model(name)
-                    || models.iter().any(|s| s == name)
+                    || models.iter().any(|s: &V| text(s, "model") == name)
                 {
                     continue;
                 }
+                let choice = model_choice(item);
                 if item["isDefault"] == true {
-                    models.insert(0, name.to_owned())
+                    models.insert(0, choice)
                 } else {
-                    models.push(name.to_owned())
+                    models.push(choice)
                 }
             }
             cursor = page["nextCursor"].clone();
@@ -221,6 +226,14 @@ impl Session {
             }
         }
         Ok(models)
+    }
+    pub(super) async fn models(&mut self) -> Result<Vec<String>> {
+        Ok(self
+            .model_choices()
+            .await?
+            .iter()
+            .map(|m| text(m, "model").to_owned())
+            .collect())
     }
     pub(super) async fn account(&mut self) -> Result<V> {
         let r = self
@@ -231,6 +244,119 @@ impl Session {
         }
         Ok(r["account"].clone())
     }
+}
+
+// Keep capability values supplied by Codex. A catalog may add new efforts or tiers
+// without requiring LeysenaAI to invent or maintain its own model list.
+fn model_choice(item: &V) -> V {
+    let efforts: Vec<V> = item["supportedReasoningEfforts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| crate::model::valid_option(text(e, "reasoningEffort")))
+        .map(
+            |e| json!({"reasoningEffort":e["reasoningEffort"],"description":text(e,"description")}),
+        )
+        .collect();
+    let default_tier = text(item, "defaultServiceTier");
+    let mut tiers: Vec<V> = vec![];
+    let mut add_tier = |id: &str, label: &str, description: &str| {
+        if !crate::model::valid_option(id) {
+            return;
+        }
+        let tier =
+            json!({"id":id,"label":if label.is_empty(){id}else{label},"description":description});
+        if let Some(existing) = tiers
+            .iter_mut()
+            .find(|t| text(t, "id").eq_ignore_ascii_case(id))
+        {
+            // Keep the server's exact identifier, preferring the spelling of its
+            // declared default when equivalent IDs appear more than once.
+            if id == default_tier && text(existing, "id") != default_tier {
+                *existing = tier;
+            }
+        } else {
+            tiers.push(tier);
+        }
+    };
+    // Codex deprecates additionalSpeedTiers in favor of serviceTiers. Do not
+    // merge their IDs: an old `fast` alias can describe a new `priority` tier.
+    if let Some(structured) = item["serviceTiers"]
+        .as_array()
+        .filter(|tiers| !tiers.is_empty())
+    {
+        for tier in structured {
+            add_tier(
+                text(tier, "id"),
+                text(tier, "name"),
+                text(tier, "description"),
+            );
+        }
+    } else {
+        for tier in item["additionalSpeedTiers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(V::as_str)
+        {
+            add_tier(tier, tier, "");
+        }
+    }
+    let default_tier = tiers
+        .iter()
+        .find(|t| text(t, "id").eq_ignore_ascii_case(default_tier))
+        .map(|t| t["id"].clone())
+        .unwrap_or_else(|| {
+            if crate::model::valid_option(default_tier) {
+                default_tier.into()
+            } else {
+                V::Null
+            }
+        });
+    json!({"model":item["model"],"displayName":if text(item,"displayName").is_empty(){text(item,"model")}else{text(item,"displayName")},
+        "description":text(item,"description"),"isDefault":item["isDefault"]==true,
+        "defaultReasoningEffort":item["defaultReasoningEffort"],"supportedReasoningEfforts":efforts,
+        "serviceTiers":tiers,"defaultServiceTier":default_tier})
+}
+
+fn turn_options(choice: &V, options: &V) -> Result<V> {
+    let effort = text(options, "reasoningEffort");
+    if !effort.is_empty()
+        && !choice["supportedReasoningEfforts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| text(e, "reasoningEffort") == effort)
+    {
+        return Err("所选模型不支持此思考强度，请在聊天框重新选择".into());
+    }
+    let tier = text(options, "serviceTier");
+    if !tier.is_empty()
+        && tier != "default"
+        && !choice["serviceTiers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|t| text(t, "id") == tier)
+    {
+        return Err("所选模型不支持此速度，请在聊天框重新选择".into());
+    }
+    let mut out = json!({"model":choice["model"]});
+    let effort = if effort.is_empty() {
+        text(choice, "defaultReasoningEffort")
+    } else {
+        effort
+    };
+    if !effort.is_empty() {
+        out["effort"] = effort.into();
+    }
+    let tier = if tier.is_empty() {
+        text(choice, "defaultServiceTier")
+    } else {
+        tier
+    };
+    out["serviceTier"] = if tier.is_empty() { "default" } else { tier }.into();
+    Ok(out)
 }
 pub async fn account(a: &V, path: &Path) -> Result<V> {
     let home = scope(path, text(a, "localProfile"))?;
@@ -309,6 +435,7 @@ pub async fn chat(
     expected: &str,
     search: bool,
     model: &str,
+    options: &V,
     history: &[V],
     system: &str,
     out: &mut Reply,
@@ -318,6 +445,9 @@ pub async fn chat(
  let mut s=Session::open(home).await?;
  let account=s.account().await?;
  if expected.is_empty()||text(&account,"email")!=expected{return Err("ChatGPT 账号已变化，请在模型中心重新绑定".into())}
+ let choices=s.model_choices().await?;
+ let choice=choices.iter().find(|m|text(m,"model")==model).ok_or("此账号当前不可用所选模型，请在聊天框重新选择")?;
+ let mut turn=turn_options(choice,options)?;
  let instruction=if search{"仅使用联网搜索工具检索并附来源，禁止其他工具、读取本地文件或执行命令。"}else{"仅返回文本回答，禁止调用任何工具、读取文件或执行命令。"};
  let r=s.request("thread/start",json!({"model":model,"sandbox":"read-only","approvalPolicy":"never","ephemeral":true,"config":{"web_search":if search{"live"}else{"disabled"},"features.shell_tool":false},"developerInstructions":format!("{instruction}{system}")})).await?;
  let thread=&r["thread"]["id"];
@@ -328,7 +458,8 @@ pub async fn chat(
   input.push(json!({"type":"text","text":data,"text_elements":[]}));
   for i in m["images"].as_array().into_iter().flatten(){input.push(json!({"type":"image","url":format!("data:{};base64,{}",text(i,"mediaType"),text(i,"data"))}))}
  }
- s.request("turn/start",json!({"threadId":thread,"input":input,"sandboxPolicy":{"type":"readOnly","networkAccess":false},"approvalPolicy":"never"})).await?;
+ turn["threadId"]=thread.clone();turn["input"]=json!(input);turn["sandboxPolicy"]=json!({"type":"readOnly","networkAccess":false});turn["approvalPolicy"]="never".into();
+ s.request("turn/start",turn).await?;
  loop{
   let event=s.read().await?;
   let params=&event["params"];
@@ -347,6 +478,90 @@ pub async fn chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn structured_speed_catalog_replaces_legacy_aliases() {
+        let choice = model_choice(&json!({"model":"model-a",
+            "serviceTiers":[
+                {"id":"priority","name":"Fast","description":"Faster processing"},
+                {"id":"flex","name":"Flexible","description":"Lower cost"}],
+            "additionalSpeedTiers":["fast","legacy-only"],"defaultServiceTier":"priority"}));
+        assert_eq!(
+            choice["serviceTiers"],
+            json!([
+            {"id":"priority","label":"Fast","description":"Faster processing"},
+            {"id":"flex","label":"Flexible","description":"Lower cost"}])
+        );
+        assert_eq!(choice["defaultServiceTier"], "priority");
+        assert_eq!(
+            turn_options(&choice, &json!({"serviceTier":"priority"})).unwrap()["serviceTier"],
+            "priority"
+        );
+        assert!(turn_options(&choice, &json!({"serviceTier":"fast"})).is_err());
+    }
+
+    #[test]
+    fn speed_catalog_deduplicates_ids_and_retains_default_spelling() {
+        let choice = model_choice(&json!({"model":"model-a",
+            "serviceTiers":[
+                {"id":"Fast","name":"Fast"},
+                {"id":"fast","name":"Fast canonical"},
+                {"id":"fast","name":"Duplicate"},
+                {"id":"flex","name":"Flexible"}],
+            "defaultServiceTier":"fast"}));
+        assert_eq!(choice["serviceTiers"].as_array().unwrap().len(), 2);
+        assert_eq!(choice["serviceTiers"][0]["id"], "fast");
+        assert_eq!(choice["serviceTiers"][0]["label"], "Fast canonical");
+        assert_eq!(choice["defaultServiceTier"], "fast");
+        let choice = model_choice(
+            &json!({"serviceTiers":[{"id":"priority","name":"Fast"}],"defaultServiceTier":"PRIORITY"}),
+        );
+        assert_eq!(choice["defaultServiceTier"], "priority");
+    }
+
+    #[test]
+    fn legacy_speed_catalog_remains_available_without_structured_tiers() {
+        for structured in [V::Null, json!([])] {
+            let choice = model_choice(&json!({"model":"model-a","serviceTiers":structured,
+                "additionalSpeedTiers":["fast","FAST","fast","flex","bad tier",""],
+                "defaultServiceTier":"FAST"}));
+            assert_eq!(
+                choice["serviceTiers"],
+                json!([
+                {"id":"FAST","label":"FAST","description":""},
+                {"id":"flex","label":"flex","description":""}])
+            );
+            assert_eq!(choice["defaultServiceTier"], "FAST");
+        }
+        let choice =
+            model_choice(&json!({"additionalSpeedTiers":["fast"],"defaultServiceTier":"default"}));
+        assert_eq!(choice["serviceTiers"][0]["id"], "fast");
+        assert_eq!(choice["defaultServiceTier"], "default");
+    }
+
+    #[test]
+    fn member_options_follow_catalog_and_reject_stale_values() {
+        let choice = model_choice(&json!({"model":"model-a","defaultReasoningEffort":"ultra",
+            "supportedReasoningEfforts":[{"reasoningEffort":"ultra","description":"深度思考"}],
+            "serviceTiers":[{"id":"fast","name":"快速","description":"加速服务"}],
+            "additionalSpeedTiers":["fast"],"defaultServiceTier":"default"}));
+        assert_eq!(choice["displayName"], "model-a");
+        assert_eq!(choice["serviceTiers"].as_array().unwrap().len(), 1);
+        assert_eq!(choice["serviceTiers"][0]["label"], "快速");
+        assert_eq!(
+            turn_options(
+                &choice,
+                &json!({"reasoningEffort":"ultra","serviceTier":"fast"})
+            )
+            .unwrap(),
+            json!({"model":"model-a","effort":"ultra","serviceTier":"fast"})
+        );
+        assert_eq!(
+            turn_options(&choice, &json!({"reasoningEffort":"","serviceTier":null})).unwrap(),
+            json!({"model":"model-a","effort":"ultra","serviceTier":"default"})
+        );
+        assert!(turn_options(&choice, &json!({"reasoningEffort":"high"})).is_err());
+        assert!(turn_options(&choice, &json!({"serviceTier":"priority"})).is_err());
+    }
     #[cfg(target_os = "macos")]
     #[test]
     fn finder_can_locate_codex_in_nvm() {

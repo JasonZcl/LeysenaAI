@@ -134,6 +134,9 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
         if a["run"].is_i64() {
             let selection = serde_json::from_str(text(a, "selection")).unwrap_or(V::Null);
             profile.select(text(a, "fixedModel"), &selection)?;
+        } else if a["selection"].is_object() {
+            let selection = model::selection(&a["selection"])?;
+            profile.select(text(&selection, "model"), &selection)?;
         } else {
             let rows=list(db,"SELECT options FROM chat_options o JOIN chats c ON o.chat=c.id WHERE c.id=? AND c.profile=?",params![key,profile_id])?;
             if let Ok(opts) = serde_json::from_str::<V>(text(&rows[0], "options")) {
@@ -162,6 +165,12 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
     }
     if remote && !text(a, "serviceModel").is_empty() {
         service_profile.select(text(a, "serviceModel"), &V::Null)?;
+    }
+    if tool == "image" {
+        // Chat controls apply to text generation, not the image service.
+        for key in ["reasoningEffort", "serviceTier"] {
+            service_profile.options[key] = V::Null;
+        }
     }
     let second_id = text(&a["secondary"], "id").to_string();
     let second = if tool == "search" && !second_id.is_empty() {
@@ -275,7 +284,7 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
         )
         .map_err(err)?;
     }
-    if run.is_some() && !bound && !quotes {
+    if (run.is_some() || a["selection"].is_object()) && !bound && !quotes {
         let mut opts = model::options(&profile.options, false);
         opts["model"] = profile.model.clone().into();
         tx.execute(
@@ -452,6 +461,7 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
                 return crate::acp::chat(
                     text(&profile.options, "access"),
                     &profile.model,
+                    &profile.options,
                     &context,
                     &prompt,
                     &mut reply,
@@ -538,6 +548,7 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
                 &member,
                 member_search,
                 &profile.model,
+                &profile.options,
                 &context,
                 &prompt,
                 &mut reply,

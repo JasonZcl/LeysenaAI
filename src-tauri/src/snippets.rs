@@ -210,7 +210,7 @@ pub const LIBRARY:&str=" UNION ALL
  coalesce(nullif(s.title,''),s.filename),s.category,'snippet',c.folder,substr(s.body,1,130),NULL,m.id
  FROM snippets s JOIN messages m ON s.mid=m.id JOIN chats c ON c.id=m.chat
  WHERE s.trashed=?4 AND (?1='' OR instr(lower(c.title||m.model||s.title||s.filename||s.body),lower(?1))) AND (?2='' OR m.state=?2)
- AND (?5 IN ('','snippet') OR (?5='favorites' AND s.favorite=1)) AND (?6='' OR s.category=?6)
+ AND (?5 IN ('','snippet') OR (?5='favorites' AND s.favorite=1)) AND (?6='' OR s.category=?6 COLLATE NOCASE) AND (?13=0 OR coalesce(s.category,'')='')
  AND (?7='' OR c.folder=?7) AND m.created>=?8 AND m.created<?9 AND (?10='' OR m.model=?10) AND (?11='' OR m.chat=?11) ";
 
 #[cfg(test)]

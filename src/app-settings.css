@@ -1,0 +1,210 @@
+.dialog:has(.appSettings) {
+  width: min(1020px, 94vw);
+  height: min(700px, 91vh);
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+.dialog:has(.appSettings) > header {
+  padding: 18px 22px;
+  margin: 0;
+  border-bottom: 1px solid var(--line);
+  flex: 0 0 auto;
+}
+.appSettings {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 176px minmax(0, 1fr);
+}
+.appSettingsNav {
+  padding: 16px 10px;
+  border-right: 1px solid var(--line);
+  background: var(--shade);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  overflow: auto;
+}
+.appSettingsNav > button {
+  padding: 10px 12px;
+  justify-content: flex-start;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+.appSettingsVersion {
+  margin: auto 12px 0;
+  padding-top: 24px;
+  font-size: 11px;
+}
+.appSettingsMain {
+  padding: 24px;
+  overflow: auto;
+  min-width: 0;
+  scrollbar-gutter: stable;
+}
+.appSettingsHeading {
+  margin-bottom: 24px;
+}
+.appSettingsHeading h3 {
+  font-size: 18px;
+  font-weight: 600;
+}
+.appSettingsHeading p {
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: 6px;
+}
+.appSettingsMain .settings {
+  grid-template-columns: 156px minmax(0, 1fr);
+  gap: 20px;
+}
+.appSettingsMain .settings aside {
+  padding-right: 12px;
+}
+.appSettingsMain .providerFields {
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+.appSettingsMain .controlEmbedded > .panel {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.appSettingsMain .tabs {
+  margin-top: 0;
+}
+.appPreference {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 24px;
+  padding: 20px 0;
+  border-bottom: 1px solid var(--line);
+}
+.appPreference:first-child {
+  padding-top: 0;
+}
+.appPreference strong,
+.appSettingsShortcuts > strong {
+  font-size: 14px;
+  font-weight: 500;
+}
+.appPreference p {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  max-width: 310px;
+}
+.appearanceChoices {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+}
+.appearanceChoices button {
+  font-size: 12px;
+  gap: 5px;
+  padding: 8px;
+}
+.appearanceChoices svg {
+  width: 14px;
+  height: 14px;
+}
+.appSettingsSwitch {
+  flex: 0 0 36px;
+  width: 36px;
+  height: 22px;
+  padding: 3px;
+  background: var(--line);
+  border-radius: 20px;
+  justify-content: flex-start;
+}
+.appSettingsSwitch[aria-checked="true"] {
+  background: var(--purple);
+}
+.appSettingsSwitch span {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px #0002;
+}
+.appSettingsSwitch[aria-checked="true"] span {
+  transform: translateX(14px);
+}
+.appSettingsShortcuts {
+  margin-top: 26px;
+  max-width: 420px;
+}
+.appSettingsShortcuts p {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 15px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.appSettingsShortcuts kbd {
+  font-size: 11px;
+  padding: 3px 7px;
+  background: var(--shade);
+  border-radius: 5px;
+  border: 1px solid var(--line);
+}
+.side footer .settingsEntry {
+  font-size: 12px;
+  padding: 7px 6px;
+  gap: 5px;
+}
+.side footer .connectionsEntry {
+  padding: 7px 4px;
+  gap: 6px;
+  font-size: 12px;
+}
+@media (max-width: 850px) {
+  .appSettings {
+    grid-template-columns: 146px minmax(0, 1fr);
+  }
+  .appSettingsNav > button {
+    padding: 9px 8px;
+  }
+  .appSettingsMain {
+    padding: 20px 16px;
+  }
+  .appSettingsMain .settings {
+    grid-template-columns: 1fr;
+  }
+  .appSettingsMain .settings aside {
+    border: 0;
+    padding: 0 0 12px;
+    max-height: 150px;
+    overflow: auto;
+  }
+  .appPreference {
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: 14px;
+  }
+}
+@media (max-width: 560px) {
+  .appSettings {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .appSettingsNav {
+    flex-direction: row;
+    padding: 8px;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .appSettingsNav > button {
+    font-size: 12px;
+  }
+  .appSettingsNav svg,
+  .appSettingsVersion {
+    display: none;
+  }
+}
