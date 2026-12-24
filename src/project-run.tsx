@@ -1,8 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   Check,
   ChevronDown,
+  ChevronRight,
+  AlertCircle,
   Code2,
   Copy,
   LoaderCircle,
@@ -12,11 +21,17 @@ import {
   Terminal,
   X,
 } from "lucide-react";
-import { diffLines } from "diff";
+import {
+  summarizeProjectChanges,
+  type ProjectStep as Step,
+  type FileChange,
+} from "./project-changes";
+import { FileDiffBody, ProjectFiles } from "./project-files";
 import { api, copy } from "./core";
 import { projectCommandResult, projectStepOutput } from "./actions";
 import {
   displayProjectPath,
+  elapsedTime,
   projectStatus,
   projectStepProblem,
   type ProjectProgress,
@@ -24,18 +39,6 @@ import {
 import { confirm } from "./dialogs";
 import "./project-run.css";
 
-type FileChange = { path: string; before: string | null; after: string | null };
-type Step = {
-  id: number;
-  seq: number;
-  title: string;
-  tool: string;
-  state: string;
-  input: Record<string, unknown>;
-  output: unknown;
-  changes?: FileChange[];
-  canUndo?: boolean;
-};
 type Run = {
   project: string;
   root: string;
@@ -90,7 +93,9 @@ function TextOutput({ value }: { value: unknown }) {
   ) : null;
 }
 function CommandPreview({ command }: { command: unknown }) {
-  const [status, setStatus] = useState<"idle" | "copying" | "copied" | "failed">("idle");
+  const [status, setStatus] = useState<
+    "idle" | "copying" | "copied" | "failed"
+  >("idle");
   useEffect(() => {
     if (status !== "copied" && status !== "failed") return;
     const timer = window.setTimeout(() => setStatus("idle"), 2500);
@@ -121,7 +126,11 @@ function CommandPreview({ command }: { command: unknown }) {
             onClick={() => void copyCommand()}
             title="复制完整命令到剪贴板"
           >
-            {status === "copied" ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+            {status === "copied" ? (
+              <Check aria-hidden="true" />
+            ) : (
+              <Copy aria-hidden="true" />
+            )}
             <span aria-live="polite">
               {status === "copied"
                 ? "已复制"
@@ -219,7 +228,8 @@ function FileOutput({ step, value }: { step: Step; value: unknown }) {
 }
 function FileDiff({ change }: { change: FileChange }) {
   const [open, setOpen] = useState(false);
-  const kind = change.before == null ? "add" : change.after == null ? "del" : "edit";
+  const kind =
+    change.before == null ? "add" : change.after == null ? "del" : "edit";
   return (
     <details
       className="projectRunDiff"
@@ -240,56 +250,66 @@ function FileDiff({ change }: { change: FileChange }) {
   );
 }
 
-function FileDiffBody({ change }: { change: FileChange }) {
-  const before = change.before ?? "",
-    after = change.after ?? "";
-  const parts = useMemo(
-    () =>
-      before.length + after.length < 300000
-        ? diffLines(before, after, { timeout: 120 })
-        : undefined,
-    [before, after],
-  );
-  if (before === after) {
-    return (
-      <p className="projectRunHint">
-        {change.before == null
-          ? "新增空文件"
-          : change.after == null
-            ? "删除空文件"
-            : "文件内容没有变化"}
-      </p>
-    );
-  }
-  return parts ? (
-    <pre className="patch">
-      {parts.map((part, index) => (
-        <span
-          key={index}
-          className={part.added ? "add" : part.removed ? "del" : ""}
-        >
-          {part.value}
-        </span>
-      ))}
-    </pre>
-  ) : (
-    <div className="projectRunFullFiles">
-      <small>文件较大或差异计算超时，按修改前后展示</small>
-      <details>
-        <summary>修改前</summary>
-        <TextOutput value={change.before == null ? "（文件不存在）" : before || "（空文件）"} />
-      </details>
-      <details>
-        <summary>修改后</summary>
-        <TextOutput value={change.after == null ? "（文件不存在）" : after || "（空文件）"} />
-      </details>
-    </div>
+type RunView = {
+  expanded: boolean;
+  allDetails?: boolean;
+  details: Record<number, boolean>;
+};
+// Virtuoso recycles message rows. Cache disclosure choices, never source text.
+const recentViews = new Map<number, RunView>();
+
+function RunTime({
+  created,
+  elapsed,
+  active,
+}: {
+  created?: number;
+  elapsed?: number | null;
+  active: boolean;
+}) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!active || !created) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [active, created]);
+  const duration = active && created ? now - created : elapsed;
+  if (duration == null) return null;
+  return (
+    <span className="projectRunDuration">
+      {active ? "总用时" : "用时"} {elapsedTime(duration)}
+    </span>
   );
 }
 
-export function ProjectRun({ mid, state }: { mid: number; state: string }) {
+type ProjectRunProps = {
+  mid: number;
+  state: string;
+  created?: number;
+  elapsed?: number | null;
+  children?: ReactNode;
+};
+
+export function ProjectRun({
+  mid,
+  state,
+  created,
+  elapsed,
+  children,
+}: ProjectRunProps) {
   const [run, setRun] = useState<Run>();
-  const [expanded, setExpanded] = useState(false);
+  const [view, setView] = useState<RunView>(
+    () => recentViews.get(mid) || { expanded: false, details: {} },
+  );
+  const { expanded, details } = view;
+  const panelId = useId();
+  const [undoError, setUndoError] = useState("");
+  useEffect(() => {
+    recentViews.delete(mid);
+    recentViews.set(mid, view);
+    if (recentViews.size > 80)
+      recentViews.delete(recentViews.keys().next().value!);
+  }, [mid, view]);
   const [error, setError] = useState("");
   const [pending, setPending] = useState<number>();
   const reload = useRef<() => Promise<void>>(async () => {});
@@ -361,13 +381,14 @@ export function ProjectRun({ mid, state }: { mid: number; state: string }) {
     if (lock.current) return;
     lock.current = true;
     setPending(step.id);
+    setUndoError("");
     setError("");
     try {
       if (allow === undefined) {
         const recovery = step.state === "interrupted" || step.state === "error";
         if (
           !(await confirm(
-            `${recovery ? "这一步曾中断或失败，将先核对实际文件，再尝试恢复操作前的内容。" : "将恢复这一步修改前的文件内容；本步新建的文件会被删除，删除的文件会被恢复。"}\n\n涉及文件：\n${(step.changes || []).map((change) => change.path).join("\n")}\n\n如文件在此后又被修改，将拒绝撤销，请先撤销后续相关步骤或手动检查。终端命令产生的改动不包含在此操作中。`,
+            `${recovery ? "这一步曾中断或失败，将先核对实际文件，再尝试恢复操作前的内容。" : "将恢复这一步修改前的文件内容。本步新建的文件会被删除，删除的文件会被恢复。"}\n\n涉及文件：\n${(step.changes || []).map((change) => change.path).join("\n")}\n\n如文件在此后又被修改，将拒绝撤销，请先撤销后续相关步骤或手动检查。终端命令产生的改动不包含在此操作中。`,
             {
               title: recovery ? "核对并恢复文件" : "撤销文件改动",
               confirmLabel: recovery ? "核对并恢复" : "确认撤销",
@@ -385,191 +406,330 @@ export function ProjectRun({ mid, state }: { mid: number; state: string }) {
       setPending(undefined);
     }
   }
-  const steps = run?.steps || [];
+
+  const steps = run?.steps ?? [];
   const active = state === "running" && (run?.active ?? true);
   const last = steps.at(-1);
   const waiting = active && last?.state === "waiting";
   const progress = active ? run?.progress : null;
   const status = active ? projectStatus(progress, last) : null;
   const root = displayProjectPath(run?.root || "");
-  const visible = expanded ? steps : steps.slice(-4);
-  return (
-    <section
-      className="projectRun"
-      aria-label="项目编程运行记录"
-      data-agent-mid={mid}
-    >
-      <header className="projectRunHeader">
-        {waiting ? (
-          <ShieldCheck />
-        ) : progress?.paused ? (
-          <Pause />
-        ) : active ? (
-          <LoaderCircle className="projectRunSpinner" />
-        ) : (
-          <Code2 />
-        )}
-        <div>
-          <b>项目编程</b>
-          <small role="status" data-agent-phase={progress?.phase}>
-            {status?.label ??
-              (state === "stopped"
-                ? "任务已停止"
-                : state === "failed"
-                  ? "任务未完成"
-                  : "本轮操作记录")}
-          </small>
-          {status?.metrics && (
-            <div className="projectRunProgress" aria-label="当前模型请求">
-              {status.metrics.map((metric) => (
-                <span key={metric}>{metric}</span>
-              ))}
-            </div>
-          )}
-          {status?.hint && (
-            <small className="projectRunWaitHint">{status.hint}</small>
-          )}
-        </div>
-        <span>{steps.length ? `${steps.length} 步` : ""}</span>
-      </header>
-      {root && (
-        <div className="projectRunRoot" title={root}>
-          {root}
-        </div>
-      )}
-      {!active && !steps.length && !error && (
-        <p className="projectRunEmpty">本轮没有执行项目操作。</p>
-      )}
-      {steps.length > 4 && (
+  const summary = useMemo(
+    () => (run && !active ? summarizeProjectChanges(run.steps) : null),
+    [run, active],
+  );
+  const canUndo =
+    !!summary?.stepIds.length &&
+    !summary.files.some((file) => file.patches?.length) &&
+    summary.stepIds.every((id) => steps.some((s) => s.id === id && s.canUndo));
+  const failures = steps.filter(
+    (step) => step.state === "error" || step.state === "interrupted",
+  ).length;
+  const needsRecovery = steps.some(
+    (s) => s.canUndo && ["error", "interrupted"].includes(s.state),
+  );
+  const past = waiting ? steps.slice(0, -1) : steps;
+  const isOpen = (step: Step) =>
+    details[step.id] ??
+    view.allDetails ??
+    (step.state === "running" || step.state === "approved");
+  const allOpen = past.length > 0 && past.every(isOpen);
+  const visible = expanded ? past : active && !waiting ? past.slice(-1) : [];
+
+  async function undoTurn() {
+    if (!summary || !canUndo || lock.current || active) return;
+    lock.current = true;
+    setUndoError("");
+    try {
+      if (
+        !(await confirm(
+          "将恢复以下文件在本轮开始前的内容，包括删除本轮新建的文件。\n\n" +
+            summary.files.map((file) => file.path).join("\n") +
+            "\n\n如果文件后来又被修改，应用会拒绝撤销。终端命令造成的改动不会撤销。",
+          { title: "撤销本轮文件改动？", confirmLabel: "确认撤销" },
+        ))
+      )
+        return;
+      setPending(-1);
+      await api("agentUndoAll", { mid, steps: summary.stepIds });
+      await reload.current();
+    } catch (reason) {
+      setUndoError(String(reason));
+      await reload.current();
+    } finally {
+      lock.current = false;
+      setPending(undefined);
+    }
+  }
+
+  function stepView(step: Step, pinned = false) {
+    const open = pinned || isOpen(step);
+    const toggle = pinned
+      ? undefined
+      : () =>
+          setView((prev) => ({
+            ...prev,
+            details: { ...prev.details, [step.id]: !open },
+          }));
+    const command =
+      step.tool === "run_command" || typeof step.input?.command === "string";
+    const changes = step.changes || [];
+    const output = projectStepOutput(step.output);
+    const problem = step.state === "error" ? projectStepProblem(output) : "";
+    return (
+      <div
+        className="projectRunStep"
+        data-agent-step={step.id}
+        data-state={step.state}
+        key={step.id}
+        data-open={open}
+      >
         <button
           type="button"
-          className="projectRunExpand"
-          onClick={() => setExpanded(!expanded)}
+          className="projectStepToggle"
+          onClick={toggle}
+          aria-expanded={open}
+          disabled={!toggle}
         >
-          <ChevronDown />
-          {expanded ? "只显示最近步骤" : `展开全部 ${steps.length} 步`}
-        </button>
-      )}
-      {visible.map((step) => {
-        const command =
-          step.tool === "run_command" ||
-          typeof step.input?.command === "string";
-        const changes = step.changes || [];
-        const output = projectStepOutput(step.output);
-        const problem =
-          step.state === "error" ? projectStepProblem(output) : "";
-        return (
-          <details
-            className="projectRunStep"
-            data-agent-step={step.id}
-            data-state={step.state}
-            key={step.id}
-            open={
-              step.state === "waiting" ||
-              step.state === "approved" ||
-              step.state === "running"
-            }
-          >
-            <summary>
-              {command ? (
-                <Terminal />
-              ) : step.state === "done" ? (
-                <Check />
-              ) : (
-                <Code2 />
-              )}
-              <span>
-                {step.title || step.tool}
-                {problem && (
-                  <span className="projectRunProblem">
-                    {!command &&
-                    typeof step.input?.path === "string" &&
-                    step.input.path
-                      ? displayProjectPath(step.input.path) + " · "
-                      : ""}
-                    {problem}
-                  </span>
-                )}
+          <span className="stepSeq">{steps.indexOf(step) + 1}</span>
+          {step.state === "error" ? (
+            <AlertCircle />
+          ) : command ? (
+            <Terminal />
+          ) : step.state === "done" ? (
+            <Check />
+          ) : (
+            <Code2 />
+          )}
+          <span className="stepTitle">
+            {step.title || step.tool}
+            {problem && (
+              <span className="projectRunProblem">
+                {!command &&
+                typeof step.input?.path === "string" &&
+                step.input.path
+                  ? displayProjectPath(step.input.path) + " · "
+                  : ""}
+                {problem}
               </span>
-              <small>{states[step.state] || step.state}</small>
-            </summary>
-            <div className="projectRunStepBody">
-              {command ? (
-                <>
-                  <small>
-                    {step.input?.cwd && step.input.cwd !== "."
-                      ? `项目子目录 ${String(step.input.cwd)}`
-                      : "项目根目录"}{" "}
-                    · 超时 {String(step.input?.timeout_secs ?? 120)} 秒
-                  </small>
-                  <CommandPreview command={step.input?.command} />
-                  {step.state === "waiting" && (
-                    <p className="projectRunHint">
-                      命令可访问本机账号有权访问的文件，输出会发送给模型。命令造成的改动无法一键撤销。
-                    </p>
-                  )}
-                </>
-              ) : (
-                <FileOutput step={step} value={output} />
-              )}
-              {changes.map((change, index) => (
-                <FileDiff key={`${change.path}-${index}`} change={change} />
-              ))}
-              {command && output != null && <CommandOutput value={output} />}
-              {step.state === "waiting" && active && (
-                <div className="projectRunActions">
-                  <button
-                    type="button"
-                    disabled={pending !== undefined}
-                    onClick={() => void act(step, false)}
-                  >
-                    <X />
-                    拒绝
-                  </button>
-                  <button
-                    type="button"
-                    className="primary"
-                    disabled={pending !== undefined}
-                    onClick={() => void act(step, true)}
-                  >
-                    <ShieldCheck />
-                    {pending === step.id
-                      ? "正在提交…"
-                      : command
-                        ? "允许本次命令"
-                        : "允许本次修改"}
-                  </button>
-                </div>
-              )}
-              {!active && step.canUndo === true && !command && (
-                <div className="projectRunActions">
-                  <button
-                    type="button"
-                    className="outline"
-                    disabled={pending !== undefined}
-                    onClick={() => void act(step)}
-                  >
-                    <RotateCcw />
-                    {pending === step.id
-                      ? "正在撤销…"
-                      : step.state === "done"
-                        ? "撤销此步文件改动"
-                        : "核对并恢复文件"}
-                  </button>
-                </div>
+            )}
+          </span>
+          <small>{states[step.state] || step.state}</small>
+          {toggle && <ChevronRight aria-hidden="true" />}
+        </button>
+        {open && (
+          <div className="projectRunStepBody">
+            {command ? (
+              <>
+                <small>
+                  {step.input?.cwd && step.input.cwd !== "."
+                    ? `项目子目录 ${String(step.input.cwd)}`
+                    : "项目根目录"}{" "}
+                  · 超时 {String(step.input?.timeout_secs ?? 120)} 秒
+                </small>
+                <CommandPreview command={step.input?.command} />
+                {step.state === "waiting" && (
+                  <p className="projectRunHint">
+                    命令可访问本机账号有权访问的文件，输出会发送给模型。命令造成的改动无法一键撤销。
+                  </p>
+                )}
+              </>
+            ) : (
+              <FileOutput step={step} value={output} />
+            )}
+            {changes.map((change, index) => (
+              <FileDiff key={`${change.path}-${index}`} change={change} />
+            ))}
+            {command && output != null && <CommandOutput value={output} />}
+            {step.state === "waiting" && active && (
+              <div className="projectRunActions">
+                <button
+                  type="button"
+                  disabled={pending !== undefined}
+                  onClick={() => void act(step, false)}
+                >
+                  <X />
+                  拒绝
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={pending !== undefined}
+                  onClick={() => void act(step, true)}
+                >
+                  <ShieldCheck />
+                  {pending === step.id
+                    ? "正在提交…"
+                    : command
+                      ? "允许本次命令"
+                      : "允许本次修改"}
+                </button>
+              </div>
+            )}
+            {!active && step.canUndo === true && !command && (
+              <div className="projectRunActions">
+                <button
+                  type="button"
+                  className="outline"
+                  disabled={pending !== undefined}
+                  onClick={() => void act(step)}
+                >
+                  <RotateCcw />
+                  {pending === step.id
+                    ? "正在撤销…"
+                    : step.state === "done"
+                      ? "撤销此步文件改动"
+                      : "核对并恢复文件"}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+  return (
+    <>
+      <section
+        className="projectRun"
+        aria-label="项目编程运行记录"
+        data-agent-mid={mid}
+        data-active={active}
+      >
+        <button
+          type="button"
+          className="projectRunToggle"
+          aria-expanded={expanded}
+          aria-controls={panelId}
+          onClick={() =>
+            setView((prev) => ({ ...prev, expanded: !prev.expanded }))
+          }
+          title={expanded ? "收起执行记录" : "展开执行记录"}
+        >
+          {waiting ? (
+            <ShieldCheck />
+          ) : progress?.paused ? (
+            <Pause />
+          ) : active ? (
+            <LoaderCircle className="projectRunSpinner" />
+          ) : null}
+          {active && (
+            <span
+              className="projectLiveStatus"
+              role="status"
+              data-agent-phase={progress?.phase}
+            >
+              {status?.label}
+            </span>
+          )}
+          {!active && state !== "done" && state !== "running" && (
+            <span>{state === "stopped" ? "已停止" : "未完成"}</span>
+          )}
+          <RunTime created={created} elapsed={elapsed} active={active} />
+          {steps.length > 0 ? (
+            <span>{steps.length} 步</span>
+          ) : (
+            !active && <span>{run ? "未执行操作" : "执行记录"}</span>
+          )}
+          {!!failures && (
+            <span className="projectFailures">{failures} 步异常</span>
+          )}
+          <ChevronRight aria-hidden="true" />
+        </button>
+        {active && status?.metrics && (
+          <div className="projectRunProgress" aria-label="当前模型请求">
+            {status.metrics.map((metric) => (
+              <span key={metric}>{metric}</span>
+            ))}
+          </div>
+        )}
+        {status?.hint && (
+          <small className="projectRunWaitHint">{status.hint}</small>
+        )}
+        <div id={panelId} className="projectTimeline" data-expanded={expanded}>
+          {expanded && (
+            <div className="projectRunToolbar">
+              <div className="projectRunRoot" title={root}>
+                {root}
+              </div>
+              {past.length > 0 && (
+                <button
+                  type="button"
+                  className="projectDetailsToggle"
+                  onClick={() =>
+                    setView((prev) => ({
+                      ...prev,
+                      allDetails: !allOpen,
+                      details: {},
+                    }))
+                  }
+                >
+                  {allOpen ? "收起全部详情" : "展开全部详情"}
+                </button>
               )}
             </div>
-          </details>
-        );
-      })}
-      {error && (
-        <div className="projectRunError" role="alert">
-          <span>{error}</span>
-          <button type="button" onClick={() => void reload.current()}>
-            重新读取
-          </button>
+          )}
+          {expanded && !steps.length && (
+            <small className="projectRunEmpty">本轮尚无项目操作。</small>
+          )}
+          {visible.length > 0 && (
+            <div
+              className="projectRunSteps"
+              key={expanded ? "history" : "latest"}
+              tabIndex={expanded ? 0 : undefined}
+              aria-label={expanded ? "全部执行步骤" : "最近一步"}
+            >
+              {visible.map((step) => stepView(step))}
+            </div>
+          )}
         </div>
+        {waiting && last && (
+          <div className="projectApproval">{stepView(last, true)}</div>
+        )}
+        {needsRecovery && !expanded && (
+          <button
+            className="projectRecovery"
+            onClick={() =>
+              setView({
+                expanded: true,
+                details: Object.fromEntries(
+                  steps
+                    .filter((s) => s.canUndo && s.state !== "done")
+                    .map((s) => [s.id, true]),
+                ),
+              })
+            }
+          >
+            有中断的写入，核对并恢复文件
+          </button>
+        )}
+        {error && (
+          <div className="projectRunError" role="alert">
+            <span>{error}</span>
+            <button type="button" onClick={() => void reload.current()}>
+              重新读取
+            </button>
+          </div>
+        )}
+      </section>
+      {children}
+      {summary && (
+        <ProjectFiles
+          summary={summary}
+          canUndo={canUndo && !needsRecovery}
+          pending={pending !== undefined}
+          onUndo={() => void undoTurn()}
+          error={undoError}
+        />
       )}
-    </section>
+      {summary &&
+        !summary.stepIds.length &&
+        steps.some((s) => s.state === "undone") && (
+          <small className="projectReverted">
+            <RotateCcw />
+            本轮文件改动已撤销
+          </small>
+        )}
+    </>
   );
 }

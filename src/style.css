@@ -552,12 +552,36 @@ article {
 }
 .user .bubble {
   flex: 0 1 auto;
-  max-width: 83%;
+  max-width: 82%;
 }
 .user .plain {
-  padding: 12px 17px;
-  background: var(--shade);
-  border-radius: 17px 17px 5px 17px;
+  padding: 10px 17px;
+  background: color-mix(in srgb, #557beb 13%, var(--bg));
+  color: var(--text);
+  border-radius: 20px;
+  line-height: 1.65;
+}
+:root[data-mode="dark"] .user .plain {
+  background: color-mix(in srgb, #325cad 48%, var(--bg));
+  color: #f4f7ff;
+}
+article.projectReply {
+  padding-top: 5px;
+}
+.projectReply .byline {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 0;
+  height: auto;
+}
+.projectReply .tools {
+  margin-top: 10px;
+}
+.projectReply .tools button:hover {
+  color: var(--text);
+}
+.projectReply .bubble > .plain:empty {
+  display: none;
 }
 .plain,
 pre {

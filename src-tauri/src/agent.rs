@@ -11,7 +11,7 @@ use reqwest::Client;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value as V};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Instant,
@@ -236,13 +236,89 @@ fn undo_step(db: &Connection, mid: i64, step: i64) -> Result<()> {
     if !undoable(&root, &state, &output, &changes) {
         return Err("文件未写入、已撤销或内容已变化，请重新核对".into());
     }
-    workspace_tools::undo(&root, &changes)?;
-    tx.execute(
-        "UPDATE agent_steps SET state='undone' WHERE id=? AND mid=?",
-        params![step, mid],
-    )
-    .map_err(err)?;
-    tx.commit().map_err(err)
+    commit_undo(tx, mid, &root, &[step], &changes)
+}
+
+fn undo_all(db: &Connection, mid: i64, steps: &[i64]) -> Result<()> {
+    const STALE: &str = "本轮文件改动记录已变化，请刷新后再撤销";
+    if steps.is_empty() || steps.len() > CALL_LIMIT {
+        return Err("缺少有效的文件改动记录".into());
+    }
+    let mut expected: HashSet<_> = steps.iter().copied().collect();
+    if expected.len() != steps.len() {
+        return Err(STALE.into());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
+    let root = bound(&tx, mid)?;
+    ensure_idle(&tx, &root)?;
+    // Never accept paths, snapshots or subsets from the UI. Rebuild the
+    // complete chronological chain from successfully applied file operations.
+    let mut net: Vec<Change> = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id,output,changes FROM agent_steps WHERE mid=? AND state='done'
+             AND tool IN ('write_file','replace_text','delete_file','move_file')
+             AND changes<>'[]' ORDER BY seq",
+            )
+            .map_err(err)?;
+        let mut rows = stmt.query([mid]).map_err(err)?;
+        while let Some(row) = rows.next().map_err(err)? {
+            let id: i64 = row.get(0).map_err(err)?;
+            let output: V =
+                serde_json::from_str(&row.get::<_, String>(1).map_err(err)?).map_err(err)?;
+            let changes: Vec<Change> =
+                serde_json::from_str(&row.get::<_, String>(2).map_err(err)?).map_err(err)?;
+            if !undoable(&root, "done", &output, &changes) {
+                continue;
+            }
+            if !expected.remove(&id) {
+                return Err(STALE.into());
+            }
+            for change in changes {
+                if let Some(previous) = net.iter_mut().find(|item| item.path == change.path) {
+                    if previous.after != change.before {
+                        return Err(format!(
+                            "{} 在本轮两次编辑之间发生了其他修改，无法整轮撤销。请逐步核对。",
+                            change.path
+                        ));
+                    }
+                    previous.after = change.after;
+                } else {
+                    net.push(change);
+                }
+            }
+        }
+    }
+    if !expected.is_empty() {
+        return Err(STALE.into());
+    }
+    commit_undo(tx, mid, &root, steps, &net)
+}
+
+fn commit_undo(
+    tx: rusqlite::Transaction<'_>,
+    mid: i64,
+    root: &Path,
+    steps: &[i64],
+    changes: &[Change],
+) -> Result<()> {
+    // Stage every receipt first. A failed preflight or write rolls back the
+    // whole transaction. If COMMIT fails, restore the checked on-disk state.
+    for step in steps {
+        if tx
+            .execute(
+                "UPDATE agent_steps SET state='undone' WHERE id=? AND mid=?",
+                params![step, mid],
+            )
+            .map_err(err)?
+            != 1
+        {
+            return Err("文件改动记录已失效".into());
+        }
+    }
+    workspace_tools::undo(root, changes, || tx.commit().map_err(err))
 }
 
 pub fn handle(app: &AppHandle, ws: &Workspace, db: &Connection, a: &V) -> Result<V> {
@@ -309,8 +385,8 @@ pub fn handle(app: &AppHandle, ws: &Workspace, db: &Connection, a: &V) -> Result
         }
         error
     })?;
-    let step = a["step"].as_i64().ok_or("缺少操作编号")?;
     if a["op"] == "agentApprove" {
+        let step = a["step"].as_i64().ok_or("缺少操作编号")?;
         if !active {
             return Err("这轮任务已经结束".into());
         }
@@ -333,11 +409,17 @@ pub fn handle(app: &AppHandle, ws: &Workspace, db: &Connection, a: &V) -> Result
             .remove(&(mid, step))
             .ok_or("该批准请求已失效")?;
         sender.send(allow).map_err(|_| "任务已停止".to_string())?;
-    } else if a["op"] == "agentUndo" {
+    } else if a["op"] == "agentUndo" || a["op"] == "agentUndoAll" {
         if active {
             return Err("请先等待任务结束或停止，再撤销文件改动".into());
         }
-        undo_step(db, mid, step)?;
+        if a["op"] == "agentUndoAll" {
+            let steps: Vec<i64> =
+                serde_json::from_value(a["steps"].clone()).map_err(|_| "缺少文件改动编号")?;
+            undo_all(db, mid, &steps)?;
+        } else {
+            undo_step(db, mid, a["step"].as_i64().ok_or("缺少操作编号")?)?;
+        }
     } else {
         return Err("未知的项目操作".into());
     }
@@ -1304,6 +1386,205 @@ mod tests {
         undo_step(&db, 2, 3).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
         assert!(undo_step(&db, 2, 3).is_err());
+    }
+
+    fn file_step(db: &Connection, id: i64, tool: &str, changes: V) {
+        db.execute(
+            "INSERT INTO agent_steps(id,mid,seq,title,tool,state,input,output,changes)
+             VALUES(?1,2,?1,'edit',?2,'done','{}',?3,?4)",
+            params![
+                id,
+                tool,
+                json!({"applied":true}).to_string(),
+                changes.to_string()
+            ],
+        )
+        .unwrap();
+    }
+
+    fn undone_count(db: &Connection) -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM agent_steps WHERE state='undone'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn turn_undo_combines_edits_moves_additions_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = project(&root);
+        file_step(
+            &db,
+            1,
+            "replace_text",
+            json!([{"path":"a","before":"old","after":"first"}]),
+        );
+        file_step(
+            &db,
+            2,
+            "write_file",
+            json!([{"path":"a","before":"first","after":"second"}]),
+        );
+        file_step(
+            &db,
+            3,
+            "move_file",
+            json!([
+                {"path":"b","before":null,"after":"second"},
+                {"path":"a","before":"second","after":null}
+            ]),
+        );
+        file_step(
+            &db,
+            4,
+            "move_file",
+            json!([
+                {"path":"c","before":null,"after":"second"},
+                {"path":"b","before":"second","after":null}
+            ]),
+        );
+        file_step(
+            &db,
+            5,
+            "write_file",
+            json!([{"path":"new","before":null,"after":""}]),
+        );
+        file_step(
+            &db,
+            6,
+            "delete_file",
+            json!([{"path":"removed","before":"deleted","after":null}]),
+        );
+        std::fs::write(root.join("c"), "second").unwrap();
+        std::fs::write(root.join("new"), "").unwrap();
+        let steps = [6, 5, 4, 3, 2, 1];
+        undo_all(&db, 2, &steps).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "old");
+        assert_eq!(
+            std::fs::read_to_string(root.join("removed")).unwrap(),
+            "deleted"
+        );
+        for path in ["b", "c", "new"] {
+            assert!(!root.join(path).exists());
+        }
+        assert_eq!(undone_count(&db), 6);
+        assert!(undo_all(&db, 2, &steps).is_err());
+        assert!(undo_step(&db, 2, 6).is_err());
+    }
+
+    #[test]
+    fn turn_undo_checks_all_snapshots_and_ignores_unapplied_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = project(&root);
+        for id in 1..=6 {
+            let name = format!("file{id}");
+            std::fs::write(root.join(&name), "new").unwrap();
+            let tool = if id == 6 { "run_command" } else { "write_file" };
+            file_step(
+                &db,
+                id,
+                tool,
+                json!([{"path":name,"before":"old","after":"new"}]),
+            );
+        }
+        db.execute_batch(
+            "UPDATE agent_steps SET state='denied' WHERE id=3;
+            UPDATE agent_steps SET output='null' WHERE id=4;
+            UPDATE agent_steps SET state='interrupted' WHERE id=5;",
+        )
+        .unwrap();
+        for requested in [
+            &[][..],
+            &[1],
+            &[1, 2, 2],
+            &[1, 2, 3],
+            &[1, 2, 4],
+            &[1, 2, 5],
+            &[1, 2, 6],
+        ] {
+            assert!(undo_all(&db, 2, requested).is_err());
+        }
+        std::fs::write(root.join("file1"), "external").unwrap();
+        assert!(undo_all(&db, 2, &[1, 2]).unwrap_err().contains("file1"));
+        assert_eq!(undone_count(&db), 0);
+        assert_eq!(
+            std::fs::read_to_string(root.join("file1")).unwrap(),
+            "external"
+        );
+        assert_eq!(std::fs::read_to_string(root.join("file2")).unwrap(), "new");
+        std::fs::write(root.join("file1"), "new").unwrap();
+        db.execute("UPDATE messages SET state='running' WHERE id=2", [])
+            .unwrap();
+        assert!(undo_all(&db, 2, &[1, 2]).is_err());
+        db.execute("UPDATE messages SET state='done' WHERE id=2", [])
+            .unwrap();
+        undo_step(&db, 2, 2).unwrap();
+        assert!(undo_all(&db, 2, &[1, 2]).is_err());
+        undo_all(&db, 2, &[1]).unwrap();
+        assert_eq!(undone_count(&db), 2);
+        for id in 3..=6 {
+            assert_eq!(
+                std::fs::read_to_string(root.join(format!("file{id}"))).unwrap(),
+                "new"
+            );
+        }
+    }
+
+    #[test]
+    fn turn_undo_protects_external_changes_between_edits_and_on_rebind() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = project(&root);
+        file_step(
+            &db,
+            1,
+            "write_file",
+            json!([{"path":"demo","before":"old","after":"first"}]),
+        );
+        file_step(
+            &db,
+            2,
+            "replace_text",
+            json!([{"path":"demo","before":"external","after":"new"}]),
+        );
+        std::fs::write(root.join("demo"), "new").unwrap();
+        assert!(undo_all(&db, 2, &[1, 2]).unwrap_err().contains("demo"));
+        assert_eq!(std::fs::read_to_string(root.join("demo")).unwrap(), "new");
+        assert_eq!(undone_count(&db), 0);
+        undo_step(&db, 2, 2).unwrap();
+        db.execute("UPDATE projects SET root='other'", []).unwrap();
+        assert!(undo_all(&db, 2, &[1]).is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join("demo")).unwrap(),
+            "external"
+        );
+    }
+
+    #[test]
+    fn turn_undo_reverts_files_if_receipt_commit_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = project(&root);
+        file_step(
+            &db,
+            1,
+            "write_file",
+            json!([{"path":"demo","before":"old","after":"new"}]),
+        );
+        std::fs::write(root.join("demo"), "new").unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON;
+            CREATE TABLE fail_on_commit (mid INTEGER REFERENCES messages(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER reject_undo AFTER UPDATE OF state ON agent_steps
+            BEGIN INSERT INTO fail_on_commit VALUES(99); END;").unwrap();
+        assert!(undo_all(&db, 2, &[1])
+            .unwrap_err()
+            .contains("无法保存撤销记录"));
+        assert_eq!(undone_count(&db), 0);
+        assert_eq!(std::fs::read_to_string(root.join("demo")).unwrap(), "new");
     }
 
     #[test]

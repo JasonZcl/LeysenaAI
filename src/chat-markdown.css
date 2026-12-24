@@ -1,0 +1,151 @@
+/* Keep document previews and exported pages independent of the chat theme. */
+article .md {
+  display: flow-root;
+  overflow: visible;
+  word-break: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.75;
+}
+article .md :is(p, ul, ol, blockquote, .chatCodeBlock, .chatTableScroll) {
+  margin: 0 0 0.8em;
+}
+article .md :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 1.05em;
+  line-height: 1.48;
+  margin: 1.15em 0 0.5em;
+  font-weight: 650;
+}
+article .md h1 {
+  font-size: 1.3em;
+}
+article .md h2 {
+  font-size: 1.16em;
+}
+article .md :is(ul, ol) {
+  padding-inline-start: 1.6em;
+}
+article .md li + li {
+  margin-top: 0.24em;
+}
+article .md li::marker {
+  color: var(--muted);
+}
+article .md li :is(ul, ol) {
+  margin-top: 0.24em;
+}
+article .md blockquote {
+  padding: 0.1em 0 0.1em 1em;
+  border-left: 3px solid color-mix(in srgb, var(--muted) 52%, var(--line));
+}
+article .md hr {
+  margin: 1.2em 0;
+  border: none;
+  border-top: 1px solid var(--line);
+}
+article .md > :first-child {
+  margin-top: 0;
+}
+article .md > :last-child,
+article .md :is(blockquote, li) > :last-child {
+  margin-bottom: 0;
+}
+article .md .textlink {
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+}
+article .md code {
+  font:
+    0.9em/1.55 Consolas,
+    "SFMono-Regular",
+    monospace;
+  padding: 0.13em 0.35em;
+  border-radius: 5px;
+  background: var(--shade);
+  white-space: break-spaces;
+}
+article .md .chatCodeBlock {
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  overflow: hidden;
+  background: var(--paper);
+}
+article .md .chatCodeBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--shade);
+  color: var(--muted);
+  padding: 5px 7px 5px 15px;
+  font-size: 12px;
+}
+article .md .chatCodeLanguage {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+article .md .chatCodeCopy {
+  flex: none;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 7px;
+}
+article .md .chatCodeCopy svg {
+  width: 14px;
+  height: 14px;
+}
+article .md .chatCodeCopy:hover {
+  color: var(--text);
+  background: var(--paper);
+}
+article .md .chatCodeCopy[data-status="copied"] {
+  color: var(--accent);
+}
+article .md .chatCodeCopy[data-status="failed"] {
+  color: var(--danger);
+}
+article .md .chatCodeBlock pre {
+  margin: 0;
+  padding: 13px 15px;
+  max-height: min(55vh, 520px);
+  overflow: auto;
+  background: transparent;
+  border-radius: 0;
+  word-break: normal;
+  overflow-wrap: normal;
+  tab-size: 4;
+}
+article .md .chatCodeBlock code {
+  font: inherit;
+  white-space: pre;
+  padding: 0;
+  background: transparent;
+}
+article .md .chatTableScroll {
+  overflow-x: auto;
+}
+article .md .chatTableScroll table {
+  width: 100%;
+  margin: 0;
+  font-size: 0.94em;
+}
+article .md .chatTableScroll :is(th, td) {
+  min-width: 5em;
+  padding: 8px 10px;
+  vertical-align: top;
+  border: none;
+  border-bottom: 1px solid var(--line);
+}
+article .md .chatTableScroll th {
+  font-weight: 600;
+  background: transparent;
+  text-align: start;
+}
+article .md .chatTableScroll tbody tr:last-child td {
+  border-bottom: none;
+}
+article .md :is(.chatCodeBlock pre, .chatTableScroll):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}

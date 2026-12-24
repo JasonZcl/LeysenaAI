@@ -733,22 +733,46 @@ fn apply_changes(root: &Path, changes: &[Change]) -> Result<()> {
     if changes.is_empty() || changes.len() > 64 {
         return Err("每次修改需包含 1 至 64 个文件".into());
     }
+    apply_batch(root, changes)
+}
+
+// A complete turn can exceed the per-operation limit (each move has two
+// paths). Validate the entire batch before replacing any file.
+fn apply_batch(root: &Path, changes: &[Change]) -> Result<()> {
     let mut names = HashSet::new();
     for change in changes {
-        if !names.insert(change.path.to_lowercase()) {
-            return Err("一次修改不能重复同一路径".into());
+        let path = resolve(root, &change.path, false)?;
+        if !names.insert(path_key(&path)) {
+            return Err(format!("{} 与另一项文件路径重复，请逐步核对", change.path));
         }
         if let Some(body) = &change.after {
             valid_content(body)?;
         }
-        if contents(root, &change.path)? != change.before {
+        if contents(root, &change.path).map_err(|e| format!("{}：{e}", change.path))?
+            != change.before
+        {
             return Err(format!("{} 已变化，请重新读取后操作", change.path));
+        }
+        if change.before != change.after
+            && change.before.is_some()
+            && fs::metadata(&path).map_err(err)?.permissions().readonly()
+        {
+            return Err(format!("{} 为只读文件", change.path));
         }
     }
     for (index, change) in changes.iter().enumerate() {
+        // An intermediate path (e.g. A -> B -> C) may have no net change.
+        // Check it above, but never touch it or remove a nonexistent file.
+        if change.before == change.after {
+            continue;
+        }
         if let Err(error) = write_one(root, change) {
             let mut failed = Vec::new();
-            for previous in changes[..index].iter().rev() {
+            for previous in changes[..index]
+                .iter()
+                .rev()
+                .filter(|c| c.before != c.after)
+            {
                 let inverse = Change {
                     path: previous.path.clone(),
                     before: previous.after.clone(),
@@ -771,9 +795,9 @@ fn apply_changes(root: &Path, changes: &[Change]) -> Result<()> {
     Ok(())
 }
 
-pub fn undo(root: &Path, changes: &[Change]) -> Result<()> {
+pub fn undo(root: &Path, changes: &[Change], commit: impl FnOnce() -> Result<()>) -> Result<()> {
     let root = check_root(root)?;
-    let inverse = changes
+    let mut inverse = changes
         .iter()
         .rev()
         .map(|c| Change {
@@ -782,7 +806,18 @@ pub fn undo(root: &Path, changes: &[Change]) -> Result<()> {
             after: c.before.clone(),
         })
         .collect::<Vec<_>>();
-    apply_changes(&root, &inverse)
+    // Restore missing files before removing their former move destinations.
+    inverse.sort_by_key(|change| change.after.is_none());
+    apply_batch(&root, &inverse)?;
+    if let Err(error) = commit() {
+        return Err(match apply_batch(&root, changes) {
+            Ok(()) => format!("无法保存撤销记录，文件已恢复到撤销前：{error}"),
+            Err(conflict) => {
+                format!("无法保存撤销记录：{error}。恢复文件时发生冲突，请手动核对：{conflict}")
+            }
+        });
+    }
+    Ok(())
 }
 
 pub fn matches_applied(root: &Path, changes: &[Change]) -> bool {
@@ -1123,10 +1158,10 @@ mod tests {
             .plan(&json!({"tool":"delete_file","path":"src/renamed.rs"}))
             .unwrap();
         tools.apply(&remove).unwrap();
-        undo(dir.path(), &remove).unwrap();
-        undo(dir.path(), &rename).unwrap();
+        undo(dir.path(), &remove, || Ok(())).unwrap();
+        undo(dir.path(), &rename, || Ok(())).unwrap();
         fs::write(dir.path().join("src/demo.rs"), "user edit").unwrap();
-        assert!(undo(dir.path(), &replace).is_err());
+        assert!(undo(dir.path(), &replace, || Ok(())).is_err());
         assert_eq!(
             fs::read_to_string(dir.path().join("src/demo.rs")).unwrap(),
             "user edit"

@@ -1530,24 +1530,74 @@ export async function run() {
       () => !!document.querySelector('#send[title="停止生成"]'),
       "running",
     );
-    document.getElementById("pause")!.click();
     await wait(
-      () => !!document.querySelector('#pause[title="继续接收"]'),
-      "paused",
+      () =>
+        document.querySelector(".bot .plain")?.textContent === "模拟" &&
+        !!document.querySelector(".bot .plain .cursor"),
+      "stream-first-delta-visible",
     );
     document.getElementById("pause")!.click();
     await wait(
-      () => !!document.querySelector('#pause[title="暂停接收"]'),
+      () =>
+        !!document.querySelector('#pause[title="继续接收"]') &&
+        !!document
+          .querySelector(".bot .plain")
+          ?.textContent?.includes("已暂停接收"),
+      "paused",
+    );
+    {
+      const prompt = () =>
+        document.querySelector<HTMLTextAreaElement>("#prompt")!;
+      const draftMarker = "暂停期间尚未发送的草稿";
+      set(prompt(), draftMarker);
+      await sleep(60);
+      document.querySelector<HTMLButtonElement>("button.new")!.click();
+      await wait(
+        () =>
+          !document.querySelector(".messages") &&
+          !document.querySelector("#pause") &&
+          prompt().value === "",
+        "stream-new-chat-isolated",
+      );
+      const original = [
+        ...document.querySelectorAll<HTMLButtonElement>(
+          ".sidelist button[title]",
+        ),
+      ].find((item) => item.title === c.title);
+      if (!original) throw Error("running chat missing from sidebar");
+      original.click();
+      await wait(
+        () =>
+          !!document.querySelector('#pause[title="继续接收"]') &&
+          document.querySelector(".bot .plain")?.firstChild?.textContent ===
+            "模拟" &&
+          prompt().value === draftMarker,
+        "stream-remount-restores-text-and-draft",
+      );
+      set(prompt(), "");
+      await sleep(60);
+    }
+    document.getElementById("pause")!.click();
+    await wait(
+      () =>
+        !!document.querySelector('#pause[title="暂停接收"]') &&
+        document.querySelector(".bot .plain")?.textContent === "模拟",
       "resumed",
     );
     document.getElementById("send")!.click();
     await wait(
-      () => document.body.innerText.includes("已停止生成"),
+      () =>
+        document.body.innerText.includes("已停止生成") &&
+        document.querySelector(".bot .plain")?.textContent === "模拟" &&
+        !document.querySelector(".bot .plain .cursor"),
       "cancelled",
     );
     const rows = await api<Msg[]>("messages", { id: c.id });
     if (rows.length !== 6 || rows[5].state !== "stopped")
       throw Error("bad history");
+    if (rows[5].body !== "模拟")
+      throw Error("stopped reply lost or duplicated streamed text");
+    milestones.push("stream-stopped-body-persisted");
     const { encode } = await import("./export");
     const sample =
       "# 测试标题\n## 小节一\n- 模拟回复\n\n| 编号 | 数量 |\n|---|---|\n|001|12|";
@@ -2453,13 +2503,165 @@ export async function run() {
       .map((step) => step.output?.exit_code);
     if (
       codes.join(",") !== "1,0" ||
-      unattendedEdits.length !== 2 ||
+      unattendedEdits.length !== 6 ||
+      unattendedResult.steps.length !== 29 ||
       !unattendedEdits.every((step) => step.canUndo) ||
       (await readOnly()).files[0].text !== "agent-fixed"
     )
       throw Error("unattended edit, test and repair loop incomplete");
-    for (const step of unattendedEdits.reverse())
-      await api("agentUndo", { mid: unattended.mid, step: step.id });
+    const [{ createElement }, { createRoot }, { ProjectRun }, { Message }] =
+      await Promise.all([
+        import("react"),
+        import("react-dom/client"),
+        import("./project-run"),
+        import("./views"),
+      ]);
+    const host = document.createElement("article");
+    host.className = "bot projectReply";
+    host.style.cssText =
+      "position:fixed;inset:8px 10px auto auto;width:min(650px,95vw);max-height:94vh;overflow:auto;z-index:60;background:var(--bg);padding:16px";
+    document.body.append(host);
+    const turn = createRoot(host);
+    const control = (selector: string) =>
+      host.querySelector<HTMLButtonElement>(selector);
+    try {
+      turn.render(
+        createElement(
+          "div",
+          { className: "bubble" },
+          createElement(
+            ProjectRun,
+            {
+              key: unattended.mid,
+              mid: unattended.mid,
+              state: "done",
+              elapsed: 1071788,
+            },
+            createElement(Message, {
+              chat: true,
+              body: [
+                "**已修复测试文件，第二次验证通过。**",
+                "",
+                "> 执行结果",
+                "",
+                "```ts",
+                'const value = "' + "a".repeat(260) + '";',
+                "```",
+                "",
+                "|文件|状态|",
+                "|---|---|",
+                "|demo.rs|通过|",
+              ].join("\n"),
+            }),
+          ),
+        ),
+      );
+      await wait(() => !!control(".projectReview"), "project-change-summary");
+      const codeBox = host.querySelector("pre")!;
+      if (
+        control(".chatCodeLanguage")?.textContent !== "ts" ||
+        control(".chatCodeCopy")?.textContent !== "复制代码" ||
+        !control(".chatTableScroll table") ||
+        !control(".md blockquote") ||
+        codeBox.scrollWidth <= codeBox.clientWidth ||
+        host.scrollWidth > host.clientWidth + 1
+      )
+        throw Error("project chat markdown overflow or missing controls");
+      milestones.push("agent-response-code-table-quote");
+      const toggleSteps = control(".projectRunToggle")!;
+      if (
+        !toggleSteps.textContent?.includes("用时 17 分 51 秒") ||
+        !toggleSteps.textContent.includes("29 步") ||
+        control(".projectRunStep") ||
+        host.querySelectorAll(".projectFileName").length !== 3 ||
+        !host
+          .querySelector(".projectFilesTitle")
+          ?.textContent?.includes("已编辑 5 个文件") ||
+        host.querySelector(".projectFilesTitle .projectCounts")?.textContent !==
+          "+5-1"
+      )
+        throw Error(
+          "wrong elapsed time, duplicate files or intermediate edits counted",
+        );
+      toggleSteps.click();
+      await wait(
+        () => host.querySelectorAll(".projectRunStep").length === 29,
+        "agent-all-29-steps",
+      );
+      const scroller = host.querySelector<HTMLElement>(".projectRunSteps")!;
+      if (
+        scroller.scrollHeight <= scroller.clientHeight ||
+        scroller.clientHeight > innerHeight * 0.45 ||
+        toggleSteps.getAttribute("aria-expanded") !== "true"
+      )
+        throw Error("long project history displaced the reply");
+      control(".projectDetailsToggle")!.click();
+      await wait(
+        () => host.querySelectorAll(".projectRunStepBody").length === 29,
+        "agent-all-29-details",
+      );
+      control(".projectDetailsToggle")!.click();
+      await wait(
+        () => !control(".projectRunStepBody"),
+        "agent-collapse-all-details",
+      );
+      control(".projectStepToggle")!.click();
+      await wait(
+        () => host.querySelectorAll(".projectRunStepBody").length === 1,
+        "agent-toggle-single-detail",
+      );
+      toggleSteps.click();
+      await wait(() => !control(".projectRunStep"), "agent-collapse-timeline");
+      toggleSteps.click();
+      await wait(
+        () => host.querySelectorAll(".projectRunStepBody").length === 1,
+        "agent-remember-single-detail",
+      );
+      toggleSteps.click();
+      await wait(() => !control(".projectRunStep"), "agent-close-timeline");
+      control(".projectMoreFiles")!.click();
+      await wait(
+        () => host.querySelectorAll(".projectFileName").length === 5,
+        "agent-show-more-files",
+      );
+      control(".projectReview")!.click();
+      await wait(
+        () => host.querySelectorAll(".projectFile .projectPatch").length === 5,
+        "agent-inline-changes",
+      );
+      const patch = host.querySelector(
+        ".projectFile .projectPatch",
+      )!.textContent!;
+      if (
+        !patch.includes("before") ||
+        !patch.includes("agent-fixed") ||
+        patch.includes("agent-broken")
+      )
+        throw Error("project summary did not display the net diff");
+      const undoTurn = control('[data-action="undo-turn"]')!;
+      undoTurn.click();
+      await wait(() => !!confirmation(), "agent-undo-turn-confirm");
+      confirmButton("cancel").click();
+      await wait(() => !confirmation(), "agent-undo-turn-cancel");
+      if ((await readOnly()).files[0].text !== "agent-fixed")
+        throw Error("cancelled undo changed a file");
+      undoTurn.click();
+      await wait(() => !!confirmation(), "agent-undo-turn-reconfirm");
+      confirmButton("accept").click();
+      await wait(
+        () => !!control(".projectReverted") && !control(".projectFiles"),
+        "agent-undo-turn-complete",
+      );
+      if (
+        (await api<string[]>("scan", { id: req.id })).some((path) =>
+          path.startsWith("agent-ui-"),
+        )
+      )
+        throw Error("undo left files added by the project turn");
+    } finally {
+      turn.unmount();
+      host.remove();
+    }
     if ((await readOnly()).files[0].text !== "before")
       throw Error("full access edit history could not be restored");
     milestones.push("agent-full-access-no-repeat-approval");
@@ -2482,12 +2684,6 @@ export async function run() {
     });
     let checkedWrongApproval = false;
     let approvedCommands = 0;
-    const [{ createElement }, { createRoot }, { ProjectRun }] =
-      await Promise.all([
-        import("react"),
-        import("react-dom/client"),
-        import("./project-run"),
-      ]);
     const agentHost = document.createElement("div");
     agentHost.style.cssText =
       "position:fixed;inset:16px 16px auto auto;width:600px;max-height:90vh;overflow:auto;z-index:9999;background:var(--surface,#242432);padding:16px";
@@ -2507,6 +2703,11 @@ export async function run() {
       await wait(
         () => !!agentHost.querySelector('[data-agent-phase="retry"]'),
         "agent-model-retry",
+      );
+      agentHost.querySelector<HTMLButtonElement>(".projectRunToggle")!.click();
+      await wait(
+        () => !!agentHost.querySelector(".projectRunRoot"),
+        "agent-running-timeline",
       );
       const rootLabel = agentHost.querySelector<HTMLElement>(".projectRunRoot");
       if (
@@ -2608,6 +2809,21 @@ export async function run() {
           "agent-command-approval-visible-" + step.id,
         );
         if (approvedCommands === 0) {
+          agentHost
+            .querySelector<HTMLButtonElement>(".projectRunToggle")!
+            .click();
+          await wait(
+            () => !!agentHost.querySelector(".projectDetailsToggle"),
+            "agent-approval-expand",
+          );
+          agentHost
+            .querySelector<HTMLButtonElement>(".projectDetailsToggle")!
+            .click();
+          await wait(
+            () =>
+              !!agentHost.querySelector(".projectRunSteps .projectRunOutput"),
+            "agent-history-details",
+          );
           const content = [
             ...agentHost.querySelectorAll(".projectRunOutput"),
           ].map((node) => node.textContent);
@@ -2651,6 +2867,15 @@ export async function run() {
         "agent-command-result-ui",
       );
       for (const [index, code] of [1, 0].entries()) {
+        const commandToggle = agentHost.querySelector<HTMLButtonElement>(
+          `[data-agent-step="${uiCommands[index].id}"] .projectStepToggle`,
+        )!;
+        if (commandToggle.getAttribute("aria-expanded") !== "true")
+          commandToggle.click();
+        await wait(
+          () => commandToggle.getAttribute("aria-expanded") === "true",
+          "agent-command-expanded-" + index,
+        );
         if (
           !agentHost
             .querySelector(

@@ -223,10 +223,32 @@ const server = http.createServer((req, res) => {
         res.writeHead(400);
         return res.end();
       }
-      const action =
-        direct && !actions.length
-          ? { action: "finish", message: "当前会话只有只读分析能力。" }
-          : scenarios[agentMarker][actions.length];
+      let action = scenarios[agentMarker][actions.length];
+      if (direct) {
+        const index = actions.length;
+        if (!index)
+          action = { action: "finish", message: "当前会话只有只读分析能力。" };
+        // Five distinct files and 29 real steps in the isolated project.
+        // A model retry is a call, not an executed step.
+        else if (index >= 6 && index < 10)
+          action = {
+            action: "write_file",
+            title: "新增测试模块 " + index,
+            path: "agent-ui-" + index + ".ts",
+            content: "export const count = " + index + ";\n",
+          };
+        else if (index >= 10 && index < 30)
+          action = {
+            action: "read_file",
+            title: "核对测试结果 " + index,
+            path: "demo.rs",
+          };
+        else if (index === 30)
+          action = {
+            action: "finish",
+            message: "已修复测试文件，第二次验证通过。",
+          };
+      }
       if (!action) {
         res.writeHead(400);
         return res.end();

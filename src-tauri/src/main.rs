@@ -181,7 +181,7 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
             }
             #[cfg(feature="smoke")]
             "testExit"=>{app.exit(0); Ok(V::Null)}
-            "agentStatus"|"agentApprove"|"agentUndo"=>agent::handle(&app,&ws,&db,&a),
+            "agentStatus"|"agentApprove"|"agentUndo"|"agentUndoAll"=>agent::handle(&app,&ws,&db,&a),
             "bind"|"scan"|"source"|"discardReview"=>code::handle(&app,&db,&ws.reviews,&a),
             "applyFile"|"undoFile"=>{
                 let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;

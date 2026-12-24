@@ -16,10 +16,17 @@ export function displayProjectPath(root: string) {
 type StepStatus = { state: string; tool: string };
 type Status = { label: string; metrics?: string[]; hint?: string };
 
-function elapsedTime(ms: number) {
+export function elapsedTime(ms: number) {
   const seconds = Math.max(0, Math.floor(ms / 1000));
   if (seconds < 60) return seconds + " 秒";
-  return Math.floor(seconds / 60) + " 分 " + (seconds % 60) + " 秒";
+  const hours = Math.floor(seconds / 3600);
+  return (
+    (hours ? hours + " 小时 " : "") +
+    (Math.floor(seconds / 60) % 60) +
+    " 分 " +
+    (seconds % 60) +
+    " 秒"
+  );
 }
 
 export function projectStatus(
@@ -60,7 +67,7 @@ export function projectStatus(
         : "等待模型回复";
   const metrics = [
     "第 " + progress.call + " 次调用",
-    "已用 " + elapsedTime(progress.elapsedMs),
+    "本次已用 " + elapsedTime(progress.elapsedMs),
     "已接收 " + progress.receivedChars.toLocaleString("zh-CN") + " 字符",
   ];
   const delayed =

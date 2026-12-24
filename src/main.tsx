@@ -7,6 +7,8 @@ import {
 } from "./actions";
 import { ProjectRun } from "./project-run";
 import { displayProjectPath } from "./project-progress";
+import { ChatStreams } from "./chat-stream";
+import { StreamingBody } from "./streaming-body";
 import { connectionEvent } from "./connection-events";
 import { connectionLabel } from "./providers";
 import { ModelOptions, type Selection } from "./ModelOptions";
@@ -221,8 +223,11 @@ function App() {
   const info = useCallback((s: string) => notice(s), []);
   const approval = useApprovalMode(info);
   const [end, atEnd] = useState(true);
-  const stream = useRef(new Map<number, string>()),
-    rev = useRef(0),
+  const [streams] = useState(() => new ChatStreams());
+  const rev = useRef(0),
+    visit = useRef(0),
+    openRev = useRef(0),
+    loadingHistory = useRef<number | null>(null),
     idRef = useRef(""),
     drafts = useRef(new Map<string, Draft>());
   const focus = useRef<HTMLTextAreaElement>(null),
@@ -518,10 +523,6 @@ function App() {
     const seq = ++rev.current;
     const r = await api<Msg[]>("messages", { id: key });
     if (seq !== rev.current || key !== idRef.current) return;
-    for (const m of r)
-      if (m.state === "running") {
-        m.body = stream.current.get(m.id) || "";
-      }
     loadMessages((prev) =>
       prev.length > 40 && r.length
         ? [...prev.filter((m) => m.id < r[0].id), ...r]
@@ -530,14 +531,16 @@ function App() {
     older((old) => r.length === 40 || old);
   }, []);
   useEffect(() => {
+    let live = true;
     const archive = () =>
       import("./export").then((m) => m.originals(refresh, info));
     void archive();
     const events = [
       listen<Change>("changed", ({ payload: p }) => {
+        if (!live) return;
         if (p.finished) {
           connectionEvent("connection-usage-changed");
-          stream.current.delete(p.mid);
+          streams.finish(p.id, p.mid);
           if (p.mid) {
             void archive();
             void finishReview(p.mid, refresh);
@@ -547,18 +550,11 @@ function App() {
         refresh();
       }),
       listen<Change & { chunk: string }>("delta", ({ payload: p }) => {
-        const value = (stream.current.get(p.mid) || "") + p.chunk;
-        stream.current.set(p.mid, value);
-        if (p.id === idRef.current)
-          loadMessages((prev) =>
-            prev.map((m) =>
-              m.id === p.mid && m.state === "running"
-                ? { ...m, body: value }
-                : m,
-            ),
-          );
+        if (live) streams.append(p.id, p.mid, p.chunk);
       }),
-      listen<string>("workspace-error", ({ payload }) => info(payload)),
+      listen<string>("workspace-error", ({ payload }) => {
+        if (live) info(payload);
+      }),
     ];
     const savedFile = () => {
       refresh();
@@ -571,11 +567,12 @@ function App() {
     };
     window.addEventListener("unhandledrejection", fail);
     return () => {
+      live = false;
       window.removeEventListener("analysis-saved", savedFile);
       events.forEach((v) => void v.then((f) => f()));
       window.removeEventListener("unhandledrejection", fail);
     };
-  }, [info, reload, refresh]);
+  }, [info, reload, refresh, streams]);
   function remember() {
     const k = id || "new:" + folder;
     if (
@@ -592,6 +589,9 @@ function App() {
   function switchTo(c: Chat | null, f = "", keep = false) {
     if (!keep) remember();
     const k = c?.id || "";
+    const version = ++visit.current;
+    openRev.current++;
+    loadingHistory.current = null;
     idRef.current = k;
     rev.current++;
     current(c);
@@ -601,19 +601,24 @@ function App() {
     loadMessages([]);
     setFirst(1000000);
     older(false);
+    atEnd(true);
     go(0);
     show(null);
     write(drafts.current.get(k || "new:" + f) || empty());
     if (c?.profile && meta.profiles.some((p) => p.id === c.profile))
       choose(c.profile);
     if (k) void reload(k);
-    requestAnimationFrame(() => focus.current?.focus());
+    requestAnimationFrame(() => {
+      if (visit.current === version) focus.current?.focus();
+    });
   }
   function home(f = "") {
     switchTo(null, f);
   }
   async function open(key: string) {
+    const seq = ++openRev.current;
     const [c] = await api<Chat[]>("chat", { id: key });
+    if (seq !== openRev.current) return;
     if (!c) {
       info("会话已移除");
       return;
@@ -647,22 +652,48 @@ function App() {
     window.addEventListener("keydown", keys);
     return () => window.removeEventListener("keydown", keys);
   });
+  const followLatest = useCallback(() => {
+    list.current?.scrollToIndex({ index: "LAST", align: "end" });
+  }, []);
   useEffect(() => {
-    if (!end) return;
-    requestAnimationFrame(() =>
-      list.current?.scrollToIndex({ index: "LAST", align: "end" }),
-    );
-  }, [messages.at(-1)?.body, end]);
+    if (!end || page !== 0 || !id) return;
+    const frame = requestAnimationFrame(followLatest);
+    return () => cancelAnimationFrame(frame);
+  }, [
+    id,
+    page,
+    lastMessage?.id,
+    lastMessage?.body,
+    lastMessage?.state,
+    end,
+    followLatest,
+  ]);
   async function previous() {
-    if (!messages.length) return;
+    if (!messages.length || !hasOld || loadingHistory.current !== null) return;
+    const version = visit.current;
+    const revision = rev.current;
     const before = messages[0].id;
-    const r = await api<Msg[]>("messages", { id, before });
-    if (idRef.current !== id) return;
-    older(r.length === 40);
-    if (!r.length) return;
-    setFirst((i) => i - r.length);
-    loadMessages((prev) => [...r, ...prev.filter((m) => m.id >= before)]);
+    loadingHistory.current = version;
+    try {
+      const r = await api<Msg[]>("messages", { id, before });
+      if (
+        visit.current !== version ||
+        idRef.current !== id ||
+        rev.current !== revision
+      )
+        return;
+      older(r.length === 40);
+      if (!r.length) return;
+      setFirst((i) => i - r.length);
+      loadMessages((prev) => [...r, ...prev.filter((m) => m.id >= before)]);
+    } finally {
+      if (loadingHistory.current === version) loadingHistory.current = null;
+    }
   }
+  const latestDraft = useRef(draft);
+  React.useLayoutEffect(() => {
+    latestDraft.current = draft;
+  }, [draft]);
   async function send() {
     if (
       sending ||
@@ -671,6 +702,9 @@ function App() {
       selectionPending.current.has(selectionKey)
     )
       return;
+    // A -> B -> A and different unsaved chats can share the same chat ID.
+    const version = visit.current;
+    const stillHere = () => visit.current === version && idRef.current === id;
     const intent =
       !draft.tool || draft.tool === "search"
         ? scheduleIntent(draft.body, meta.jobs)
@@ -702,6 +736,7 @@ function App() {
         ))
       )
         return;
+      if (!stillHere()) return;
       plan({
         ...scheduleDraft(draft, profile.id, id),
         originChat: id,
@@ -727,6 +762,7 @@ function App() {
       ))
     )
       return;
+    if (!stillHere()) return;
     if (!draft.body.trim() && !draft.files.length && !draft.images.length) {
       focus.current?.focus();
       return;
@@ -747,9 +783,12 @@ function App() {
       const last = messages.at(-1);
       if (last && inherit) {
         if (!activeFolder?.root) requireCodeContext(null);
-        const previous = requireCodeContext(
-          await api<CodeContext[] | null>("codeContext", { id, mid: last.id }),
-        );
+        const context = await api<CodeContext[] | null>("codeContext", {
+          id,
+          mid: last.id,
+        });
+        if (!stillHere()) return;
+        const previous = requireCodeContext(context);
         nextDraft = {
           ...draft,
           tool: "code",
@@ -770,7 +809,7 @@ function App() {
         if (ready.review?.ticket)
           await api("discardReview", { ticket: ready.review.ticket });
       };
-      if (idRef.current !== id) return discard();
+      if (!stillHere()) return discard();
       const sent = await api<Change>("send", {
         ...ready.payload,
         previousCodeId:
@@ -788,20 +827,31 @@ function App() {
       });
       if (ready.review?.reviewId)
         registerReview(sent.mid, ready.review, refresh);
-      drafts.current.delete(id || "new:" + folder);
+      const draftKey = id || "new:" + folder;
+      if (stillHere() || drafts.current.get(draftKey) === draft)
+        drafts.current.delete(draftKey);
       setSelections((previous) => {
+        if (previous[selectionKey] !== selection) return previous;
         const next = { ...previous };
         delete next[selectionKey];
         return next;
       });
-      if (idRef.current !== id) return;
-      write(empty());
+      if (!stillHere()) return;
+      // Only clear the submitted draft, never edits made while awaiting IPC.
+      write((value) => (value === draft ? empty() : value));
       if (!id) {
         const [c] = await api<Chat[]>("chat", { id: sent.id });
+        if (!stillHere()) return;
+        if (!c) {
+          refresh();
+          return info("会话已移除");
+        }
+        const pending = latestDraft.current;
         switchTo(c, "", true);
+        if (pending !== draft) write(pending);
       } else {
         await reload(id);
-        list.current?.scrollToIndex({ index: "LAST", align: "end" });
+        if (stillHere()) followLatest();
       }
       refresh();
     } finally {
@@ -817,18 +867,36 @@ function App() {
     go(0);
   }
   async function attachFiles(files: File[]) {
-    const images = [...draft.images],
-      docs = [...draft.files];
+    const version = visit.current;
+    const images: Picture[] = [];
+    const docs: Attachment[] = [];
     for (const f of files) {
+      if (visit.current !== version) return;
       if (f.type.startsWith("image/")) {
-        if (images.length === 4) throw Error("每轮最多添加 4 张图片");
+        if (draft.images.length + images.length >= 4)
+          throw Error("每轮最多添加 4 张图片");
         images.push(await picture(f));
       } else {
-        if (docs.length === 4) throw Error("每轮最多添加 4 份资料");
+        if (draft.files.length + docs.length >= 4)
+          throw Error("每轮最多添加 4 份资料");
         docs.push(await readFile(f));
       }
     }
-    if (idRef.current === id) write((v) => ({ ...v, files: docs, images }));
+    if (visit.current !== version || idRef.current !== id) return;
+    const currentDraft = latestDraft.current;
+    if (currentDraft.files.length + docs.length > 4)
+      throw Error("每轮最多添加 4 份资料");
+    if (currentDraft.images.length + images.length > 4)
+      throw Error("每轮最多添加 4 张图片");
+    write((v) =>
+      v.files.length + docs.length > 4 || v.images.length + images.length > 4
+        ? v
+        : {
+            ...v,
+            files: [...v.files, ...docs],
+            images: [...v.images, ...images],
+          },
+    );
   }
   function workflow(w: number | null) {
     write((v) => ({
@@ -850,11 +918,28 @@ function App() {
   const shared = { meta, tick, refresh, close, info, open };
   const row = (m: Msg, i: number) => {
     const bot = !m.user;
+    const projectReply = bot && m.tool === "agent";
+    const content =
+      bot && m.state === "done" ? (
+        <Message chat body={m.body} />
+      ) : m.state === "running" ? (
+        <StreamingBody
+          streams={streams}
+          chatId={id}
+          message={m}
+          paused={paused}
+          follow={end && m.id === lastMessage?.id ? followLatest : undefined}
+        />
+      ) : (
+        <div className="plain">{m.body}</div>
+      );
     return (
-      <article className={bot ? "bot" : "user"}>
-        {bot && <img src={logo} />}
+      <article
+        className={projectReply ? "bot projectReply" : bot ? "bot" : "user"}
+      >
+        {bot && !projectReply && <img src={logo} alt="" />}
         <div className="bubble">
-          {bot && (
+          {bot && (!projectReply || replyDetails) && (
             <div className="byline">
               <b>LeysenaAI</b>
               {replyDetails && (
@@ -871,7 +956,7 @@ function App() {
                       {(m.input + (m.output || 0)).toLocaleString()} tokens
                     </button>
                   )}
-                  {m.elapsed != null && (
+                  {!projectReply && m.elapsed != null && (
                     <span>{(m.elapsed / 1000).toFixed(1)} 秒</span>
                   )}
                 </>
@@ -882,10 +967,13 @@ function App() {
             <button
               className="chip"
               onClick={async () => {
+                const version = visit.current;
                 const [r] = await api<{ files: string; images: string }[]>(
                   "attachments",
                   { mid: m.id },
                 );
+                if (visit.current !== version || idRef.current !== id) return;
+                if (!r) return info("原消息已移除");
                 show({
                   pictures: JSON.parse(r.images),
                   files: JSON.parse(r.files),
@@ -901,30 +989,18 @@ function App() {
                 .join(" · ")}
             </button>
           )}
-          {bot && m.tool === "agent" && (
-            <ProjectRun key={m.id} mid={m.id} state={m.state} />
-          )}
-          {bot && m.state === "done" ? (
-            <Message body={m.body} />
+          {projectReply ? (
+            <ProjectRun
+              key={m.id}
+              mid={m.id}
+              state={m.state}
+              created={m.created}
+              elapsed={m.elapsed}
+            >
+              {content}
+            </ProjectRun>
           ) : (
-            <div className="plain">
-              {m.body ||
-                (!bot || m.tool === "agent"
-                  ? ""
-                  : m.state === "running"
-                    ? "正在思考…"
-                    : "")}
-              {m.state === "running" &&
-                (paused ? (
-                  <small>
-                    {m.tool === "agent"
-                      ? "已暂停后续步骤 · 已启动的命令仍会继续运行"
-                      : "已暂停接收 · 服务商可能仍在生成和计费"}
-                  </small>
-                ) : (
-                  m.tool !== "agent" && <i className="cursor" />
-                ))}
-            </div>
+            content
           )}
           {bot && m.state === "done" && m.tool === "code" && (
             <ReviewPanel msg={m} />
@@ -998,16 +1074,26 @@ function App() {
                 messages[i - 1]?.user === 1 && (
                   <button
                     onClick={async () => {
+                      const version = visit.current;
+                      const draftAtClick = latestDraft.current;
                       const x = messages[i - 1];
                       const [raw] = await api<
                         { files: string; images: string }[]
                       >("attachments", { mid: x.id });
-                      write({
+                      if (visit.current !== version || idRef.current !== id)
+                        return;
+                      if (!raw) return info("原消息已移除");
+                      if (latestDraft.current !== draftAtClick)
+                        return info("草稿已更新，已保留当前输入内容。");
+                      const restored: Draft = {
                         body: x.body,
                         workflow: x.workflow,
                         files: JSON.parse(raw.files),
                         images: JSON.parse(raw.images),
-                      });
+                      };
+                      write((value) =>
+                        value === draftAtClick ? restored : value,
+                      );
                       focus.current?.focus();
                     }}
                   >

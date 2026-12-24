@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   displayProjectPath,
+  elapsedTime,
   projectStatus,
   projectStepProblem,
 } from "../src/project-progress.ts";
@@ -14,6 +15,13 @@ const request = {
   retry: false,
   paused: false,
 };
+
+test("turn time is readable across minutes, hours and clock corrections", () => {
+  assert.equal(elapsedTime(-100), "0 秒");
+  assert.equal(elapsedTime(59_999), "59 秒");
+  assert.equal(elapsedTime(1_071_788), "17 分 51 秒");
+  assert.equal(elapsedTime(3_665_000), "1 小时 1 分 5 秒");
+});
 
 test("project paths display drive and UNC paths without changing normal paths", () => {
   assert.equal(
@@ -43,7 +51,7 @@ test("waiting for a call is distinct from a completed tool step", () => {
   assert.match(status.label, /等待模型/);
   assert.deepEqual(status.metrics, [
     "第 16 次调用",
-    "已用 3 分 14 秒",
+    "本次已用 3 分 14 秒",
     "已接收 0 字符",
   ]);
   assert.match(status.hint, /停止生成/);
