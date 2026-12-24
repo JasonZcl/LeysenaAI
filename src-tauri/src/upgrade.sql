@@ -92,6 +92,14 @@ CREATE TABLE IF NOT EXISTS agent_runs(
  mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
  project TEXT NOT NULL,root TEXT NOT NULL,mode TEXT NOT NULL,approval TEXT NOT NULL
 );
+-- Legacy selected-file turns only stored the project id. Rebinding must
+-- invalidate their continuation context, without removing chat messages.
+CREATE TRIGGER IF NOT EXISTS detach_selected_files AFTER UPDATE OF root ON projects
+WHEN OLD.root IS NOT NEW.root
+BEGIN
+ UPDATE code_context SET project='' WHERE project=OLD.id
+ AND NOT EXISTS(SELECT 1 FROM agent_runs a WHERE a.mid=code_context.mid);
+END;
 CREATE TABLE IF NOT EXISTS agent_steps(
  id INTEGER PRIMARY KEY AUTOINCREMENT,mid INTEGER NOT NULL REFERENCES agent_runs(mid) ON DELETE CASCADE,
  seq INTEGER NOT NULL,title TEXT NOT NULL,tool TEXT NOT NULL,state TEXT NOT NULL,

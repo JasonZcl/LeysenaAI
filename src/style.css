@@ -161,7 +161,6 @@ header,
 .byline,
 .tools,
 .choice,
-.suggest,
 .attached {
   display: flex;
   align-items: center;
@@ -410,29 +409,18 @@ main {
   display: block;
 }
 .newChat textarea {
-  min-height: 86px;
+  min-height: 68px;
 }
 .composeTools {
   gap: 5px;
   margin-top: 10px;
 }
 .composeTools button,
-.pick,
-.round {
+.pick {
   font-size: 13px;
   color: var(--muted);
   padding: 6px 8px;
   gap: 6px;
-}
-.round {
-  height: 33px;
-  width: 33px;
-  border: 1px solid var(--line);
-  border-radius: 50%;
-}
-.round svg {
-  width: 19px;
-  height: 19px;
 }
 .pick {
   border-radius: 8px;
@@ -479,12 +467,6 @@ main {
   height: 20px;
   stroke-width: 2.2;
 }
-.suggest {
-  justify-content: center;
-  gap: 10px;
-  margin-top: 19px;
-}
-.suggest button,
 .outline,
 .attached button,
 .chip {
@@ -493,11 +475,6 @@ main {
   color: var(--text);
   border-radius: 11px;
 }
-.suggest button {
-  font-size: 13px;
-  padding: 9px 15px;
-}
-.suggest svg,
 .choice,
 .url {
   color: var(--accent);
@@ -1074,9 +1051,6 @@ input[type="checkbox"] {
   .model {
     max-width: 36%;
   }
-  .suggest button {
-    padding: 7px 10px;
-  }
 }
 @media print {
   body,
@@ -1297,18 +1271,14 @@ input[type="checkbox"] {
   position: relative;
 }
 .slash {
-  position: absolute;
-  bottom: calc(100% + 6px);
-  left: 0;
-  right: 0;
-  padding: 10px;
-  border: 1px solid var(--line);
-  background: var(--paper);
-  box-shadow: var(--shadow);
-  border-radius: 12px;
-  max-height: 200px;
-  overflow: auto;
-  z-index: 5;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.slash button {
+  padding: 6px 9px;
+  color: var(--muted);
 }
 .gridScroll {
   overflow: auto;

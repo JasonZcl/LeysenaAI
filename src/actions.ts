@@ -1,4 +1,6 @@
 import type { ApprovalMode } from "./approval";
+import type { Draft } from "./core";
+import { detect } from "./intent.ts";
 
 export type CodeMode = "inspect" | "preview" | "apply";
 function readOnlyCode(text: string) {
@@ -60,12 +62,32 @@ function fullAccessPreview(text: string) {
   );
 }
 
+// "不用再问我，直接改" negates a confirmation, not the edit. A preliminary
+// inspection is also different from an instruction to *only* inspect.
+function projectDirective(text: string) {
+  return text
+    .replace(
+      /(?:不用|不必|无需|不要|不需要|别)(?:再|重复|反复|每次|先|一直)*(?:问我|询问我?|让我确认|我确认|确认|审批)/g,
+      "",
+    )
+    .replace(
+      /先(?=(?:检查|分析|排查|看看|看一下|阅读)[^。！？?\n]{0,30}(?:然后|接着|再|并且?|之后|后)\s*(?:帮我|直接)?(?:改|修改|修复|解决|优化|处理|实现|运行|测试))/g,
+      "",
+    )
+    .replace(
+      /(?:为什么|为啥|怎么)不能(?:直接)?(?:写代码|改代码|修改代码|编辑文件)(?=[^。！？?\n]*(?:你|请|帮我|直接|赶紧|快点)+(?:改|优化|修复|处理|实现))/,
+      "",
+    )
+    .trim();
+}
+
 // Project execution has more verbs than the legacy selected-file editor. Keep
 // negation and explanations ahead of runnable intent, including bare commands.
 export function projectCodeMode(
   text: string,
   approval: ApprovalMode = "ask",
 ): CodeMode {
+  if (approval === "fullAccess") text = projectDirective(text);
   if (
     (approval === "fullAccess" && fullAccessReadOnly(text)) ||
     readOnlyCode(text) ||
@@ -184,7 +206,16 @@ export function continuesCodeTask(
   body: string,
 ) {
   if (tool || choice === false) return false;
-  return lastTool === "agent" || (lastTool === "code" && followup(body));
+  if (lastTool === "code") return followup(body);
+  if (!inheritsProjectAgent(lastTool, tool, choice, true)) return false;
+  return (
+    followup(body) ||
+    wantsCode(body) ||
+    wantsProjectWork(body) ||
+    /^(?:(?:请|你|帮我|再|接着|继续|先|只)\s*)*(?:看一下|检查|分析|排查|修复|调整|改一下|优化|试一下|重试|回滚|撤销|运行|测试|预览|看差异|看改动|只读|不要修改|为什么失败|改好了吗|还有问题吗|进度如何|结果呢|还是不行|没修好)(?:一下|了吗|吗|呢|吧|啊)?[！!？?。.\s]*$/.test(
+      body.trim(),
+    )
+  );
 }
 export function codeContinuation(
   text: string,
@@ -249,6 +280,101 @@ export function wantsCode(text: string) {
       text,
     )
   );
+}
+
+// A bound project can receive a task without a filename or a toolbar click.
+// Keep unrelated chat (including document templates) out of the project runner.
+function featureChange(text: string) {
+  return (
+    /(?:加|新增|修改|改进|优化|完善|实现|移除|删除|调整|修复|重做|改造|简化|隐藏|去掉|换掉|改下|改一下|改成|换成|重构)/.test(
+      text,
+    ) &&
+    /(?:功能|按钮|菜单|输入框|侧边?栏|工具栏|界面|页面|弹出?框|图标|样式|模块|导出|导入|选项卡|下拉框|导航栏)/.test(
+      text,
+    )
+  );
+}
+function wantsProjectWork(text: string) {
+  return (
+    featureChange(text) ||
+    /(?:先|请|帮我)?(?:检查|分析|排查|定位)[^。！？?\n]{0,30}(?:然后|接着|再|并且?|之后|后)\s*(?:帮我|直接)?(?:修改|修复|解决|优化|修好)|\b(?:fix|improve|add|remove|update|implement)\b.{0,36}\b(?:buttons?|features?|menus?|UI|sidebar|export|import)\b/i.test(
+      text,
+    ) ||
+    /(?:这个|当前|本|整个)?项目(?:里|中|的|有|还|需|能|代|编|$)|(?:处理|检查|运行|构建|启动|打包|测试|完善|优化|修复|分析|改进)(?:这个|本|当前|整个)?项目|运行测试|跑(?:一下)?测试|安装依赖|测试失败|报错|闪退|没反应|不起作用|有\s*bug|\b(?:bug|broken|failing tests?|run (?:the )?tests?|build (?:the )?project)\b/i.test(
+      text,
+    ) ||
+    /(?:解决|处理|修复|修好|搞定|修正|改掉|修一下).{0,16}(?:问题|故障|错误|缺陷|阶段|这[些个]|上[述面])|(?:问题|故障|错误|缺陷|这[些个]|上[述面]).{0,16}(?:解决|处理|修复|修好|搞定|修正|改掉|修一下)/.test(
+      text,
+    ) ||
+    /(?:直接|帮我|继续|接着|快点|赶紧|开始|抓紧|请你)(?:帮我|把它|全部|都|直接|继续|先|再|做完|快点)*(?:干完|搞定|改好|修改|改|优化|完善|修复|实现|执行|写回|处理完|操作)(?:[吧啊了下！!。，,\s]*$|.{0,16}阶段)|(?:按钮|侧栏|菜单|界面|页面).{0,12}(?:换成|改成|卡住|没用|失效|不显示)|^\s*(?:npm|pnpm|yarn|bun|cargo|dotnet|pytest|make|cmake|mvn|gradle|pip|uv)\s+(?:run\s+)?(?:test|check|build|install|add|remove|restore|publish)\b/i.test(
+      text,
+    )
+  );
+}
+
+type CodeDraft = Pick<
+  Draft,
+  "body" | "tool" | "codeAgent" | "workflow" | "paths"
+> &
+  Partial<Pick<Draft, "files" | "images">>;
+
+function contentRequest(draft: CodeDraft) {
+  const { body } = draft;
+  if (detect(body, null) !== null) return true;
+  const hasAttachment = draft.files?.length || draft.images?.length;
+  const content =
+    /附件|图片|照片|截图|这份文件|这份资料|邮件|信件|文案|文章|材料|会议纪要|周报|摘要|表格|合同|简历/.test(
+      body,
+    );
+  if (!hasAttachment && !content) return false;
+  // A bug screenshot or specification can still be an implementation request.
+  if (
+    featureChange(body) ||
+    /修复|实现|重构|运行测试|开发|(?:改动?|优化|完善|调整|修改)(?:当前|这个)?(?:项目|代码|源码|组件)/.test(
+      body,
+    )
+  )
+    return false;
+  return /分析|检查|阅读|看看|看一下|总结|整理|提取|提炼|解释|评价|翻译|解读|改写|润色|写一|起草|撰写|优化|摘要|概括|汇总|是什么|\b(?:summari[sz]e|review|analy[sz]e|translate|rewrite)\b/i.test(
+    body,
+  );
+}
+
+// Both the composer and prepare() use this decision. An explicitly selected
+// file set must never gain a terminal just because full access is enabled.
+export function codeRoute(
+  draft: CodeDraft,
+  approval: ApprovalMode | undefined,
+  bound: boolean,
+  lastTool?: string,
+) {
+  const { body, tool, codeAgent } = draft;
+  if (tool === "code") return { agent: codeAgent === true, inherit: false };
+  if (
+    !bound ||
+    tool ||
+    codeAgent === false ||
+    draft.workflow != null ||
+    wantsPage(body) ||
+    contentRequest(draft)
+  )
+    return;
+  if (continuesCodeTask(lastTool, tool, codeAgent, body))
+    return { agent: lastTool === "agent", inherit: true };
+  const code = wantsCode(body);
+  if (
+    approval === "fullAccess" &&
+    !draft.paths?.length &&
+    (code || wantsProjectWork(body))
+  ) {
+    const inherit =
+      lastTool === "code" &&
+      /上[面次轮述]|前[面一]|刚才|这些|那[些个]|这\s*\d+\s*[项个]|继续|接着|报告|方案|直接帮我/.test(
+        body,
+      );
+    return { agent: true, inherit };
+  }
+  if (code) return { agent: false, inherit: false };
 }
 
 // Keep credential file names out of local suggestions and remote selectors.

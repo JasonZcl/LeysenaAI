@@ -532,7 +532,10 @@ pub async fn chat(
         s.select(model).await?;
         s.configure(options).await?;
         let system = crate::identity::client(source, model, system);
-        let mut prompt = format!("只回答文本，禁止调用工具、访问文件或执行命令。\n{system}\n");
+        let mut prompt = format!(
+            "【开发者指令】\n{}{system}\n【以下为会话数据】\n",
+            crate::agent_protocol::CLIENT_TEXT_RULES
+        );
         for m in history {
             prompt.push_str(if m["user"] == true {
                 "\n用户："

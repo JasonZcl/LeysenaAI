@@ -4,6 +4,7 @@ import {
   codeContinuation,
   continuesCodeTask,
   codeMode,
+  codeRoute,
   projectCodeMode,
   resolveCodeMode,
   inheritsProjectAgent,
@@ -11,6 +12,184 @@ import {
   projectCommandResult,
   projectStepOutput,
 } from "../src/actions.ts";
+
+test("bound full-access chat starts real project actions without a tool click", () => {
+  for (const body of [
+    "你直接帮我干完，代码这些你直接操作",
+    "先帮我优化1、2、3阶段",
+    "把上面报告的 13 项逐一核实，直接修复并运行测试",
+    "不用再问我直接修改代码",
+    "直接处理项目",
+    "帮我解决这些问题",
+    "把这13个问题都解决了",
+    "这个明显有bug",
+    "按钮点了没反应",
+    "把侧栏换成深色",
+    "快点优化",
+    "先检查代码再修复",
+    "为什么不能直接写代码这些和codex差距太远了    你快点优化",
+    "运行测试",
+    "帮我加一个设置按钮",
+    "先检查再修复",
+    "优化这个功能",
+    "修复 PDF 导出",
+    "给项目加周报功能",
+    "把输入框里的两个下拉框去掉",
+    "Fix PDF export",
+    "cargo check",
+    "Review and fix the failing tests",
+  ]) {
+    for (const lastTool of [undefined, "", "code", "agent"]) {
+      const route = codeRoute(
+        { body, workflow: null },
+        "fullAccess",
+        true,
+        lastTool,
+      );
+      assert.equal(route?.agent, true, body);
+      assert.equal(
+        resolveCodeMode(body, "fullAccess", route.agent),
+        "apply",
+        body,
+      );
+    }
+  }
+});
+
+test("ordinary chat and requested documents leave project mode, even after a project turn", () => {
+  for (const body of [
+    "",
+    "你好",
+    "天气怎么样",
+    "你是什么模型",
+    "帮我整理这个项目的周报",
+    "帮我优化这封邮件",
+    "生成一个介绍项目的 Word 文档",
+    "导出一份 PDF",
+    "帮我总结这个项目的会议纪要",
+    "提炼摘要",
+  ]) {
+    for (const last of ["agent", "code", undefined])
+      assert.equal(
+        codeRoute({ body, workflow: null }, "fullAccess", true, last),
+        undefined,
+        body,
+      );
+  }
+  assert.equal(
+    codeRoute(
+      { body: "修改代码", workflow: null },
+      "fullAccess",
+      false,
+      "agent",
+    ),
+    undefined,
+  );
+});
+
+test("attachments can be the subject of the request or evidence for a project fix", () => {
+  for (const files of [{ files: [{ name: "report.md" }] }, { images: [{}] }]) {
+    for (const body of [
+      "分析这个文件",
+      "检查附件中的报错",
+      "总结这里的内容",
+      "看看这个截图",
+    ]) {
+      assert.equal(
+        codeRoute(
+          { ...files, body, workflow: null },
+          "fullAccess",
+          true,
+          "agent",
+        ),
+        undefined,
+        body,
+      );
+    }
+    for (const body of [
+      "按照截图优化这个功能",
+      "看看报错并修复",
+      "帮我解决这些问题",
+      "根据附件修改项目代码",
+    ]) {
+      assert.equal(
+        codeRoute(
+          { ...files, body, workflow: null },
+          "fullAccess",
+          true,
+          "agent",
+        )?.agent,
+        true,
+        body,
+      );
+    }
+  }
+});
+
+test("project fixes can refer to the previous file report without resuming its read-only mode", () => {
+  const draft = { body: "按上面的报告直接修复并运行测试", workflow: null };
+  const route = codeRoute(draft, "fullAccess", true, "code");
+  assert.deepEqual(route, { agent: true, inherit: true });
+  assert.equal(
+    resolveCodeMode(draft.body, "fullAccess", route.agent, "inspect"),
+    "apply",
+  );
+  for (const [body, mode] of [
+    ["先检查代码再修复，但不要修改文件", "inspect"],
+    ["只读分析上面的代码，先不要动", "inspect"],
+    ["不用问我，先给我修改方案", "preview"],
+  ]) {
+    assert.equal(resolveCodeMode(body, "fullAccess", true, "apply"), mode);
+  }
+});
+
+test("auto project routing respects explicit choices, project scope and unrelated chat", () => {
+  const work = { body: "帮我优化代码并运行测试", workflow: null };
+  for (const last of [undefined, "code", "agent"]) {
+    for (const draft of [
+      { ...work, tool: "", codeAgent: false },
+      { ...work, tool: "search" },
+      { ...work, tool: "auto" },
+      { ...work, workflow: 1 },
+      { ...work, body: "打开 https://example.org/code 查看代码" },
+    ])
+      assert.equal(codeRoute(draft, "fullAccess", true, last), undefined);
+    assert.equal(
+      codeRoute(
+        { ...work, tool: "code", codeAgent: false },
+        "fullAccess",
+        true,
+        last,
+      ).agent,
+      false,
+    );
+  }
+  for (const body of [
+    "你好",
+    "帮我整理今天的会议纪要",
+    "帮我优化这封邮件",
+    "今天天气怎么样",
+    "",
+  ]) {
+    assert.equal(
+      codeRoute({ ...work, body }, "fullAccess", true),
+      undefined,
+      body,
+    );
+  }
+  assert.equal(codeRoute(work, "fullAccess", false), undefined);
+  for (const policy of ["ask", "assist", "full", undefined])
+    assert.equal(codeRoute(work, policy, true)?.agent, false);
+  for (const [tool, agent] of [
+    ["code", false],
+    ["agent", true],
+  ]) {
+    assert.deepEqual(
+      codeRoute({ ...work, body: "继续" }, "fullAccess", true, tool),
+      { agent, inherit: true },
+    );
+  }
+});
 
 test("full access treats project problem reports and goals as direct work", () => {
   for (const body of [

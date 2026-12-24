@@ -1,7 +1,6 @@
 import {
-  continuesCodeTask,
+  codeRoute,
   followup,
-  inheritsProjectAgent,
   resolveCodeMode,
   requireCodeContext,
   type CodeContext,
@@ -12,6 +11,7 @@ import { connectionEvent } from "./connection-events";
 import { connectionLabel } from "./providers";
 import { ModelOptions, type Selection } from "./ModelOptions";
 import { ApprovalMenu, useApprovalMode } from "./ApprovalMenu";
+import { ComposerAdd } from "./ComposerAdd";
 import { peekModelCatalog } from "./model-catalog-cache";
 import { modelControls } from "./model-controls";
 import { AppSettings, type Appearance } from "./AppSettings";
@@ -23,7 +23,6 @@ import {
   ReviewPanel,
   Media,
   Voice,
-  ToolSelect,
   Slash,
   prepare,
   finishReview,
@@ -65,13 +64,11 @@ import {
   X,
   Bookmark,
   FilePenLine,
-  ClipboardList,
   RotateCcw,
 } from "lucide-react";
 import {
   api,
   copy,
-  docsAccept,
   empty,
   examples,
   picture,
@@ -265,6 +262,7 @@ function App() {
         ...draft,
         tool: "code",
         codeAgent: true,
+        workflow: null,
         previousMode: undefined,
         previousRequest: undefined,
       }));
@@ -282,8 +280,9 @@ function App() {
       ...prev,
       body: prev.body.startsWith("/") ? "" : prev.body,
       tool,
+      workflow: tool === "image" ? null : prev.workflow,
       paths: undefined,
-      codeAgent: tool ? undefined : false,
+      codeAgent: !tool && codeTaskSelected ? false : undefined,
       previousMode: undefined,
       previousRequest: undefined,
     }));
@@ -294,20 +293,13 @@ function App() {
   const paused = meta.paused.includes(id);
   const activeFolder = meta.folders.find((f) => f.id === target);
   const lastMessage = messages.at(-1);
-  const inheritAgentRequested = inheritsProjectAgent(
+  const route = codeRoute(
+    draft,
+    approval,
+    !!activeFolder?.root,
     lastMessage?.tool,
-    draft.tool,
-    draft.codeAgent,
-    true,
   );
-  const selectedFileContinuation =
-    lastMessage?.tool === "code" &&
-    continuesCodeTask(
-      lastMessage.tool,
-      draft.tool,
-      draft.codeAgent,
-      draft.body,
-    );
+  const inherit = route?.inherit === true;
   const inheritanceKey = JSON.stringify([
     id,
     lastMessage?.id,
@@ -322,7 +314,7 @@ function App() {
   }>();
   useEffect(() => {
     if (
-      (!inheritAgentRequested && !selectedFileContinuation) ||
+      !inherit ||
       !activeFolder?.root ||
       !lastMessage ||
       lastMessage.state === "running"
@@ -344,37 +336,28 @@ function App() {
     return () => {
       alive = false;
     };
-  }, [inheritanceKey, inheritAgentRequested, selectedFileContinuation]);
-  const inheritedProjectAgent =
-    inheritAgentRequested &&
-    !!activeFolder?.root &&
-    (lastMessage?.state === "running" ||
-      (inheritance?.key === inheritanceKey && inheritance.valid));
-  const projectAgentMode =
-    (draft.tool === "code" && draft.codeAgent === true) ||
-    inheritedProjectAgent;
-  const projectAgentSelected = projectAgentMode || inheritAgentRequested;
-  const codeTaskSelected = projectAgentSelected || selectedFileContinuation;
+  }, [inheritanceKey, inherit]);
+  const codeTaskSelected = !!route;
   const showCodeScope =
-    projectAgentMode ||
-    draft.tool === "code" ||
-    (selectedFileContinuation &&
-      inheritance?.key === inheritanceKey &&
-      inheritance.valid);
+    codeTaskSelected &&
+    (!inherit ||
+      (!!activeFolder?.root &&
+        (lastMessage?.state === "running" ||
+          (inheritance?.key === inheritanceKey && inheritance.valid))));
+  const projectAgentSelected = route?.agent === true;
+  const projectAgentMode = projectAgentSelected && showCodeScope;
   const taskMode =
     showCodeScope && !busy && draft.body.trim() && approval
       ? resolveCodeMode(
           draft.body,
           approval,
           projectAgentMode,
-          inheritedProjectAgent || selectedFileContinuation
-            ? inheritance?.mode
-            : undefined,
+          inherit ? inheritance?.mode : draft.previousMode,
         )
       : undefined;
   const inheritanceInvalid =
     !activeFolder?.root ||
-    (inheritance?.key === inheritanceKey && !inheritance.valid);
+    (inherit && inheritance?.key === inheritanceKey && !inheritance.valid);
   const { rows, more, load } = useRows<Chat>(
     "chats",
     { q, personal: !q.trim() },
@@ -762,10 +745,7 @@ function App() {
     try {
       let nextDraft: Draft = draft;
       const last = messages.at(-1);
-      if (
-        last &&
-        continuesCodeTask(last.tool, draft.tool, draft.codeAgent, draft.body)
-      ) {
+      if (last && inherit) {
         if (!activeFolder?.root) requireCodeContext(null);
         const previous = requireCodeContext(
           await api<CodeContext[] | null>("codeContext", { id, mid: last.id }),
@@ -773,10 +753,7 @@ function App() {
         nextDraft = {
           ...draft,
           tool: "code",
-          codeAgent:
-            last.tool === "agent" ||
-            previous.agent === true ||
-            previous.agent === 1,
+          codeAgent: route.agent,
           previousRequest: followup(draft.body) ? previous.body : undefined,
           previousMode: previous.mode,
           paths: followup(draft.body) ? JSON.parse(previous.paths) : undefined,
@@ -796,6 +773,10 @@ function App() {
       if (idRef.current !== id) return discard();
       const sent = await api<Change>("send", {
         ...ready.payload,
+        previousCodeId:
+          ready.payload.agent && inherit && last?.tool === "code"
+            ? last.id
+            : undefined,
         reviewId: ready.review?.reviewId,
         id,
         folder,
@@ -850,7 +831,20 @@ function App() {
     if (idRef.current === id) write((v) => ({ ...v, files: docs, images }));
   }
   function workflow(w: number | null) {
-    write((v) => ({ ...v, workflow: w }));
+    write((v) => ({
+      ...v,
+      body: v.body.startsWith("/") ? "" : v.body,
+      ...(w !== null && (v.tool === "code" || v.tool === "image")
+        ? {
+            tool: "",
+            codeAgent: undefined,
+            paths: undefined,
+            previousMode: undefined,
+            previousRequest: undefined,
+          }
+        : {}),
+      workflow: w,
+    }));
     focus.current?.focus();
   }
   const shared = { meta, tick, refresh, close, info, open };
@@ -1037,14 +1031,20 @@ function App() {
       <div className="composer">
         <Slash
           body={draft.body}
+          project={!!activeFolder?.root}
           select={(s) => {
             write((v) => ({ ...v, body: "" }));
             selectTool(s);
           }}
-          workflow={(w) => write({ ...draft, body: "", workflow: w })}
+          workflow={workflow}
         />
-        {(draft.tool || codeTaskSelected) && (
-          <div className="row">
+        {(draft.tool ||
+          (codeTaskSelected &&
+            (draft.body.trim() ||
+              inheritanceInvalid ||
+              draft.files.length > 0 ||
+              draft.images.length > 0))) && (
+          <div className="row composerScope">
             <button
               className="choice"
               title={
@@ -1064,7 +1064,7 @@ function App() {
                   : inheritanceInvalid
                     ? "重新选择项目编程"
                     : "正在核对项目…"
-                : selectedFileContinuation
+                : codeTaskSelected
                   ? activeFolder?.root
                     ? "选定文件"
                     : "重新选择代码工作区"
@@ -1166,15 +1166,19 @@ function App() {
           onChange={(e) => write({ ...draft, body: e.target.value })}
           rows={id ? 2 : 3}
           placeholder={
-            draft.workflow === null
-              ? "发消息，或添加资料一起分析…"
-              : "输入任务要求，粘贴素材或添加文件…"
+            draft.workflow !== null
+              ? "输入要求或添加资料…"
+              : draft.tool && draft.tool !== "code"
+                ? toolLabels[draft.tool] + "…"
+                : activeFolder?.root && draft.codeAgent !== false
+                  ? "想在这个项目里做什么？"
+                  : "给 LeysenaAI 发消息…"
           }
           onPaste={(e) => {
             const files = Array.from(e.clipboardData.files);
             if (files.length) {
               e.preventDefault();
-              void attachFiles(files);
+              void attachFiles(files).catch((error) => info(String(error)));
             }
           }}
           onKeyDown={(e) => {
@@ -1185,25 +1189,25 @@ function App() {
               e.keyCode !== 229
             ) {
               e.preventDefault();
+              const command = e.currentTarget
+                .closest(".composer")
+                ?.querySelector<HTMLButtonElement>(".slash button:only-child");
+              if (command) return command.click();
               void send();
             }
           }}
         />
         <div className="composeTools">
-          <label className="button round" title="添加文件或图片">
-            <Plus />
-            <input
-              hidden
-              multiple
-              type="file"
-              accept={docsAccept + ",image/jpeg,image/png"}
-              onChange={(e) => {
-                const files = Array.from(e.target.files || []);
-                e.target.value = "";
-                void attachFiles(files);
-              }}
-            />
-          </label>
+          <ComposerAdd
+            key={id || "new:" + folder}
+            project={activeFolder?.kind === "project"}
+            attach={(files) =>
+              void attachFiles(files).catch((error) => info(String(error)))
+            }
+            library={() => go(3)}
+            select={selectTool}
+            workflow={workflow}
+          />
           <ApprovalMenu
             mode={approval}
             onSettings={() => show("control")}
@@ -1211,38 +1215,6 @@ function App() {
             saving={savingApproval}
             onError={info}
             running={busy}
-          />
-          <button
-            type="button"
-            className="composeAction"
-            title="引用资料库"
-            aria-label="引用资料库"
-            onClick={() => go(3)}
-          >
-            <BookOpen aria-hidden="true" />
-            <span>资料</span>
-          </button>
-          <label className="pick composeSelect" title="选择工作流">
-            <FilePenLine aria-hidden="true" />
-            <select
-              aria-label="工作流"
-              value={draft.workflow ?? ""}
-              onChange={(e) =>
-                workflow(e.target.value === "" ? null : +e.target.value)
-              }
-            >
-              <option value="">对话</option>
-              {workflows.map((w, i) => (
-                <option key={i} value={i}>
-                  {w}
-                </option>
-              ))}
-            </select>
-            <ChevronDown aria-hidden="true" />
-          </label>
-          <ToolSelect
-            value={projectAgentMode ? "agent" : draft.tool || ""}
-            onChange={selectTool}
           />
           <div className="grow" />
           {meta.profiles.length ? (
@@ -1264,7 +1236,7 @@ function App() {
                 {meta.profiles.map((p) => (
                   <option value={p.id} key={p.id}>
                     {p.name}
-                    {p.member || p.access
+                    {(p.member || p.access) && p.name !== connectionLabel(p)
                       ? "（" + connectionLabel(p) + "）"
                       : ""}{" "}
                   </option>
@@ -1328,20 +1300,6 @@ function App() {
           </button>
         </div>
       </div>
-      {!id && (
-        <div className="suggest">
-          {[ClipboardList, FileText, FilePenLine].map((Icon, i) => (
-            <button
-              key={i}
-              className={draft.workflow === i + 1 ? "active" : ""}
-              onClick={() => workflow(i + 1)}
-            >
-              <Icon />
-              {workflows[i + 1]}
-            </button>
-          ))}
-        </div>
-      )}
     </div>
   );
   return (
@@ -1672,10 +1630,21 @@ function App() {
       ) : pop === "code" ? (
         <CodePicker
           project={activeFolder}
-          draft={projectAgentSelected ? { ...draft, codeAgent: true } : draft}
+          draft={{
+            ...draft,
+            codeAgent: route?.agent ?? draft.codeAgent ?? true,
+          }}
           close={close}
           done={(paths, codeAgent) => {
-            write({ ...draft, tool: "code", paths, codeAgent });
+            write({
+              ...draft,
+              tool: "code",
+              paths,
+              codeAgent,
+              workflow: null,
+              previousMode: undefined,
+              previousRequest: undefined,
+            });
             close();
             focus.current?.focus();
           }}

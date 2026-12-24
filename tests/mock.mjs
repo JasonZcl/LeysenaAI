@@ -93,13 +93,15 @@ const server = http.createServer((req, res) => {
     const data = JSON.parse(bytes);
     const current = data.messages?.at(-1)?.content || "";
     const all = JSON.stringify(data.messages);
+    const directTask = "你直接帮我干完，代码这些你直接操作";
     const agentMarkers = [
+      directTask,
       "项目代理完整验证",
       "项目代理只读验证",
       "项目代理拒绝验证",
       "项目代理长报告验证",
     ];
-    const agentMarker = agentMarkers.find((marker) =>
+    const matchedTask = agentMarkers.find((marker) =>
       data.messages?.some(
         (message) =>
           message.role === "user" &&
@@ -107,10 +109,15 @@ const server = http.createServer((req, res) => {
           message.content.startsWith(marker),
       ),
     );
+    const agentMarker =
+      matchedTask === directTask ? "项目代理完整验证" : matchedTask;
     if (agentMarker) {
       if (
         data.model !== "offline-test" ||
-        !data.messages[0]?.content.includes("项目操作协议")
+        !data.messages[0]?.content.includes("项目操作协议") ||
+        (matchedTask === directTask &&
+          (!data.messages[0].content.includes("write_file") ||
+            !data.messages[0].content.includes("run_command")))
       ) {
         res.writeHead(400);
         return res.end();
@@ -205,7 +212,21 @@ const server = http.createServer((req, res) => {
           { action: "finish", message: "命令未获批准，未执行。" },
         ],
       };
-      const action = scenarios[agentMarker][actions.length];
+      // Reproduce a model carrying a previous read-only assumption into the
+      // first fully authorized turn. It must receive the application reminder.
+      const direct = matchedTask === directTask;
+      if (
+        direct &&
+        actions.length === 1 &&
+        !current.includes("尚未请求修改或运行命令")
+      ) {
+        res.writeHead(400);
+        return res.end();
+      }
+      const action =
+        direct && !actions.length
+          ? { action: "finish", message: "当前会话只有只读分析能力。" }
+          : scenarios[agentMarker][actions.length];
       if (!action) {
         res.writeHead(400);
         return res.end();

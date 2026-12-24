@@ -47,12 +47,115 @@
   background: transparent;
   cursor: default;
 }
-.composeTools .composeAction {
-  min-height: 34px;
-  padding: 6px 8px;
+.composeTools .composeAdd {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 50%;
+  color: var(--text);
 }
-.composeTools .composeAction > * {
+.composeTools .composeAdd svg {
+  width: 21px;
+  height: 21px;
+}
+.composeTools .composeAdd:hover,
+.composeTools .composeAdd[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--line) 60%, transparent);
+}
+.composeAddMenu {
+  position: fixed;
+  z-index: 65;
+  padding: 6px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  background: var(--paper);
+  color: var(--text);
+  border: 1px solid color-mix(in srgb, var(--line) 82%, var(--muted));
+  border-radius: 16px;
+  box-shadow:
+    0 12px 34px #09081526,
+    0 2px 6px #09081514;
+}
+.composeAddMenu > button {
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 11px;
+  gap: 11px;
+  justify-content: flex-start;
+  font-size: 13px;
+}
+.composeAddMenu svg {
+  color: var(--muted);
   pointer-events: none;
+}
+.composeAddMenu [data-next] svg:last-child {
+  margin-left: auto;
+  width: 14px;
+}
+.composeAddMenu [data-action="library"],
+.composeAddMenu .composeBack {
+  position: relative;
+  margin-bottom: 9px;
+}
+.composeAddMenu [data-action="library"]::after,
+.composeAddMenu .composeBack::after {
+  content: "";
+  position: absolute;
+  inset: auto 9px -5px;
+  border-bottom: 1px solid var(--line);
+}
+.composeAddMenu .composeBack {
+  min-height: 32px;
+  padding-block: 6px;
+  color: var(--muted);
+}
+.composeAddMenu button:hover,
+.composeAddMenu button:focus-visible {
+  background: var(--shade);
+}
+.composeAddMenu button:focus-visible {
+  outline-offset: -2px;
+}
+.composeFormats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 6px 2px 3px;
+}
+.composeFormats button {
+  flex: 1;
+  min-width: max-content;
+  padding: 6px 4px;
+  color: var(--muted);
+  font-size: 11px;
+  background: var(--shade);
+  border-radius: 7px;
+}
+.composeFormats button:hover {
+  color: var(--accent);
+  background: var(--active);
+}
+.composerScope {
+  margin-bottom: 8px;
+  gap: 3px;
+  font-size: 12px;
+}
+.composerScope .choice {
+  max-width: 60%;
+  overflow: hidden;
+  justify-content: flex-start;
+  padding: 4px 9px;
+  border-radius: 9px;
+}
+.composerScope button[aria-label] {
+  flex: none;
+  padding: 5px;
+  color: var(--muted);
+}
+.composerScope svg {
+  width: 14px;
+  height: 14px;
 }
 .composer .projectAudience {
   min-width: 0;

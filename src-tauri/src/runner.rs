@@ -65,6 +65,43 @@ fn history(db: &Connection, key: &str, latest: V) -> Result<Vec<V>> {
     context.reverse();
     Ok(context)
 }
+
+// A follow-up can switch from selected files to project tools. Keep the
+// immediately preceding exchange as history, never as instructions. Do not
+// carry over attachments, transient source, other providers or older reports.
+fn include_file_report(
+    db: &Connection,
+    chat: &str,
+    project: &str,
+    profile: &str,
+    mid: i64,
+    context: &mut Vec<V>,
+) -> Result<()> {
+    let rows = list(
+        db,
+        "SELECT substr(u.body,1,4000) request,substr(m.body,1,24000) report
+         FROM messages m JOIN messages u ON u.id=m.id-1 AND u.chat=m.chat AND u.user=1
+         JOIN code_context k ON k.mid=m.id AND k.project=?2
+         JOIN extras x ON x.mid=m.id AND x.tool='code' AND x.profile=?3
+         JOIN chats c ON c.id=m.chat AND c.folder=k.project
+         JOIN projects p ON p.id=c.folder AND p.root<>''
+         WHERE m.chat=?1 AND m.id=?4 AND m.user=0 AND m.state='done' AND u.state='done'
+           AND m.id=(SELECT max(id) FROM messages WHERE chat=?1)",
+        params![chat, project, profile, mid],
+    )?;
+    if let Some(previous) = rows.get(0) {
+        let last = context.len() - 1;
+        context.splice(
+            last..last,
+            [
+                json!({"user":true,"body":previous["request"],"files":[]}),
+                json!({"user":false,"body":previous["report"],"files":[]}),
+            ],
+        );
+    }
+    Ok(())
+}
+
 pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
     let run = a["run"].as_i64();
     let delivery = text(a, "delivery");
@@ -358,7 +395,11 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
     };
     let latest = json!({"user":true,"body":request_body,"files":files,"images":images});
     let context = if project_agent {
-        crate::agent::history(&tx, &key, &folder, latest)?
+        let mut context = crate::agent::history(&tx, &key, &folder, latest)?;
+        if let Some(mid) = a["previousCodeId"].as_i64() {
+            include_file_report(&tx, &key, &folder, profile_id, mid, &mut context)?;
+        }
+        context
     } else if revision != 0 || a["run"].is_i64() {
         vec![latest]
     } else {
@@ -922,6 +963,50 @@ pub fn tick(app: &AppHandle) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_followup_only_reuses_the_matching_file_report() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::store::setup(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO folders VALUES('p','项目','project','');
+             INSERT INTO projects(id,root) VALUES('p','root');
+             INSERT INTO chats VALUES('c','任务',1,0,'p','');
+             INSERT INTO messages(id,chat,user,body,state,files) VALUES
+             (1,'c',1,'检查项目','done','[123]'),(2,'c',0,'发现 13 项问题','done','[]');
+             INSERT INTO message_scope(mid,kind) VALUES(1,'private'),(2,'private');
+             INSERT INTO extras(mid,tool,profile) VALUES(2,'code','provider');
+             INSERT INTO code_context VALUES(2,'p','inspect','[]');",
+        )
+        .unwrap();
+        let latest = json!({"user":true,"body":"直接修复这些问题"});
+        let context = |profile: &str, project: &str, chat: &str| {
+            let mut rows = crate::agent::history(&db, chat, project, latest.clone()).unwrap();
+            include_file_report(&db, chat, project, profile, 2, &mut rows).unwrap();
+            rows
+        };
+        let rows = context("provider", "p", "c");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["files"], json!([]));
+        assert_eq!(rows[1]["body"], "发现 13 项问题");
+        assert_eq!(rows[2], latest);
+        for args in [
+            ("other", "p", "c"),
+            ("provider", "other", "c"),
+            ("provider", "p", "other"),
+        ] {
+            assert_eq!(context(args.0, args.1, args.2), vec![latest.clone()]);
+        }
+        db.execute("UPDATE messages SET state='failed' WHERE id=2", [])
+            .unwrap();
+        assert_eq!(context("provider", "p", "c").len(), 1);
+        db.execute("UPDATE messages SET state='done' WHERE id=2", [])
+            .unwrap();
+        db.execute("UPDATE projects SET root='different'", [])
+            .unwrap();
+        assert_eq!(context("provider", "p", "c").len(), 1);
+    }
+
     #[tokio::test]
     async fn pause_does_not_start_another_request() {
         let (pause, receiver) = watch::channel(true);

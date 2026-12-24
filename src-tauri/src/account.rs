@@ -449,7 +449,7 @@ pub async fn chat(
  let choice=choices.iter().find(|m|text(m,"model")==model).ok_or("此账号当前不可用所选模型，请在聊天框重新选择")?;
  let mut turn=turn_options(choice,options)?;
  let system=crate::identity::account(model,system);
- let instruction=if search{"仅使用联网搜索工具检索并附来源，禁止其他工具、读取本地文件或执行命令。"}else{"仅返回文本回答，禁止调用任何工具、读取文件或执行命令。"};
+ let instruction=if search{"仅使用联网搜索工具检索并附来源，禁止其他工具、读取本地文件或执行命令。"}else{crate::agent_protocol::CLIENT_TEXT_RULES};
  let r=s.request("thread/start",json!({"model":model,"sandbox":"read-only","approvalPolicy":"never","ephemeral":true,"config":{"web_search":if search{"live"}else{"disabled"},"features.shell_tool":false},"developerInstructions":format!("{instruction}{system}")})).await?;
  let thread=&r["thread"]["id"];
  let mut input=vec![];

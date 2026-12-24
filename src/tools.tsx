@@ -1,8 +1,8 @@
 import {
   automaticCandidate,
+  codeRoute,
   resolveCodeMode,
   declinesWeb,
-  wantsCode,
   wantsPage,
   type CodeMode,
 } from "./actions";
@@ -23,7 +23,7 @@ import {
   workflows,
 } from "./core";
 import { Modal } from "./views";
-import { Mic, ShieldCheck, FileCode2, Globe, ChevronDown } from "lucide-react";
+import { Mic, ShieldCheck, FileCode2 } from "lucide-react";
 import "./project-run.css";
 export const toolLabels: Record<string, string> = {
   quotes: "行情播报",
@@ -100,11 +100,15 @@ export async function prepare(
   if (declinesWeb(d.body) && ["web", "search"].includes(tool))
     throw Error("要求中已禁止联网，请取消联网工具。");
   if (!tool && wantsPage(d.body)) tool = "web";
-  if (!tool && d.codeAgent !== false && project?.root && wantsCode(d.body))
-    tool = "code";
+  const [configuredTools, savedMode] = await Promise.all([
+    pref<Tools>("tools"),
+    pref<string>("approval"),
+  ]);
+  const tools = configuredTools || {};
+  const mode = approvalMode(savedMode);
+  const code = codeRoute(d, mode, !!project?.root);
+  if (code) tool = "code";
   if (tool === "auto" && declinesWeb(d.body)) tool = "";
-  const tools = (await pref<Tools>("tools")) || {};
-  const mode = approvalMode(await pref<string>("approval"));
   let secondary: { id: string; model: string } | undefined;
   if (
     tool === "auto" &&
@@ -154,20 +158,18 @@ export async function prepare(
     (tool === "image"
       ? initialImage(service, !!d.images.length)
       : service.model);
-  const intent =
-    tool === "code"
-      ? resolveCodeMode(d.body, mode, d.codeAgent === true, d.previousMode)
-      : undefined;
+  const agent = code?.agent === true;
+  const intent = code
+    ? resolveCodeMode(d.body, mode, agent, d.previousMode)
+    : undefined;
   const payload = {
     ...d,
     files: [...d.files],
     transient: [] as Attachment[],
     codeMode: intent || "",
-    agent: tool === "code" && d.codeAgent === true,
-    agentProject:
-      tool === "code" && d.codeAgent === true ? project?.id : undefined,
-    agentRoot:
-      tool === "code" && d.codeAgent === true ? project?.root : undefined,
+    agent,
+    agentProject: agent ? project?.id : undefined,
+    agentRoot: agent ? project?.root : undefined,
     agentApproval: mode,
     secondary,
     tool,
@@ -893,53 +895,41 @@ export function Voice({
     </Modal>
   );
 }
-export function ToolSelect({
-  value,
-  onChange,
-}: {
-  value: string;
-  onChange: (s: string) => void;
-}) {
-  return (
-    <label className="pick composeSelect" title="工具">
-      <Globe aria-hidden="true" />
-      <select
-        aria-label="工具"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-      >
-        <option value="">工具</option>
-        {Object.entries(toolLabels)
-          .filter(([k]) => k !== "quotes")
-          .map(([id, name]) => (
-            <option key={id} value={id}>
-              {name}
-            </option>
-          ))}
-        <option value="settings">工具与计价…</option>
-      </select>
-      <ChevronDown aria-hidden="true" />
-    </label>
-  );
-}
 export function Slash({
   body,
+  project,
   select,
   workflow,
 }: {
   body: string;
+  project: boolean;
   select: (s: string) => void;
   workflow: (w: number) => void;
 }) {
   if (!body.startsWith("/") || body.length > 14) return null;
+  const query = body.slice(1).trim().toLowerCase();
   const items = [
+    ...(project ? [{ s: toolLabels.agent, fn: () => select("agent") }] : []),
+    ...["search", "image", "compute"].map((k) => ({
+      s: toolLabels[k],
+      fn: () => select(k),
+    })),
     ...workflows.map((s, i) => ({ s, fn: () => workflow(i) })),
-    ...Object.entries(toolLabels).map(([k, s]) => ({ s, fn: () => select(k) })),
+    ...["web", "auto", "code", "voice", "quotes"].map((k) => ({
+      s: toolLabels[k],
+      fn: () => select(k),
+    })),
     { s: "定时任务", fn: () => select("schedule") },
-  ].filter((x) => x.s.includes(body.slice(1)));
+  ]
+    .filter(
+      (x) =>
+        x.s.toLowerCase().includes(query) ||
+        (query === "ppt" && x.s === workflows[4]),
+    )
+    .slice(0, 5);
   if (!items.length) return null;
   return (
-    <div className="slash">
+    <div className="slash" role="group" aria-label="快捷指令">
       {items.map((i) => (
         <button key={i.s} onClick={i.fn}>
           {i.s}

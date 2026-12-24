@@ -103,7 +103,7 @@
 .composer .composeTools .composeSelectConnection {
   max-width: min(148px, 21%);
 }
-@container (max-width: 760px) {
+@container (max-width: 635px) {
   .composer .composeTools {
     gap: 3px;
   }
@@ -114,16 +114,15 @@
     max-width: 130px;
   }
 }
-@container (max-width: 695px) {
-  .composeTools .modelOptionsTrigger .modelOptionsSummary,
-  .composeTools .composeAction span {
+@container (max-width: 560px) {
+  .composeTools .modelOptionsTrigger .modelOptionsSummary {
     display: none;
   }
   .composer .composeTools .composeSelectConnection {
     max-width: 100px;
   }
 }
-@container (max-width: 585px) {
+@container (max-width: 460px) {
   .composeTools .approvalTrigger span {
     display: none;
   }

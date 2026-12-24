@@ -17,6 +17,35 @@ const otherSubject =
   /^(?:(?:表格|文件|文档|document|file|worksheet|spreadsheet|workbook)\s*)?(?:生成|制作|导出)?(?:的|用的|所需的)?\s*(?:大纲|提纲|文案|讲稿|演讲稿|发言稿|脚本|思路|建议|图片|背景图|封面图|插图|图标|方法|教程|步骤|功能|插件|代码|工具|软件|程序|生成器|原理|怎么|如何|失败|报错|转为|转成|转换|改为|改成|宏|公式|函数|(?:python|vba|js)\s*(?:代码|脚本|程序|宏)|outline\b|script\b|generator\b|plugin\b|code\b|formula\b|macro\b|function\b|count\b)/i;
 const otherOutput =
   /(?:(?:代码|脚本|插件|程序|函数|工具)(?:来|自动|用于|用来)?(?:生成|导出|制作|做)|(?:生成|写|列|起草|给我)(?:一份|一个|一篇)?(?:大纲|提纲|讲稿|文案)|(?:使用|用)\s*(?:python|vba|js)|\b(?:code|script|function|outline|python|vba)\b)[^。！？!?，,；;\r\n]{0,32}$/i;
+
+// Match the requested deliverable, not an input document or a feature name.
+// An explicit export format (e.g. "把周报导出为 PDF") still takes precedence.
+function writingRequest(prompt: string) {
+  for (const match of prompt.matchAll(/纪要|摘要|周报/g)) {
+    const before = prompt
+      .slice(Math.max(0, match.index! - 96), match.index!)
+      .trimEnd();
+    const end = match.index! + match[0].length;
+    const after = prompt.slice(end, end + 48).trimStart();
+    if (
+      !/(?:整理|生成|撰写|编写|起草|写|提炼|提取|做|汇总|总结|输出|给我|我要|需要|改成|转换?成)[^。！？!?，,；;\r\n]{0,32}$/.test(
+        before,
+      ) ||
+      notACommand.test(before) ||
+      otherOutput.test(before) ||
+      otherSubject.test(after) ||
+      /(?:修复|实现|开发|重构|优化|程序|脚本|按钮|模块|分析|检查|查看|评价|翻译|阅读|润色)[^。！？!?，,；;\r\n]*$/.test(
+        before,
+      ) ||
+      /^的?(?:按钮|模块|页面|入口|模板|示例|范文|标题|里|中|摘要|整理|生成|导出|怎么|为什么|如何)/.test(
+        after,
+      )
+    )
+      continue;
+    return match[0] === "纪要" ? 1 : match[0] === "摘要" ? 2 : 3;
+  }
+}
+
 export function detect(
   prompt: string,
   selected: number | null,
@@ -58,7 +87,7 @@ export function detect(
             ? 8
             : 4;
   }
-  return requested ?? selected;
+  return requested ?? writingRequest(prompt) ?? selected;
 }
 
 // null means the command is ambiguous. An empty name means the current chat's task.

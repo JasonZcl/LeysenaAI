@@ -384,6 +384,8 @@ pub struct Transport<'a> {
     pub member_home: Option<&'a Path>,
 }
 
+const CALL_LIMIT: usize = 48;
+
 #[derive(Default)]
 struct Calls {
     count: usize,
@@ -425,7 +427,7 @@ impl Transport<'_> {
             || self.mode == "member"
             || self.mode == "fallback" && self.profile.key.is_empty();
         loop {
-            if calls.count >= 48 {
+            if calls.count >= CALL_LIMIT {
                 return Err(
                     "已达到本轮 48 次模型调用上限，已保留操作记录，可继续下一轮任务".into(),
                 );
@@ -670,6 +672,46 @@ async fn approve(
     result
 }
 
+// A completed reply can inherit an earlier round's read-only assumption. Only
+// reconsider explicit claims about the assistant's own tools, never a mere
+// absence of edits, a read-only file, or an unsuccessful operation.
+fn claims_missing_access(message: &str) -> bool {
+    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)
+            (?:我|(?:当前|本次|本轮|这个)(?:会话|环境|对话|工作区|模式))
+            (?:当前|现在|目前|仍然|仍)?
+            (?:
+                (?:是|为|处于|只有|仅有|仅具备|仅支持)?只读(?:分析能力|权限|模式|状态|能力|访问|[，。,.]|$)
+                |(?:没有|无|不具备|未获得|缺少|未提供)(?:可用的|直接|项目|本地)?
+                (?:文件编辑|文件写入|编辑文件|写入文件|修改文件|修改项目文件|写入|终端执行|终端|执行命令|命令执行|运行命令)
+                (?:的)?(?:能力|权限|工具|接口)
+            )
+            |(?:this|the\s+current)\s+(?:session|workspace|environment)\s+is\s+read[-\s]only
+            |I\s+(?:only\s+have\s+read[-\s]only\s+access|(?:have\s+no|lack|do\s+not\s+have|don't\s+have)\s+(?:write|terminal|shell|file[-\s]editing)\s+(?:tools?|permissions?|access))",
+        )
+        .unwrap()
+    });
+    CLAIM.is_match(message)
+}
+
+// Keep the correction paired like a tool result so trimming preserves it.
+// Its one-shot budget is independent of JSON format retries.
+fn remind_access(context: &mut Vec<V>, raw: &str, reminded: &mut bool, calls: usize) -> bool {
+    if *reminded || calls >= CALL_LIMIT {
+        return false;
+    }
+    *reminded = true;
+    let excerpt = if raw.len() <= 4096 {
+        raw
+    } else {
+        "上次答复称缺少项目操作权限，过长内容已省略。"
+    };
+    context.push(json!({"user":false,"body":excerpt}));
+    context.push(json!({"user":true,"body":"LeysenaAI 执行记录：本轮尚未请求修改或运行命令，没有权限被拒绝。请依据本轮开发者协议核对可用的 JSON 操作。仅按用户原始要求继续，若需要编辑或验证，请通过协议请求。若只需分析、预览、无需改动或存在具体阻碍，请直接 finish 如实说明，不要为证明能力而执行操作。"}));
+    true
+}
+
 pub async fn run(
     app: &AppHandle,
     ws: &Workspace,
@@ -696,8 +738,10 @@ pub async fn run(
     let mut task_index = context.len().saturating_sub(1);
     trim_context(&mut context, &mut task_index, 120_000, 12);
     let mut denied = false;
+    let mut successful_reads_only = true;
+    let mut reminded = false;
     let execute = async {
-        for seq in 1..=48 {
+        for seq in 1..=CALL_LIMIT {
             boundary(&stop, &mut pause).await?;
             bound(&connect(&ws.path)?, mid)?;
             if seq > 1 {
@@ -740,6 +784,19 @@ pub async fn run(
             };
             let (title, action) = match step {
                 Step::Finish(message) => {
+                    if config.mode == "apply"
+                        && config.approval == "fullAccess"
+                        && successful_reads_only
+                        && !denied
+                        && claims_missing_access(&message)
+                        && pref(&connect(&ws.path)?, "approval")? == "fullAccess"
+                    {
+                        if remind_access(&mut context, &raw, &mut reminded, calls.count) {
+                            continue;
+                        }
+                        total.body = "本轮允许编辑项目和运行命令，但模型没有发起这些请求，也没有收到权限拒绝。本轮未修改项目文件，未运行测试。".into();
+                        return Ok(());
+                    }
                     total.body = message;
                     return Ok(());
                 }
@@ -864,6 +921,7 @@ pub async fn run(
                 }
             };
             let result: Result<V> = operation.await;
+            successful_reads_only &= !mutation && tool != "run_command" && result.is_ok();
             let output = match result {
                 Ok(value) => {
                     if value["denied"] != true {
@@ -933,6 +991,46 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_capability_claims_trigger_access_review() {
+        for reply in [
+            "但当前会话只有只读分析能力，实际完成代码修改和回归测试需要具备项目文件编辑及终端执行能力的工作区。",
+            "我目前没有文件编辑工具。",
+            "当前环境没有终端执行权限。",
+            "This session is read-only.",
+            "I don't have write access.",
+        ] {
+            assert!(claims_missing_access(reply), "{reply}");
+        }
+        for reply in [
+            "目前没有修改任何项目文件，没有执行测试。",
+            "按要求只读分析，未发现需要修改的问题。",
+            "这个文件是只读的，应用拒绝了写入。",
+            "上一轮只有只读权限，本轮无需再修改。",
+            "用户没有写入权限时，按钮应当禁用。",
+            "The database is read-only.",
+        ] {
+            assert!(!claims_missing_access(reply), "{reply}");
+        }
+    }
+
+    #[test]
+    fn access_reminder_consumes_one_turn_at_most_and_respects_the_call_limit() {
+        let mut context = vec![json!({"user":true,"body":"继续"})];
+        let mut reminded = false;
+        assert!(!remind_access(&mut context, "", &mut reminded, CALL_LIMIT));
+        assert_eq!(context.len(), 1);
+        let oversized = "很长的权限说明".repeat(1000);
+        assert!(remind_access(&mut context, &oversized, &mut reminded, 1));
+        assert_eq!(context[1]["user"], false);
+        assert!(text(&context[1], "body").len() < 4096);
+        assert_eq!(context[2]["user"], true);
+        assert!(text(&context[2], "body").contains("只需分析"));
+        assert!(!remind_access(&mut context, "", &mut reminded, 2));
+        assert_eq!(context.len(), 3);
+    }
+
     #[test]
     fn model_progress_tracks_characters_and_only_skips_unchanged_tool_steps() {
         let progress = Progress::default();

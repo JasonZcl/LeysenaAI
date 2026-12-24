@@ -44,7 +44,40 @@ export async function run() {
     node.value = value;
     node.dispatchEvent(new Event("change", { bubbles: true }));
   };
+  const addButton = () =>
+    document.querySelector<HTMLButtonElement>("button.composeAdd")!;
+  const addMenu = () => document.querySelector<HTMLElement>(".composeAddMenu");
+  const addAction = (name: string) =>
+    addMenu()?.querySelector<HTMLButtonElement>(
+      `button[data-action="${name}"]`,
+    );
+  const openAdd = async () => {
+    addButton().click();
+    await wait(
+      () =>
+        !!addAction("file") &&
+        addButton().getAttribute("aria-expanded") === "true" &&
+        getComputedStyle(addMenu()!).visibility === "visible",
+      "composer-add-open",
+    );
+  };
+  const checkButtonTargets = (control: HTMLButtonElement) => {
+    const box = control.getBoundingClientRect();
+    const icon = control.querySelector("svg")!.getBoundingClientRect();
+    for (const x of [box.left + 3, icon.left + icon.width / 2, box.right - 3]) {
+      const hit = document.elementFromPoint(x, box.top + box.height / 2);
+      if (hit?.closest("button") !== control)
+        throw Error("composer icon and padding must activate the same button");
+    }
+  };
   const checkComposerTargets = () => {
+    if (
+      document.querySelector(
+        '.composer select[aria-label="工作流"], .composer select[aria-label="工具"], .composeTools .composeAction',
+      )
+    )
+      throw Error("old workflow, tool or library controls remain visible");
+    checkButtonTargets(addButton());
     for (const label of document.querySelectorAll<HTMLElement>(
       ".composeSelect",
     )) {
@@ -63,14 +96,6 @@ export async function run() {
             "composer hit target " + select.getAttribute("aria-label"),
           );
       }
-    }
-    const library =
-      document.querySelector<HTMLButtonElement>(".composeAction")!;
-    const box = library.getBoundingClientRect();
-    for (const x of [box.left + 2, box.left + 12, box.right - 2]) {
-      const hit = document.elementFromPoint(x, box.top + box.height / 2);
-      if (!hit || hit.closest("button") !== library)
-        throw Error("library icon and padding must open the same action");
     }
   };
   const confirmation = () => document.querySelector<HTMLElement>(".appConfirm");
@@ -210,30 +235,84 @@ export async function run() {
     await report("home");
     await sleep(3500);
     checkComposerTargets();
-    const workflow =
-      document.querySelector<HTMLSelectElement>('[aria-label="工作流"]')!;
-    changeSelect(workflow, "0");
+    await openAdd();
+    const menu = addMenu()!;
+    const actions = [
+      ...menu.querySelectorAll<HTMLButtonElement>("button[data-action]"),
+    ];
+    if (
+      actions.length !== 5 ||
+      !["file", "library", "search", "image", "more"].every((name) =>
+        addAction(name),
+      ) ||
+      menu.scrollWidth > menu.clientWidth + 1
+    )
+      throw Error("expected five compact composer actions without overflow");
+    for (const item of actions) checkButtonTargets(item);
+    actions[0].focus();
+    for (const [key, item] of [
+      ["ArrowDown", actions[1]],
+      ["ArrowUp", actions[0]],
+    ] as const) {
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }),
+      );
+      await wait(() => document.activeElement === item, "composer-add-" + key);
+    }
+    escape();
+    await wait(
+      () => !addMenu() && document.activeElement === addButton(),
+      "composer-add-escape",
+    );
+    await openAdd();
+    let pickerOpened = false;
+    document
+      .querySelector<HTMLInputElement>('.composeTools input[type="file"]')!
+      .addEventListener(
+        "click",
+        (e) => {
+          e.preventDefault();
+          pickerOpened = true;
+        },
+        { once: true },
+      );
+    addAction("file")!.click();
+    await wait(() => pickerOpened && !addMenu(), "composer-add-file");
+    await openAdd();
+    addAction("more")!.click();
+    await wait(() => !!addAction("templates"), "composer-more");
+    addAction("templates")!.click();
+    await wait(() => !!addAction("workflow-0"), "composer-templates");
+    addAction("workflow-0")!.click();
     await wait(
       () =>
-        workflow.value === "0" &&
-        !!document.querySelector(".composer .selection"),
+        !addMenu() &&
+        !!document
+          .querySelector(".composer .selection")
+          ?.textContent?.includes("生成文档"),
       "composer-workflow-select",
     );
-    changeSelect(workflow, "");
+    document
+      .querySelector<HTMLButtonElement>('.composer button[title="取消模板"]')!
+      .click();
     await wait(
       () => !document.querySelector(".composer .selection"),
       "composer-workflow-reset",
     );
-    const tool =
-      document.querySelector<HTMLSelectElement>('[aria-label="工具"]')!;
-    changeSelect(tool, "search");
+    await openAdd();
+    addAction("search")!.click();
     await wait(
-      () => tool.value === "search" && !!button("联网搜索"),
+      () => !addMenu() && !!button("联网搜索"),
       "composer-tool-select",
     );
-    changeSelect(tool, "");
+    document
+      .querySelector<HTMLButtonElement>(
+        '.composer button[aria-label="取消工具"]',
+      )!
+      .click();
     await wait(() => !button("联网搜索"), "composer-tool-reset");
-    document.querySelector<HTMLElement>(".composeAction span")!.click();
+    await openAdd();
+    addAction("library")!.click();
     await wait(
       () =>
         document.querySelector("main > .top > strong")?.textContent ===
@@ -560,6 +639,40 @@ export async function run() {
     await wait(connectedChat, "chatgpt-connected");
     checkComposerTargets();
     milestones.push("composer-connected-targets");
+    const wrap = document.querySelector<HTMLElement>(".composeWrap")!;
+    const previousMode = document.documentElement.dataset.mode!;
+    const colors = new Set<string>();
+    for (const mode of ["light", "dark"]) {
+      document.documentElement.dataset.mode = mode;
+      wrap.style.width = "490px";
+      await openAdd();
+      const menu = addMenu()!;
+      const bounds = menu.getBoundingClientRect();
+      const controls = document.querySelector<HTMLElement>(".composeTools")!;
+      colors.add(getComputedStyle(menu).backgroundColor);
+      if (
+        bounds.left < 0 ||
+        bounds.top < 0 ||
+        bounds.right > innerWidth ||
+        bounds.bottom > innerHeight ||
+        menu.scrollWidth > menu.clientWidth + 1 ||
+        controls.scrollWidth > controls.clientWidth + 1
+      )
+        throw Error("compact composer overflow in " + mode);
+      checkComposerTargets();
+      checkButtonTargets(addAction("more")!);
+      milestones.push("composer-narrow-" + mode);
+      if (mode === "dark" && previewMode === "compose-add") {
+        await report("compose-add-preview");
+        await sleep(45000);
+        return;
+      }
+      escape();
+      await wait(() => !addMenu(), "composer-add-dismiss-" + mode);
+    }
+    wrap.style.removeProperty("width");
+    document.documentElement.dataset.mode = previousMode;
+    if (colors.size !== 2) throw Error("add menu did not follow the theme");
     const [member] = (await api<Meta>("overview")).profiles;
     const billing = await api<
       Record<string, { isolated: boolean; mode: string }>
@@ -1018,14 +1131,15 @@ export async function run() {
       "acp-options-reply",
     );
     await wait(() => !generationButton().disabled, "acp-options-ready");
+    // switchTo schedules focus after opening the new conversation. Wait for
+    // the actual focus transfer before opening a menu that closes on focusout.
     await wait(
-      () => usageButton().getAttribute("aria-busy") === "false",
+      () =>
+        document.activeElement === document.getElementById("prompt") &&
+        usageButton().getAttribute("aria-busy") === "false",
       "usage-client-prefetch-ready",
     );
-    // switchTo schedules composer focus on the next frame after a new chat.
-    await new Promise<void>((resolve) =>
-      requestAnimationFrame(() => resolve()),
-    );
+    usageButton().focus({ preventScroll: true });
     usageButton().click();
     try {
       await wait(
@@ -2212,28 +2326,32 @@ export async function run() {
       mode: ApprovalMode,
       body: string,
       expected: CodeMode,
+      route: "explicit" | "auto" = "explicit",
     ) => {
+      const draft = { ...empty(), body };
+      if (route === "explicit") {
+        draft.tool = "code";
+        draft.codeAgent = true;
+      }
       // Run through the same asynchronous preparation as the Send button.
       // An obsolete start dialog would leave this promise waiting for a click.
       const result = await Promise.race([
-        prepare(
-          { ...empty(), body, tool: "code", codeAgent: true },
-          p,
-          [p],
-          projectFolder,
-        ),
+        prepare(draft, p, [p], projectFolder),
         sleep(2500).then(() => null),
       ]);
       if (
         !result ||
         confirmation() ||
+        result.review ||
+        result.payload.tool !== "code" ||
         !result.payload.agent ||
+        result.payload.agentProject !== req.id ||
         result.payload.agentApproval !== mode ||
         result.payload.agentRoot !== codeRoot ||
         result.payload.codeMode !== expected
       )
         throw Error(
-          `project preparation: ${mode} / ${body} expected ${expected}, got ${result?.payload.codeMode ?? "blocked"}`,
+          `project preparation: ${route} / ${mode} / ${body} expected ${expected}, got ${result?.payload.codeMode ?? "blocked"}`,
         );
       return result.payload;
     };
@@ -2253,6 +2371,25 @@ export async function run() {
       await prepareProject("fullAccess", body, "inspect");
     await prepareProject("fullAccess", "先看差异", "preview");
     milestones.push("agent-full-access-direct-edit-and-explicit-scopes");
+    const directTask = "你直接帮我干完，代码这些你直接操作";
+    await prepareProject("fullAccess", "帮我解决这些问题", "apply", "auto");
+    const plainChat = await prepare(
+      { ...empty(), body: directTask, tool: "", codeAgent: false },
+      p,
+      [p],
+      projectFolder,
+    );
+    if (
+      !plainChat ||
+      plainChat.review ||
+      plainChat.payload.tool ||
+      plainChat.payload.agent ||
+      plainChat.payload.codeMode ||
+      plainChat.payload.transient.length ||
+      confirmation()
+    )
+      throw Error("explicit chat opt-out started a project task");
+    milestones.push("agent-auto-route-and-chat-opt-out");
     const directFiles = await prepare(
       {
         ...empty(),
@@ -2298,11 +2435,7 @@ export async function run() {
       throw Error("selected file follow-up could not be undone");
     milestones.push("selected-files-preview-to-direct-edit-and-undo");
     const unattended = await api<{ mid: number }>("send", {
-      ...(await prepareProject(
-        "fullAccess",
-        "项目代理完整验证 · 帮我解决这些问题",
-        "apply",
-      )),
+      ...(await prepareProject("fullAccess", directTask, "apply", "auto")),
       folder: req.id,
       profile: p.id,
     });
@@ -2330,6 +2463,7 @@ export async function run() {
     if ((await readOnly()).files[0].text !== "before")
       throw Error("full access edit history could not be restored");
     milestones.push("agent-full-access-no-repeat-approval");
+    milestones.push("agent-recovers-from-false-readonly-and-runs-tests");
     await chooseApproval("fullAccess", "ask");
     // Retain the legacy automatic-file mode and the manual command cases below.
     await api("savePref", { id: "approval", value: "full" });
