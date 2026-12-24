@@ -1,0 +1,263 @@
+.browserPane {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: clamp(410px, 45vw, calc(100% - 660px));
+  min-height: 0;
+  background: var(--paper);
+  border-left: 1px solid var(--line);
+}
+.browserPane[hidden] {
+  display: none;
+}
+.browserTabs {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  padding: 4px 8px 0;
+  background: var(--bg);
+}
+.browserTabStrip {
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.browserTab {
+  display: flex;
+  align-items: center;
+  flex: 0 1 150px;
+  width: 150px;
+  min-width: 100px;
+  border-radius: 8px;
+  color: var(--muted);
+}
+.browserTab[data-active="true"] {
+  background: var(--paper);
+  color: var(--text);
+  box-shadow: inset 0 -2px var(--accent);
+}
+.browserTabs button {
+  flex: none;
+  height: 28px;
+  padding: 4px 7px;
+  color: inherit;
+  font-size: 12px;
+}
+.browserTabs button:hover {
+  background: var(--active);
+}
+.browserTab button[aria-pressed] {
+  display: flex;
+  justify-content: flex-start;
+  gap: 0;
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+}
+.browserTab button[aria-pressed] span {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.browserTab button[aria-pressed] span:first-child:not(:only-child) {
+  flex: 0 1 auto;
+  max-width: 50%;
+}
+.browserTabs svg {
+  width: 14px;
+  height: 14px;
+}
+.shell.fold > .browserPane {
+  width: 50%;
+}
+.shell > .browserPane[data-full="true"] {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  width: 100%;
+  border: 0;
+}
+.browserToolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 10px;
+  min-height: 42px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  position: relative;
+}
+.browserToolbar button {
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  padding: 7px;
+  color: var(--muted);
+}
+.browserToolbar button svg {
+  width: 18px;
+  height: 18px;
+}
+.browserToolbar button:not(:disabled):hover {
+  color: var(--text);
+  background: var(--active);
+}
+.browserToolbar form {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 10px;
+  margin: 0 3px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--paper);
+  color: var(--muted);
+}
+.browserToolbar form:focus-within {
+  border-color: var(--accent);
+}
+.browserToolbar form svg {
+  width: 15px;
+}
+.browserToolbar form input:not([hidden]):not([type="checkbox"]) {
+  font-size: 13px;
+  color: var(--text);
+  background: none;
+  outline: none !important;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  text-overflow: ellipsis;
+}
+.browserPane[aria-busy="true"] .browserToolbar::after {
+  content: "";
+  position: absolute;
+  bottom: -1px;
+  left: 0;
+  width: 38%;
+  height: 2px;
+  background: var(--accent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .browserPane[aria-busy="true"] .browserToolbar::after {
+    animation: browser-loading 1.1s ease-in-out infinite alternate;
+  }
+}
+@keyframes browser-loading {
+  to {
+    transform: translateX(163%);
+  }
+}
+.browserError {
+  padding: 9px 16px;
+  color: var(--danger);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.browserViewport {
+  flex: 1;
+  min-height: 0;
+}
+.browserEmpty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: 20px;
+  gap: 8px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+}
+.browserEmpty svg {
+  width: 32px;
+  height: 32px;
+  stroke-width: 1.4;
+  margin-bottom: 6px;
+}
+.browserEmpty strong {
+  font-size: 16px;
+  color: var(--text);
+}
+.appScrim > .dialog.browserDialog:not(:has(.appSettings)) {
+  padding: 0;
+  width: min(1120px, 100%);
+  height: min(900px, calc(100dvh - 40px));
+  overflow: hidden;
+  animation: none;
+}
+.browserDialog > header {
+  display: none;
+}
+.browserDialog > .browserPane {
+  width: 100%;
+  height: 100%;
+  border: none;
+}
+@container (max-width: 560px) {
+  .browserToolbar {
+    padding: 0 6px;
+  }
+  .browserToolbar form {
+    padding-inline: 7px;
+    margin: 0;
+  }
+}
+@container (max-width: 460px) {
+  .browserToolbar {
+    gap: 2px;
+    padding-inline: 4px;
+  }
+  .browserToolbar button {
+    flex-basis: 28px;
+    width: 28px;
+    padding: 6px;
+  }
+  .browserToolbar button svg {
+    width: 16px;
+    height: 16px;
+  }
+  .browserToolbar form > svg {
+    display: none;
+  }
+  .browserToolbar form input {
+    min-width: 0;
+    flex: 1;
+  }
+}
+@media (max-width: 1440px) {
+  .shell:has(> .browserPane:not([hidden])) main .top {
+    padding-inline: 10px;
+    gap: 3px;
+  }
+  .shell:has(> .browserPane:not([hidden])) .top > button {
+    padding-inline: 6px;
+    flex: none;
+  }
+  .shell:has(> .browserPane:not([hidden])) .chatHeaderAction > svg {
+    display: block;
+  }
+  .shell:has(> .browserPane:not([hidden]))
+    :is(.chatHeaderAction, .chatProjectTitle)
+    > span {
+    display: none;
+  }
+  .shell:has(> .browserPane:not([hidden]))
+    main
+    :is(article, .composeWrap:not(.newChat)) {
+    width: calc(100% - 32px);
+  }
+}
+@media print {
+  .browserPane {
+    display: none;
+  }
+}
