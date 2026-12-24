@@ -20,8 +20,15 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+// Browser review details may contain private URLs or form text. Keep them
+// only for the lifetime of the pending decision, never in SQLite receipts.
+struct PendingApproval {
+    decision: oneshot::Sender<bool>,
+    review: Option<V>,
+}
+
 #[derive(Default)]
-pub struct Approvals(Mutex<HashMap<(i64, i64), oneshot::Sender<bool>>>);
+pub struct Approvals(Mutex<HashMap<(i64, i64), PendingApproval>>);
 
 // Only count model output. Until a reply is complete and validated, its JSON
 // may contain unapproved commands or proposed file bodies.
@@ -128,7 +135,7 @@ pub(crate) fn ensure_idle(db: &Connection, root: &Path) -> Result<()> {
 
 pub fn prepare(db: &Connection, project: &str, a: &V) -> Result<Config> {
     let mode = text(a, "codeMode");
-    if !matches!(mode, "inspect" | "preview" | "apply") {
+    if !matches!(mode, "inspect" | "preview" | "apply" | "browser") {
         return Err("请选择项目编程的操作模式".into());
     }
     let root: String = db.query_row(
@@ -384,6 +391,20 @@ pub fn handle(app: &AppHandle, ws: &Workspace, db: &Connection, a: &V) -> Result
             for key in ["input", "output"] {
                 step[key] = serde_json::from_str(text(step, key)).unwrap_or(V::Null);
             }
+            // Only expose a live browser review to the trusted main window.
+            // The persisted input remains a redacted receipt, and a completed,
+            // cancelled or rejected step cannot recover its private arguments.
+            if active && step["tool"] == "browser" && step["state"] == "waiting" {
+                if let Some(id) = step["id"].as_i64() {
+                    let pending = ws.agents.0.lock().map_err(err)?;
+                    if let Some(review) = pending
+                        .get(&(mid, id))
+                        .and_then(|approval| approval.review.as_ref())
+                    {
+                        step["browserReview"] = review.clone();
+                    }
+                }
+            }
             let changes: Vec<Change> = serde_json::from_str(text(step, "changes")).map_err(err)?;
             step["canUndo"] = root
                 .as_ref()
@@ -420,14 +441,17 @@ pub fn handle(app: &AppHandle, ws: &Workspace, db: &Connection, a: &V) -> Result
         if !waiting {
             return Err("该操作已处理或已失效".into());
         }
-        let sender = ws
+        let pending = ws
             .agents
             .0
             .lock()
             .map_err(err)?
             .remove(&(mid, step))
             .ok_or("该批准请求已失效")?;
-        sender.send(allow).map_err(|_| "任务已停止".to_string())?;
+        pending
+            .decision
+            .send(allow)
+            .map_err(|_| "任务已停止".to_string())?;
     } else if a["op"] == "agentUndo" || a["op"] == "agentUndoAll" {
         if active {
             return Err("请先等待任务结束或停止，再撤销文件改动".into());
@@ -669,6 +693,12 @@ fn needs_approval(
     changes: &[Change],
     denied: bool,
 ) -> bool {
+    // Project filesystem and terminal permissions never grant permission to
+    // interact with external websites or share page content with a model.
+    // Every browser operation requires its own explicit user decision.
+    if tool == "browser" {
+        return true;
+    }
     let command = tool == "run_command";
     if !command && changes.is_empty() {
         return false;
@@ -757,11 +787,24 @@ async fn approve(
     mid: i64,
     step: i64,
     stop: &CancellationToken,
+    review: Option<&V>,
 ) -> Result<bool> {
     let (send, receive) = oneshot::channel();
-    ws.agents.0.lock().map_err(err)?.insert((mid, step), send);
-    set_step(app, ws, mid, step, "waiting", &V::Null)?;
-    let result = tokio::select! { _=stop.cancelled()=>Err("已停止项目任务".into()), answer=receive=>answer.map_err(|_|"批准请求已结束".into()) };
+    let pending = PendingApproval {
+        decision: send,
+        review: review.cloned(),
+    };
+    ws.agents.0.lock().map_err(err)?.insert((mid, step), pending);
+    // Register the in-memory details before notifying the frontend. Remove
+    // them on every exit path, including cancellation and database errors.
+    let result = match set_step(app, ws, mid, step, "waiting", &V::Null) {
+        Ok(()) => tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err("已停止项目任务".into()),
+            answer = receive => answer.map_err(|_| "批准请求已结束".to_string()),
+        },
+        Err(error) => Err(error),
+    };
     ws.agents.0.lock().map_err(err)?.remove(&(mid, step));
     result
 }
@@ -826,6 +869,9 @@ pub async fn run(
         json!(config.paths)
     );
     let mut files = WorkspaceTools::new(&config.root)?;
+    // Browser state belongs exclusively to this run. Dropping the task also
+    // closes its window and invalidates all cached page and element handles.
+    let mut browser = crate::browser::Browser::default();
     let mut calls = Calls::default();
     let mut invalid = 0;
     let mut seq = 0i64;
@@ -906,9 +952,25 @@ pub async fn run(
                 tool,
                 "write_file" | "replace_text" | "delete_file" | "move_file"
             );
+            // Browser-only tasks must never inherit workspace or terminal
+            // capabilities, even when the saved policy is fullAccess. Reject
+            // unrelated actions before planning or persisting their arguments.
+            // Finish is handled separately above and has no side effects.
+            if config.mode == "browser" && tool != "browser" {
+                return Err("本轮仅允许独立浏览器操作，不能读取、搜索或修改项目文件，也不能执行终端命令。请另行发起项目编程任务。".into());
+            }
             let restricted = config.mode == "inspect" && (mutation || tool == "run_command")
                 || config.mode == "preview" && tool == "run_command";
-            let plan = if restricted {
+            let browser_allowed = matches!(config.mode.as_str(), "apply" | "browser");
+            // Resolve browser targets before asking for approval. A plan has
+            // no navigation, script execution or other external side effects.
+            let plan: Result<Option<crate::browser::Plan>> = if tool == "browser" {
+                if !browser_allowed {
+                    Err("当前是只读/预览任务，请切换到独立浏览器或项目执行模式。".into())
+                } else {
+                    browser.plan(&action).map(Some)
+                }
+            } else if restricted {
                 Err(
                     "当前是只读/预览任务，不能执行写入或终端命令；请完成分析并说明待执行内容"
                         .into(),
@@ -916,25 +978,32 @@ pub async fn run(
             } else if mutation {
                 files.plan(&action).map(|value| {
                     changes = value;
+                    None
                 })
             } else {
-                Ok(())
+                Ok(None)
             };
             seq += 1;
             let step_id = {
                 let db = connect(&ws.path)?;
-                // File contents are already in the change snapshots.
-                let input = if mutation {
-                    json!({"tool":tool,"path":action["path"],"to":action["to"]}).to_string()
-                } else {
-                    action.to_string()
+                // Keep browser approval details in memory only. Even rejected
+                // or invalid requests must not persist form text or URL queries.
+                let input = match &plan {
+                    Ok(Some(browser_plan)) => browser_plan.receipt().to_string(),
+                    _ if tool == "browser" => {
+                        json!({"tool":tool,"op":action["op"]}).to_string()
+                    }
+                    _ if mutation => {
+                        json!({"tool":tool,"path":action["path"],"to":action["to"]}).to_string()
+                    }
+                    _ => action.to_string(),
                 };
                 db.execute("INSERT INTO agent_steps(mid,seq,title,tool,state,input,changes) VALUES(?,?,?,?,'running',?,?)",params![mid,seq,title,tool,input,serde_json::to_string(&changes).map_err(err)?]).map_err(err)?;
                 db.last_insert_rowid()
             };
             notify(app, mid);
             let operation = async {
-                plan?;
+                let browser_plan = plan?;
                 let mut confirmed = false;
                 loop {
                     boundary(&stop, &mut pause).await?;
@@ -950,7 +1019,7 @@ pub async fn run(
                             continue;
                         }
                         if confirmed
-                            || !(mutation || tool == "run_command")
+                            || !(mutation || matches!(tool, "run_command" | "browser"))
                             || !needs_approval(
                                 &config,
                                 &pref(&tx, "approval")?,
@@ -969,7 +1038,8 @@ pub async fn run(
                             break;
                         }
                     }
-                    if !approve(app, ws, mid, step_id, &stop).await? {
+                    let review = browser_plan.as_ref().map(|plan| &plan.review);
+                    if !approve(app, ws, mid, step_id, &stop, review).await? {
                         denied = true;
                         set_step(
                             app,
@@ -977,7 +1047,7 @@ pub async fn run(
                             mid,
                             step_id,
                             "denied",
-                            &json!({"message":"用户拒绝了这次操作，不要换一种命令或路径重试同一操作。"}),
+                            &json!({"message":"用户拒绝了这次操作，不要换一种命令、路径或网页操作重试同一操作。"}),
                         )?;
                         return Ok(
                             json!({"denied":true,"message":"用户拒绝了这次操作。不要绕过拒绝。"}),
@@ -990,7 +1060,13 @@ pub async fn run(
                 if stop.is_cancelled() {
                     return Err("已停止项目任务".into());
                 }
-                if mutation {
+                if let Some(browser_plan) = browser_plan {
+                    // Fail closed even if the general approval policy changes.
+                    if !confirmed || !browser_allowed {
+                        return Err("浏览器操作尚未获得用户批准".into());
+                    }
+                    browser.execute(app, browser_plan, &stop).await
+                } else if mutation {
                     files.apply(&changes)?;
                     Ok(
                         json!({"applied":true,"paths":changes.iter().map(|c|&c.path).collect::<Vec<_>>()}),
@@ -1018,7 +1094,9 @@ pub async fn run(
                 }
             };
             let result: Result<V> = operation.await;
-            successful_reads_only &= !mutation && tool != "run_command" && result.is_ok();
+            successful_reads_only &= !mutation
+                && !matches!(tool, "run_command" | "browser")
+                && result.is_ok();
             let output = match result {
                 Ok(value) => {
                     if value["denied"] != true {
@@ -1031,7 +1109,26 @@ pub async fn run(
                         } else {
                             "done"
                         };
-                        set_step(app, ws, mid, step_id, state, &value)?;
+                        // A snapshot may contain private page text, account
+                        // information or sensitive element labels. The model
+                        // receives the approved observation in this run only;
+                        // SQLite and the activity panel receive a small receipt.
+                        let receipt = (tool == "browser" && action["op"] == "snapshot")
+                            .then(|| json!({
+                                "ok":value["ok"],
+                                "origin":value["origin"],
+                                "elementCount":value["elements"].as_array().map_or(0, Vec::len),
+                                "textChars":text(&value, "text").chars().count(),
+                                "truncated":value["truncated"]
+                            }));
+                        set_step(
+                            app,
+                            ws,
+                            mid,
+                            step_id,
+                            state,
+                            receipt.as_ref().unwrap_or(&value),
+                        )?;
                     }
                     value
                 }

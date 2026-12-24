@@ -2376,10 +2376,12 @@ export async function run() {
       mode: ApprovalMode,
       body: string,
       expected: CodeMode,
-      route: "explicit" | "auto" = "explicit",
+      route: "explicit" | "auto" | "browser" = "explicit",
     ) => {
       const draft = { ...empty(), body };
-      if (route === "explicit") {
+      if (route === "browser") {
+        draft.tool = "browser";
+      } else if (route === "explicit") {
         draft.tool = "code";
         draft.codeAgent = true;
       }
@@ -2664,12 +2666,153 @@ export async function run() {
         )
       )
         throw Error("undo left files added by the project turn");
+      if ((await readOnly()).files[0].text !== "before")
+        throw Error("full access edit history could not be restored");
+
+      // Exercise the isolated WebView and actual approval controls against
+      // the local fixture, even while project full access is enabled.
+      const browserOrigin = "http://127.0.0.1:42971";
+      const browserUrl = browserOrigin + "/browser-check?case=review-only";
+      const browserPayload = await prepareProject(
+        "fullAccess",
+        "独立浏览器交互验证",
+        "browser",
+        "browser",
+      );
+      const browserRun = await api<{ mid: number }>("send", {
+        ...browserPayload,
+        folder: req.id,
+        profile: p.id,
+      });
+      turn.render(
+        createElement(ProjectRun, {
+          key: browserRun.mid,
+          mid: browserRun.mid,
+          state: "running",
+        }),
+      );
+      const operations = [
+        "open",
+        "snapshot",
+        "fill",
+        "snapshot",
+        "click",
+        "reload",
+        "snapshot",
+        "scroll",
+        "snapshot",
+        "close",
+      ];
+      let reviewed = 0;
+      const browserStatus = await completeAgent(browserRun.mid, async (step) => {
+        const op = operations[reviewed];
+        if (
+          !op ||
+          step.tool !== "browser" ||
+          step.seq !== reviewed + 1 ||
+          !("op" in step.input) ||
+          step.input.op !== op
+        )
+          throw Error("unexpected browser approval at step " + step.seq);
+        const selector = `[data-agent-step="${step.id}"][data-state="waiting"]`;
+        const panel = () =>
+          host.querySelector<HTMLElement>(
+            `${selector} .projectBrowserPanel[data-browser-op="${op}"]`,
+          );
+        const decision = () =>
+          control(
+            `${selector} .projectRunActions button${
+              op === "reload" ? ":not(.primary)" : ".primary"
+            }:enabled`,
+          );
+        await wait(
+          () => !!panel() && !!decision(),
+          `browser-approval-${step.seq}-${op}`,
+        );
+        const card = panel()!;
+        const detail = card.textContent || "";
+        const displayedValue = card.querySelector("pre")?.textContent;
+        if (
+          !detail.includes("独立浏览器") ||
+          (op !== "close" &&
+            card.querySelector(".projectBrowserField bdi")?.textContent !==
+              browserOrigin) ||
+          (op === "open" && displayedValue !== browserUrl) ||
+          (op === "snapshot" && !detail.includes("发送给本轮模型")) ||
+          (op === "fill" &&
+            (!detail.includes("测试关键词") ||
+              !detail.includes("#1") ||
+              displayedValue !== "Leysena 浏览验证")) ||
+          (op === "click" &&
+            (!detail.includes("验证输入") || !detail.includes("#2"))) ||
+          (op === "scroll" && !detail.includes("向下"))
+        )
+          throw Error("browser review details mismatch: " + op);
+        const choice = decision()!;
+        if (
+          op === "reload"
+            ? choice.textContent?.trim() !== "拒绝"
+            : !choice.textContent?.trim().startsWith("允许本次")
+        )
+          throw Error("browser approval button mismatch: " + op);
+        reviewed++;
+        choice.click();
+      });
+      const [browserMessage] = await api<Msg[]>("result", {
+        mid: browserRun.mid,
+      });
+      const browserFailure = browserStatus.steps.find(
+        (step) => step.state === "error",
+      );
+      if (browserFailure)
+        throw Error(
+          `browser operation ${browserFailure.seq} failed: ${browserFailure.output?.error}`,
+        );
+      if (
+        reviewed !== operations.length ||
+        browserStatus.steps.length !== operations.length ||
+        browserStatus.steps.some(
+          (step, index) =>
+            step.tool !== "browser" ||
+            step.state !== (operations[index] === "reload" ? "denied" : "done") ||
+            step.canUndo ||
+            step.changes.length !== 0,
+        ) ||
+        browserMessage?.body !== "独立浏览器交互验证通过"
+      )
+        throw Error(
+          `browser interaction incomplete: ${reviewed}/${operations.length}, ${browserMessage?.body}`,
+        );
+      // Live approval details and page content must disappear from history.
+      if (
+        /browserReview|case=review-only|Leysena 浏览验证|测试关键词|已收到输入事件|真实浏览器点击验证成功|fixture-/.test(
+          JSON.stringify(browserStatus.steps),
+        )
+      )
+        throw Error("browser history retained private review or snapshot data");
+      for (const [index, step] of browserStatus.steps.entries()) {
+        if (operations[index] !== "snapshot") continue;
+        const receipt = step.output;
+        if (
+          !receipt ||
+          !("elementCount" in receipt) ||
+          typeof receipt.elementCount !== "number" ||
+          !("textChars" in receipt) ||
+          typeof receipt.textChars !== "number" ||
+          receipt.textChars < 1 ||
+          "text" in receipt ||
+          "elements" in receipt
+        )
+          throw Error("browser snapshot receipt is missing or contains raw content");
+      }
+      milestones.push("browser-real-webview-approval-and-interaction");
+      milestones.push("browser-rejection-and-redacted-history");
     } finally {
       turn.unmount();
       host.remove();
     }
     if ((await readOnly()).files[0].text !== "before")
-      throw Error("full access edit history could not be restored");
+      throw Error("browser-only task changed the project fixture");
     milestones.push("agent-full-access-no-repeat-approval");
     milestones.push("agent-recovers-from-false-readonly-and-runs-tests");
     await chooseApproval("fullAccess", "ask");

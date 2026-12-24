@@ -4,6 +4,7 @@ mod acp;
 mod agent;
 mod agent_protocol;
 mod appearance;
+mod browser;
 mod capabilities;
 mod chat_summary;
 #[cfg(test)]
@@ -326,6 +327,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .on_window_event(|window, event| {
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                browser::close_all(window.app_handle());
                 let _ = website::close(window.app_handle());
             }
         })

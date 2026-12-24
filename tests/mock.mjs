@@ -1,5 +1,51 @@
 import http from "node:http";
 const server = http.createServer((req, res) => {
+  // Local-only browser fixture. No external resources, form submissions or
+  // real accounts are involved. The page exposes only synthetic test data.
+  if (req.method === "GET" && req.url === "/browser-check?case=review-only") {
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'",
+    });
+    return res.end(`<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>浏览器本地交互验证</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px system-ui; }
+    body { margin: 28px; }
+    input, button { padding: 8px; margin: 4px; }
+    #below { margin-top: 105vh; padding-bottom: 30vh; }
+  </style>
+</head>
+<body>
+  <h1>浏览器本地测试页</h1>
+  <input id="query" type="text" aria-label="测试关键词" value="fixture-initial-value">
+  <button id="verify" type="button" disabled>验证输入</button>
+  <p id="status" role="status">等待填写</p>
+  <input type="password" aria-label="fixture-private-control" autocomplete="off">
+  <p hidden>fixture-hidden-text</p>
+  <textarea aria-label="验证码">fixture-excluded-editor-value</textarea>
+  <p id="below">已滚动到下方验证区域</p>
+  <script>
+    const query = document.getElementById('query');
+    const verify = document.getElementById('verify');
+    const status = document.getElementById('status');
+    query.addEventListener('input', () => {
+      verify.disabled = query.value !== 'Leysena 浏览验证';
+      status.textContent = verify.disabled ? '输入不匹配' : '已收到输入事件';
+    });
+    verify.addEventListener('click', () => {
+      status.textContent = query.value === 'Leysena 浏览验证'
+        ? '真实浏览器点击验证成功'
+        : '点击验证失败';
+    });
+  </script>
+</body>
+</html>`);
+  }
   if (req.method === "HEAD" && req.url === "/v1") {
     res.writeHead(req.headers.authorization ? 500 : 421);
     return res.end();
@@ -96,6 +142,7 @@ const server = http.createServer((req, res) => {
     const directTask = "你直接帮我干完，代码这些你直接操作";
     const agentMarkers = [
       directTask,
+      "独立浏览器交互验证",
       "项目代理完整验证",
       "项目代理只读验证",
       "项目代理拒绝验证",
@@ -225,7 +272,78 @@ const server = http.createServer((req, res) => {
         return res.end();
       }
       let action = scenarios[agentMarker]?.[actions.length];
-      if (agentMarker === "项目代理连续写入验证") {
+      if (agentMarker === "独立浏览器交互验证") {
+        const browser = (op, params = {}) => ({
+          action: "browser",
+          title: "验证网页操作 · " + op,
+          op,
+          ...params,
+        });
+        const origin = "http://127.0.0.1:42971";
+        const steps = [
+          browser("open", { url: origin + "/browser-check?case=review-only" }),
+          browser("snapshot"),
+          browser("fill", { id: 1, text: "Leysena 浏览验证" }),
+          browser("snapshot"),
+          browser("click", { id: 2 }),
+          // The smoke client rejects this one operation. The next observation
+          // must still contain the result of the click, not a reloaded page.
+          browser("reload"),
+          browser("snapshot"),
+          browser("scroll", { direction: "down" }),
+          browser("snapshot"),
+          browser("close"),
+          { action: "finish", message: "独立浏览器交互验证通过" },
+        ];
+        const index = actions.length;
+        const previous = steps[index - 1];
+        let valid = data.messages[0].content.includes("本轮为独立浏览模式");
+        if (previous) {
+          let result;
+          try {
+            result = JSON.parse(current.slice(current.indexOf("{")));
+          } catch {
+            result = {};
+          }
+          if (previous.op === "reload") {
+            valid &&= result.denied === true;
+          } else if (previous.op === "snapshot") {
+            const expectedText = {
+              2: "等待填写",
+              4: "已收到输入事件",
+              7: "真实浏览器点击验证成功",
+              9: "已滚动到下方验证区域",
+            }[index];
+            valid &&=
+              result.ok === true &&
+              result.untrusted === true &&
+              result.origin === origin &&
+              result.title === "浏览器本地交互验证" &&
+              typeof result.text === "string" &&
+              result.text.includes(expectedText) &&
+              Array.isArray(result.elements) &&
+              !/fixture-|Leysena 浏览验证|验证码/.test(current);
+            if (index === 2) {
+              valid &&=
+                !result.text.includes("已滚动到下方验证区域") &&
+                result.elements.length === 1 &&
+                result.elements[0].id === 1 &&
+                result.elements[0].label === "测试关键词" &&
+                result.elements[0].editable === true;
+            }
+            if (index === 4) {
+              valid &&= result.elements.some(
+                (item) => item.id === 2 && item.label === "验证输入" && !item.editable,
+              );
+            }
+          } else {
+            valid &&= result.ok === true && result.requested === previous.op;
+          }
+        }
+        action = valid
+          ? steps[index]
+          : { action: "finish", message: `浏览器测试失败：第 ${index} 步返回内容不符合预期` };
+      } else if (agentMarker === "项目代理连续写入验证") {
         // Use the latest write as a cursor even if older context was trimmed.
         const previous = actions.at(-1);
         const count = Number(previous?.content ?? 0);

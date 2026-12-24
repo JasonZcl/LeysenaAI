@@ -484,6 +484,136 @@ export function ProjectRun({
     }
   }
 
+  function browserPanel(step: Step) {
+    const names: Record<string, string> = {
+      open: "打开网页",
+      snapshot: "读取页面",
+      click: "点击元素",
+      fill: "填写内容",
+      scroll: "滚动页面",
+      back: "返回上一页",
+      forward: "前往下一页",
+      reload: "刷新页面",
+      close: "关闭浏览器",
+    };
+    const op = typeof step.input?.op === "string" ? step.input.op : "";
+    const known = Object.prototype.hasOwnProperty.call(names, op);
+    const name = known ? names[op] : "浏览器操作";
+    const origin =
+      typeof step.input?.origin === "string" ? step.input.origin : "";
+    const waitingForReview = active && step.state === "waiting";
+    const candidate = waitingForReview ? step.browserReview : undefined;
+    // Approval must use the live native plan, not the model's description
+    // or the redacted history receipt. Never turn missing details into consent.
+    const review =
+      known &&
+      candidate?.tool === "browser" &&
+      candidate.op === op &&
+      (candidate.op === "close" || (origin && candidate.origin === origin))
+        ? candidate
+        : undefined;
+    const target =
+      review?.op === "click" || review?.op === "fill"
+        ? review.target
+        : undefined;
+    const ready = Boolean(
+      review &&
+        (review.op !== "open" || review.url) &&
+        (review.op !== "fill" || typeof review.text === "string") &&
+        (review.op !== "scroll" ||
+          review.direction === "up" ||
+          review.direction === "down") &&
+        ((review.op !== "click" && review.op !== "fill") ||
+          (target?.id && target.label && target.role &&
+            (review.op !== "fill" || target.editable))),
+    );
+    const data = (step.output ?? {}) as Record<string, unknown>;
+    const hint =
+      op === "snapshot"
+        ? "批准后，当前页面的标题、可见文字和交互元素将发送给本轮模型。请先检查页面是否包含个人信息或其他敏感内容。"
+        : op === "fill"
+          ? "网页可能立即接收输入内容。请勿批准填写密码、验证码、密钥或其他敏感信息。"
+          : op === "click"
+            ? "点击可能提交表单、发布内容或改变账号状态。请在浏览器窗口核对目标，网页操作不能通过文件撤销恢复。"
+            : op === "open"
+              ? "将在独立浏览器中访问此地址。网页可能发生重定向，读取页面内容需要另行批准。"
+              : op === "close"
+                ? "关闭本轮独立浏览器窗口，未保存的网页内容可能丢失。"
+                : "仅允许本次浏览器操作。读取页面内容需要另行批准。";
+    return {
+      ready,
+      name,
+      body: (
+        <div className="projectBrowserPanel" data-browser-op={op}>
+          <div className="projectBrowserHeading">
+            <ShieldCheck aria-hidden="true" />
+            <strong>独立浏览器 · {name}</strong>
+          </div>
+          {origin && (
+            <div className="projectBrowserField">
+              <small>{op === "open" ? "目标站点" : "当前站点"}</small>
+              <bdi dir="ltr">{origin}</bdi>
+            </div>
+          )}
+          {ready && review?.op === "open" && (
+            <div className="projectBrowserField">
+              <small>完整访问地址</small>
+              <pre className="projectRunOutput" dir="ltr">{review.url}</pre>
+            </div>
+          )}
+          {ready && target && (
+            <div className="projectBrowserField">
+              <small>网页元素 #{target.id} · <bdi>{target.role}</bdi></small>
+              <strong><bdi>{target.label}</bdi></strong>
+              {target.destination && (
+                <small>链接目标：<bdi dir="ltr">{target.destination}</bdi></small>
+              )}
+            </div>
+          )}
+          {ready && review?.op === "fill" && (
+            <div className="projectBrowserField">
+              <small>待填写内容</small>
+              <pre className="projectRunOutput" dir="auto">
+                {review.text === "" ? "（清空输入框）" : review.text}
+              </pre>
+            </div>
+          )}
+          {ready && review?.op === "scroll" && (
+            <small>滚动方向：{review.direction === "up" ? "向上" : "向下"}</small>
+          )}
+          {waitingForReview && (
+            ready ? (
+              <p className="projectRunHint">{hint}</p>
+            ) : (
+              <p className="projectRunCommandError" role="alert">
+                未获取到完整的浏览器审批详情，暂时无法批准。请等待刷新或拒绝本次操作。
+              </p>
+            )
+          )}
+          {step.state === "done" && op === "snapshot" && (
+            <p className="projectRunHint">
+              已读取 {typeof data.textChars === "number" ? data.textChars : 0} 个字符、
+              {typeof data.elementCount === "number" ? data.elementCount : 0} 个交互元素
+              {data.truncated === true ? "（部分内容已截断）" : ""}。
+              执行记录不保存网页正文。
+            </p>
+          )}
+          {step.state === "done" && data.needs_snapshot === true && (
+            <p className="projectRunHint">
+              已发出操作请求，页面实际结果需通过后续读取确认。
+            </p>
+          )}
+          {typeof data.error === "string" && (
+            <p className="projectRunCommandError">{data.error}</p>
+          )}
+          {typeof data.message === "string" && (
+            <p className="projectRunHint">{data.message}</p>
+          )}
+        </div>
+      ),
+    };
+  }
+
   function stepView(step: Step, position: number, pinned = false) {
     const open = pinned || isOpen(step);
     const toggle = pinned
@@ -493,8 +623,10 @@ export function ProjectRun({
             ...prev,
             details: { ...prev.details, [step.id]: !open },
           }));
+    const browser = step.tool === "browser" ? browserPanel(step) : null;
     const command =
-      step.tool === "run_command" || typeof step.input?.command === "string";
+      !browser &&
+      (step.tool === "run_command" || typeof step.input?.command === "string");
     const changes = step.changes || [];
     const output = projectStepOutput(step.output);
     const problem = step.state === "error" ? projectStepProblem(output) : "";
@@ -516,6 +648,8 @@ export function ProjectRun({
           <span className="stepSeq">{position}</span>
           {step.state === "error" ? (
             <AlertCircle />
+          ) : browser ? (
+            <ShieldCheck />
           ) : command ? (
             <Terminal />
           ) : step.state === "done" ? (
@@ -524,7 +658,7 @@ export function ProjectRun({
             <Code2 />
           )}
           <span className="stepTitle">
-            {step.title || step.tool}
+            {step.title || browser?.name || step.tool}
             {problem && (
               <span className="projectRunProblem">
                 {!command &&
@@ -541,7 +675,9 @@ export function ProjectRun({
         </button>
         {open && (
           <div className="projectRunStepBody">
-            {command ? (
+            {browser ? (
+              browser.body
+            ) : command ? (
               <>
                 <small>
                   {step.input?.cwd && step.input.cwd !== "."
@@ -576,15 +712,17 @@ export function ProjectRun({
                 <button
                   type="button"
                   className="primary"
-                  disabled={pending !== undefined}
+                  disabled={pending !== undefined || (browser !== null && !browser.ready)}
                   onClick={() => void act(step, true)}
                 >
                   <ShieldCheck />
                   {pending === step.id
                     ? "正在提交…"
-                    : command
-                      ? "允许本次命令"
-                      : "允许本次修改"}
+                    : browser
+                      ? `允许本次${browser.name}`
+                      : command
+                        ? "允许本次命令"
+                        : "允许本次修改"}
                 </button>
               </div>
             )}

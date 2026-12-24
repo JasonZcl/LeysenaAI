@@ -45,12 +45,14 @@ const formats = ["PPT", "Word", "Excel", "PDF", "CSV"];
 
 export function ComposerAdd({
   project,
+  browserAvailable = false,
   attach,
   library,
   select,
   workflow,
 }: {
   project: boolean;
+  browserAvailable?: boolean;
   attach: (files: File[]) => void;
   library: () => void;
   select: (tool: string) => void;
@@ -189,6 +191,10 @@ export function ComposerAdd({
               </button>
             )}
             {items.map(row)}
+            {page === "more" &&
+              project &&
+              browserAvailable &&
+              row(["browser", "独立浏览器", Globe])}
             {page === "more" &&
               project &&
               row(["code", "代码工作区", FolderCode])}

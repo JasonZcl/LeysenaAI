@@ -5,6 +5,25 @@ export type FileChange = {
   before: string | null;
   after: string | null;
 };
+export type BrowserTarget = {
+  id: number;
+  role: string;
+  label: string;
+  editable: boolean;
+  destination: string;
+};
+
+// Only present while the native executor is waiting for a user decision.
+// Never cache review details in the saved step history or disclosure state.
+export type BrowserReview = { tool: "browser" } & (
+  | { op: "open"; origin: string; url: string }
+  | { op: "snapshot" | "back" | "forward" | "reload"; origin: string }
+  | { op: "click"; origin: string; target: BrowserTarget }
+  | { op: "fill"; origin: string; target: BrowserTarget; text: string }
+  | { op: "scroll"; origin: string; direction: "up" | "down" }
+  | { op: "close" }
+);
+
 export type ProjectStep = {
   id: number;
   seq: number;
@@ -13,6 +32,7 @@ export type ProjectStep = {
   state: string;
   input: Record<string, unknown>;
   output: unknown;
+  browserReview?: BrowserReview;
   changes?: FileChange[];
   canUndo?: boolean;
 };

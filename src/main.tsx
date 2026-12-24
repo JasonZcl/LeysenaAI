@@ -280,6 +280,8 @@ function App() {
     if (tool === "settings") return show("control");
     if (tool === "voice") return show("voice");
     if (tool === "code") return show("code");
+    if (tool === "browser" && !activeFolder?.root)
+      return info("请先进入已绑定代码目录的项目，再使用独立浏览器。");
     if (tool === "schedule") {
       go(4);
       return;
@@ -288,7 +290,8 @@ function App() {
       ...prev,
       body: prev.body.startsWith("/") ? "" : prev.body,
       tool,
-      workflow: tool === "image" ? null : prev.workflow,
+      workflow:
+        tool === "image" || tool === "browser" ? null : prev.workflow,
       paths: undefined,
       codeAgent: !tool && codeTaskSelected ? false : undefined,
       previousMode: undefined,
@@ -370,14 +373,15 @@ function App() {
   const projectAgentSelected = route?.agent === true;
   const projectAgentMode = projectAgentSelected && showCodeScope;
   const taskMode =
-    showCodeScope && !busy && draft.body.trim() && approval
+    route?.fixedMode ??
+    (showCodeScope && !busy && draft.body.trim() && approval
       ? resolveCodeMode(
           draft.body,
           approval,
           projectAgentMode,
           inherit ? inheritance?.mode : draft.previousMode,
         )
-      : undefined;
+      : undefined);
   const inheritanceInvalid =
     !activeFolder?.root ||
     (inherit && inheritance?.key === inheritanceKey && !inheritance.valid);
@@ -907,7 +911,7 @@ function App() {
     write((v) => ({
       ...v,
       body: v.body.startsWith("/") ? "" : v.body,
-      ...(w !== null && (v.tool === "code" || v.tool === "image")
+      ...(w !== null && ["code", "image", "browser"].includes(v.tool || "")
         ? {
             tool: "",
             codeAgent: undefined,
@@ -1135,33 +1139,43 @@ function App() {
               draft.files.length > 0 ||
               draft.images.length > 0))) && (
           <div className="row composerScope">
-            <button
-              className="choice"
-              title={
-                projectAgentMode && activeFolder?.root
-                  ? displayProjectPath(activeFolder.root)
-                  : undefined
-              }
-              onClick={() =>
-                draft.tool === "code" || codeTaskSelected
-                  ? show("code")
-                  : show("control")
-              }
-            >
-              {projectAgentSelected
-                ? projectAgentMode
-                  ? "项目编程"
-                  : inheritanceInvalid
-                    ? "重新选择项目编程"
-                    : "正在核对项目…"
-                : codeTaskSelected
-                  ? activeFolder?.root
-                    ? "选定文件"
-                    : "重新选择代码工作区"
-                  : toolLabels[draft.tool || ""]}{" "}
-              {projectAgentMode ? activeFolder?.name : ""}
-              {draft.paths?.length ? draft.paths.length + " 个文件" : ""}
-            </button>
+            {taskMode === "browser" ? (
+              <span
+                className="choice"
+                title="仅允许操作网页，每一步都需要你的批准。不能读取、修改项目文件或执行终端命令。"
+              >
+                {toolLabels.browser}
+                {!activeFolder?.root && " · 请重新绑定项目目录"}
+              </span>
+            ) : (
+              <button
+                className="choice"
+                title={
+                  projectAgentMode && activeFolder?.root
+                    ? displayProjectPath(activeFolder.root)
+                    : undefined
+                }
+                onClick={() =>
+                  draft.tool === "code" || codeTaskSelected
+                    ? show("code")
+                    : show("control")
+                }
+              >
+                {projectAgentSelected
+                  ? projectAgentMode
+                    ? "项目编程"
+                    : inheritanceInvalid
+                      ? "重新选择项目编程"
+                      : "正在核对项目…"
+                  : codeTaskSelected
+                    ? activeFolder?.root
+                      ? "选定文件"
+                      : "重新选择代码工作区"
+                    : toolLabels[draft.tool || ""]}{" "}
+                {projectAgentMode ? activeFolder?.name : ""}
+                {draft.paths?.length ? draft.paths.length + " 个文件" : ""}
+              </button>
+            )}
             <button
               title={codeTaskSelected ? "切换为普通对话" : "取消工具"}
               aria-label={codeTaskSelected ? "切换为普通对话" : "取消工具"}
@@ -1176,19 +1190,25 @@ function App() {
                 title={profile.url}
                 data-task-mode={taskMode}
               >
-                {taskMode === "inspect"
-                  ? "只读 · "
-                  : taskMode === "preview"
-                    ? "预览 · "
-                    : taskMode === "apply"
-                      ? approval === "fullAccess"
-                        ? "直接修改 · "
-                        : "可修改 · "
-                      : ""}
-                {projectAgentMode && taskMode === "apply"
-                  ? "源码及命令输出"
-                  : "源码"}
-                由 {profile.name} 处理
+                {taskMode === "browser" ? (
+                  <>逐步审批 · 网页快照由 {profile.name} 处理</>
+                ) : (
+                  <>
+                    {taskMode === "inspect"
+                      ? "只读 · "
+                      : taskMode === "preview"
+                        ? "预览 · "
+                        : taskMode === "apply"
+                          ? approval === "fullAccess"
+                            ? "直接修改 · "
+                            : "可修改 · "
+                          : ""}
+                    {projectAgentMode && taskMode === "apply"
+                      ? "源码及命令输出"
+                      : "源码"}
+                    由 {profile.name} 处理
+                  </>
+                )}
               </small>
             )}
           </div>
@@ -1256,13 +1276,15 @@ function App() {
           onChange={(e) => write({ ...draft, body: e.target.value })}
           rows={id ? 2 : 3}
           placeholder={
-            draft.workflow !== null
-              ? "输入要求或添加资料…"
-              : draft.tool && draft.tool !== "code"
-                ? toolLabels[draft.tool] + "…"
-                : activeFolder?.root && draft.codeAgent !== false
-                  ? "想在这个项目里做什么？"
-                  : "给 LeysenaAI 发消息…"
+            draft.tool === "browser"
+              ? "输入网址或描述网页操作，例如：打开 http://localhost:5173/ 检查首页…"
+              : draft.workflow !== null
+                ? "输入要求或添加资料…"
+                : draft.tool && draft.tool !== "code"
+                  ? toolLabels[draft.tool] + "…"
+                  : activeFolder?.root && draft.codeAgent !== false
+                    ? "想在这个项目里做什么？"
+                    : "给 LeysenaAI 发消息…"
           }
           onPaste={(e) => {
             const files = Array.from(e.clipboardData.files);
@@ -1291,6 +1313,7 @@ function App() {
           <ComposerAdd
             key={id || "new:" + folder}
             project={activeFolder?.kind === "project"}
+            browserAvailable={!!activeFolder?.root}
             attach={(files) =>
               void attachFiles(files).catch((error) => info(String(error)))
             }

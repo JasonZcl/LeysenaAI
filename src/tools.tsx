@@ -31,6 +31,7 @@ export const toolLabels: Record<string, string> = {
   compute: "数据分析",
   auto: "智能工具",
   web: "读取网页",
+  browser: "独立浏览器",
   image: "绘图与编辑",
   code: "代码工作区",
   agent: "项目编程",
@@ -160,10 +161,18 @@ export async function prepare(
       : service.model);
   const agent = code?.agent === true;
   const intent = code
-    ? resolveCodeMode(d.body, mode, agent, d.previousMode)
+    ? (code.fixedMode ?? resolveCodeMode(d.body, mode, agent, d.previousMode))
     : undefined;
+  if (intent === "browser" && declinesWeb(d.body))
+    throw Error("本轮要求已禁止浏览或联网，请取消独立浏览器或调整要求。");
   const payload = {
     ...d,
+    // Browser tasks never inherit selected source paths. A fresh manual
+    // selection also clears the previous project request and execution mode.
+    paths: intent === "browser" ? undefined : d.paths,
+    previousRequest:
+      code?.fixedMode === "browser" ? undefined : d.previousRequest,
+    previousMode: code?.fixedMode === "browser" ? undefined : d.previousMode,
     files: [...d.files],
     transient: [] as Attachment[],
     codeMode: intent || "",
@@ -909,7 +918,12 @@ export function Slash({
   if (!body.startsWith("/") || body.length > 14) return null;
   const query = body.slice(1).trim().toLowerCase();
   const items = [
-    ...(project ? [{ s: toolLabels.agent, fn: () => select("agent") }] : []),
+    ...(project
+      ? [
+          { s: toolLabels.agent, fn: () => select("agent") },
+          { s: toolLabels.browser, fn: () => select("browser") },
+        ]
+      : []),
     ...["search", "image", "compute"].map((k) => ({
       s: toolLabels[k],
       fn: () => select(k),
@@ -924,6 +938,7 @@ export function Slash({
     .filter(
       (x) =>
         x.s.toLowerCase().includes(query) ||
+        (x.s === toolLabels.browser && "browser".startsWith(query)) ||
         (query === "ppt" && x.s === workflows[4]),
     )
     .slice(0, 5);

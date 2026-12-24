@@ -2,7 +2,7 @@ import type { ApprovalMode } from "./approval";
 import type { Draft } from "./core";
 import { detect } from "./intent.ts";
 
-export type CodeMode = "inspect" | "preview" | "apply";
+export type CodeMode = "inspect" | "preview" | "apply" | "browser";
 function readOnlyCode(text: string) {
   return /(?:先|只|仅|仅仅)\s*(?:需要|进行|做)?\s*(?:阅读|看看|看一下|分析|解释|检查)|(?:不要|别|不用|不必|不能|无需|禁止|不允许|不可以|不)\s*(?:再|直接|自动|进行|实际|对.{1,16}进行)?\s*(?:修改|更改|改|写|保存|应用|动|修复|重构|更新|优化|添加|新增|执行|调整|实现|补充|完善)|只读|仅供参考|不做(?:任何)?改动|不写文件|先别动|(?:怎么|如何|怎样).{0,12}(?:改|优化|修复|实现|重构)|\b(?:read.only|(?:do not|don't|never) (?:edit|modify|change|write|apply|fix|update|refactor|implement|add|save|make changes)|without changing|explain|how (?:can|do|would))\b/i.test(
     text,
@@ -87,6 +87,13 @@ export function projectCodeMode(
   text: string,
   approval: ApprovalMode = "ask",
 ): CodeMode {
+  // A rejected web operation is not an instruction to run a project task.
+  // Ignore URL contents when distinguishing it from separate development work.
+  if (declinesWeb(text)) {
+    const request = browserDirective(text);
+    if (!wantsCode(request) && !wantsProjectWork(request)) return "inspect";
+    text = request;
+  }
   if (approval === "fullAccess") text = projectDirective(text);
   if (
     (approval === "fullAccess" && fullAccessReadOnly(text)) ||
@@ -180,9 +187,20 @@ export function projectCommandResult(value: unknown) {
     truncated: result.truncated === true,
   };
 }
-export function declinesWeb(text: string) {
-  return /(?:不要|不必|不用|无需|禁止|别|不允许|不可以|不)\s*(?:再|去|直接)?\s*(?:联网|上网|访问|打开|读取|浏览|搜索|看网页|抓取|请求网页)|\b(?:do not|don't|without)\s+(?:browse|open|visit|fetch|access|search)/i.test(
+function declinesBrowser(text: string) {
+  return /(?:不要|不必|不用|无需|禁止|不允许|不可以|不能|不准|不需要|别|勿|先不|暂不|不)\s*(?:再|去|直接|自动|尝试)?\s*(?:使用|调用|启动|打开|通过|用|在|让)?\s*(?:独立|内置|项目|你的|这个)?浏览器|\b(?:do\s+not|don['’]t|never|without)\s+(?:(?:use|using|open|opening|launch|launching|via|in)\s+)?(?:(?:the|a|your|built-in|integrated|project)\s+)*browser\b/i.test(
     text,
+  );
+}
+export function declinesWeb(text: string) {
+  // A rejected browser request must not silently fall back to fetching the
+  // same page through the ordinary web reader or automatic search tool.
+  const request = browserDirective(text);
+  return (
+    declinesBrowser(request) ||
+    /(?:不要|不必|不用|无需|禁止|别|勿|不允许|不可以|不能|不准|不需要|先不|暂不|不)\s*(?:再|去|直接|自动)?\s*(?:联网|上网|访问|打开|读取|浏览|搜索|看网页|抓取|请求网页)|\b(?:do\s+not|don['’]t|never|without)\s+(?:browse|browsing|open|opening|visit|visiting|fetch|fetching|access|accessing|search|searching)\b/i.test(
+      request,
+    )
   );
 }
 export function wantsPage(text: string) {
@@ -222,6 +240,9 @@ export function codeContinuation(
   previous: string,
   approval: ApprovalMode = "ask",
 ): CodeMode {
+  // Short follow-ups refer to the current browser task, not a grant of
+  // workspace access. A new, explicit development task is routed separately.
+  if (previous === "browser" && followup(text)) return "browser";
   const requested = projectCodeMode(text, approval);
   if (requested !== "inspect") return requested;
   if (
@@ -233,10 +254,41 @@ export function codeContinuation(
     return "apply";
   // A bare continuation keeps the previous scope; a new read-only request wins.
   if (followup(text))
-    return previous === "apply" || previous === "preview"
+    return previous === "apply" || previous === "preview" || previous === "browser"
       ? previous
       : "inspect";
   return "inspect";
+}
+
+function browserDirective(text: string) {
+  // URL paths and query parameters must never grant workspace capabilities.
+  return text.replace(/https?:\/\/[^\s，。！？；、]+/gi, " URL ").trim();
+}
+
+function browserTaskMode(text: string, approval: ApprovalMode): CodeMode {
+  const request = browserDirective(text);
+  if (/[?？]$|(?:吗|行不行)[。！!\s]*$/.test(request)) return "inspect";
+
+  // Previewing a live web page is not a request to preview a source diff.
+  // Leave explicit code/diff/command previews under the existing policy.
+  const task = request.replace(
+    /预览(?=\s*(?:(?:当前|这个|本地|本机|开发|目标|项目|的)*\s*(?:页面|网页|网站|首页|站点|效果|地址|链接|URL)|$))/gi,
+    "浏览",
+  );
+  const mode = projectCodeMode(task, approval);
+  if (mode === "preview") return "preview";
+  if (fullAccessPreview(task)) return "inspect";
+
+  // Only explicit development work may retain project execution rights.
+  // In particular, clicking a web page's delete/submit button, filling a form,
+  // or testing a page does not itself authorize file or terminal operations.
+  const workspaceTask =
+    /(?:修复|修好|优化|重构|实现|完善|调整|修改|更改|编辑|更新|添加|新增|删除|移动|重命名)\s*(?:一下|这个|当前|本|项目中|项目里|的)*\s*(?:代码|源码|项目|文件|组件|模块|样式|接口|逻辑|页面|功能|布局|问题|错误|缺陷|bug)|(?:修复|修好|重构|优化|修改代码|实现功能)(?:完成)?(?:后|再|并|然后)|(?:启动|运行|构建|编译|打包|安装|执行)\s*(?:一下|这个|本地|本机|开发|项目|的)*\s*(?:服务器|服务|项目|命令|测试|依赖|脚本|构建|npm|pnpm|yarn|cargo)|\b(?:npm|pnpm|yarn|bun|cargo)\s+(?:run|start|dev|build|test|check|install)\b|\b(?:fix|refactor|implement|modify|edit|improve|build|compile)\s+(?:(?:the|this|a)\s+)?(?:code|project|app|component|page|layout|bug|issue|feature|file|module)\b|\b(?:start|run)\s+(?:the\s+)?(?:dev(?:elopment)?\s+server|project|tests?|build)\b/i.test(
+      task,
+    );
+  if (workspaceTask && mode === "apply" && !fullAccessReadOnly(task))
+    return "apply";
+  return "browser";
 }
 
 export function resolveCodeMode(
@@ -247,10 +299,12 @@ export function resolveCodeMode(
 ): CodeMode {
   const continuing = !!previousMode && followup(text);
   if (agent) {
-    return continuing
-      ? codeContinuation(text, previousMode, approval)
-      : projectCodeMode(text, approval);
+    if (continuing) return codeContinuation(text, previousMode, approval);
+    if (wantsProjectBrowser(text)) return browserTaskMode(text, approval);
+    return projectCodeMode(text, approval);
   }
+  // Switching to selected files must not inherit browser capabilities.
+  if (continuing && previousMode === "browser") return "inspect";
   if (continuing) {
     if (approval === "fullAccess")
       return codeContinuation(text, previousMode, approval);
@@ -340,6 +394,26 @@ function contentRequest(draft: CodeDraft) {
   );
 }
 
+// Explicit interactive browsing is different from fetching a URL as text.
+// Do not infer instructions from URL paths, fragments or query parameters.
+export function wantsProjectBrowser(text: string) {
+  const request = text.replace(/https?:\/\/[^\s，。！？；、]+/gi, " URL ").trim();
+  if (
+    !request ||
+    declinesWeb(request) ||
+    /(?:不要|不用|无需|禁止|不允许|不可以|不能|别|先不|暂不)\s*(?:再|去|直接|自动)?\s*(?:使用|调用|启动|打开|通过|用|在)?\s*(?:独立|内置|项目)?浏览器|\b(?:do not|don['’]t|never|without)\s+(?:(?:use|using|open|launch)\s+)?(?:the\s+|a\s+)?browser\b/i.test(request) ||
+    /(?:如何|怎么|怎样|为什么|是否支持|能否支持|教我|介绍一下)|^(?:what|why|how|explain)\b/i.test(request)
+  )
+    return false;
+  const browser =
+    /(?:使用|调用|通过|用|在|让|启动|打开)\s*(?:独立|内置|项目|你的|这个)?浏览器|浏览器(?:中|里)?\s*(?:打开|访问|查看|检查|测试|验证|点击|输入|填写|滚动|刷新|返回|预览)|\b(?:use|using|with|via|in|open|launch)\s+(?:(?:the|a|your|built-in|integrated|project)\s+)*browser\b/i.test(request);
+  const localPreview =
+    /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?=[/?#\s，。！？；、]|$)/i.test(text);
+  const operation =
+    /打开|访问|查看|检查|测试|验证|预览|点击|输入|填写|滚动|刷新|返回|前进|读取页面|网页快照|\b(?:open|visit|navigate|inspect|test|verify|preview|click|fill|scroll|reload|refresh|snapshot|go back)\b/i.test(request);
+  return operation && (browser || localPreview);
+}
+
 // Both the composer and prepare() use this decision. An explicitly selected
 // file set must never gain a terminal just because full access is enabled.
 export function codeRoute(
@@ -347,18 +421,31 @@ export function codeRoute(
   approval: ApprovalMode | undefined,
   bound: boolean,
   lastTool?: string,
-) {
+): { agent: boolean; inherit: boolean; fixedMode?: "browser" } | undefined {
   const { body, tool, codeAgent } = draft;
+  // The browser picker selects a capability boundary, not a hint for the
+  // intent classifier. A new selection never inherits project paths or mode.
+  if (tool === "browser")
+    return { agent: true, inherit: false, fixedMode: "browser" };
   if (tool === "code") return { agent: codeAgent === true, inherit: false };
   if (
     !bound ||
     tool ||
     codeAgent === false ||
     draft.workflow != null ||
-    wantsPage(body) ||
     contentRequest(draft)
   )
     return;
+  // Only an existing project-agent context or the user's full-access
+  // preference can select project execution automatically. Browser actions
+  // still require a separate native approval for every individual operation.
+  if (
+    !draft.paths?.length &&
+    (approval === "fullAccess" || lastTool === "agent") &&
+    wantsProjectBrowser(body)
+  )
+    return { agent: true, inherit: lastTool === "agent" };
+  if (wantsPage(body)) return;
   if (continuesCodeTask(lastTool, tool, codeAgent, body))
     return { agent: lastTool === "agent", inherit: true };
   const code = wantsCode(body);

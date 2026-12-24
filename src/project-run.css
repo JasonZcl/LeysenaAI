@@ -142,6 +142,96 @@
 .projectApproval .projectRunStep {
   border: none;
 }
+.projectBrowserPanel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  min-width: 0;
+  margin-top: 8px;
+  color: var(--text);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.projectBrowserHeading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+.projectBrowserHeading > svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--accent);
+}
+.projectBrowserHeading > strong {
+  font-weight: 600;
+}
+.projectBrowserField {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  min-width: 0;
+}
+.projectBrowserPanel small {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: normal;
+}
+.projectBrowserField > bdi,
+.projectBrowserField > strong {
+  color: var(--text);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.projectBrowserField > bdi[dir="ltr"] {
+  font-family: Consolas, "SFMono-Regular", monospace;
+  font-size: 13px;
+  text-align: left;
+}
+.projectBrowserField > .projectRunOutput {
+  margin: 0;
+  min-width: 0;
+  max-height: min(28vh, 220px);
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  scrollbar-gutter: stable;
+}
+.projectBrowserPanel > .projectRunHint,
+.projectBrowserPanel > .projectRunCommandError {
+  margin: 0;
+  line-height: 1.65;
+  font-size: 12px;
+}
+.projectApproval .projectBrowserPanel > .projectRunHint {
+  padding: 9px 11px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--line));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 6%, var(--paper));
+  color: var(--text);
+}
+.projectApproval .projectBrowserPanel:is([data-browser-op="fill"], [data-browser-op="click"]) > .projectRunHint {
+  border-color: color-mix(in srgb, var(--danger) 28%, var(--line));
+  background: color-mix(in srgb, var(--danger) 6%, var(--paper));
+}
+.projectApproval .projectBrowserPanel + .projectRunActions {
+  margin-top: 10px;
+  border-top: 1px solid var(--run-line);
+}
+@media (max-width: 650px) {
+  .projectBrowserPanel {
+    gap: 7px;
+  }
+  .projectBrowserField > .projectRunOutput {
+    padding: 8px 9px;
+  }
+  .projectApproval .projectBrowserPanel + .projectRunActions > button {
+    white-space: normal;
+  }
+}
 .projectStepToggle {
   display: flex;
   width: 100%;
