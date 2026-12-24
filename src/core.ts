@@ -126,9 +126,10 @@ export type Task = Msg & {
 };
 export type Draft = {
   tool?: string;
+  codeAgent?: boolean;
   paths?: string[];
   previousRequest?: string;
-  continuation?: "preview" | "inspect";
+  continuation?: "preview" | "inspect" | "apply";
   body: string;
   files: Attachment[];
   images: Picture[];

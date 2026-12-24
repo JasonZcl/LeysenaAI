@@ -1,4 +1,12 @@
-import { followup } from "./actions";
+import {
+  codeContinuation,
+  continuesCodeTask,
+  followup,
+  inheritsProjectAgent,
+  requireCodeContext,
+  type CodeContext,
+} from "./actions";
+import { ProjectRun } from "./project-run";
 import { connectionEvent } from "./connection-events";
 import { connectionLabel } from "./providers";
 import { ModelOptions, type Selection } from "./ModelOptions";
@@ -140,7 +148,7 @@ function FolderChats({
   )
     entries.push(active);
   return (
-    <div style={{ paddingLeft: 18 }}>
+    <div data-folder-chats={folder} style={{ paddingLeft: 18 }}>
       {entries.map((c) => (
         <div
           key={c.id}
@@ -242,6 +250,10 @@ function App() {
   );
   const budget = useBudget(tick, profile);
   function selectTool(tool: string) {
+    if (tool === "agent") {
+      write((draft) => ({ ...draft, tool: "code", codeAgent: true }));
+      return show("code");
+    }
     if (tool === "settings") return show("control");
     if (tool === "voice") return show("voice");
     if (tool === "code") return show("code");
@@ -254,6 +266,9 @@ function App() {
       body: prev.body.startsWith("/") ? "" : prev.body,
       tool,
       paths: undefined,
+      codeAgent: tool ? undefined : false,
+      continuation: undefined,
+      previousRequest: undefined,
     }));
     focus.current?.focus();
   }
@@ -261,6 +276,66 @@ function App() {
   const busy = !!generating;
   const paused = meta.paused.includes(id);
   const activeFolder = meta.folders.find((f) => f.id === target);
+  const lastMessage = messages.at(-1);
+  const inheritAgentRequested = inheritsProjectAgent(
+    lastMessage?.tool,
+    draft.tool,
+    draft.codeAgent,
+    true,
+  );
+  const inheritanceKey = JSON.stringify([
+    id,
+    lastMessage?.id,
+    lastMessage?.state,
+    activeFolder?.id,
+    activeFolder?.root,
+  ]);
+  const [inheritance, setInheritance] = useState<{
+    key: string;
+    valid: boolean;
+  }>();
+  useEffect(() => {
+    if (
+      !inheritAgentRequested ||
+      !activeFolder?.root ||
+      !lastMessage ||
+      lastMessage.state === "running"
+    )
+      return;
+    let alive = true;
+    void api<CodeContext[] | null>("codeContext", { id, mid: lastMessage.id })
+      .then((context) => {
+        if (alive)
+          setInheritance({ key: inheritanceKey, valid: !!context?.length });
+      })
+      .catch(() => {
+        if (alive) setInheritance({ key: inheritanceKey, valid: false });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [inheritanceKey, inheritAgentRequested]);
+  const inheritedProjectAgent =
+    inheritAgentRequested &&
+    !!activeFolder?.root &&
+    (lastMessage?.state === "running" ||
+      (inheritance?.key === inheritanceKey && inheritance.valid));
+  const projectAgentMode =
+    (draft.tool === "code" && draft.codeAgent === true) ||
+    inheritedProjectAgent;
+  const projectAgentSelected = projectAgentMode || inheritAgentRequested;
+  const selectedFileContinuation =
+    lastMessage?.tool === "code" &&
+    continuesCodeTask(
+      lastMessage.tool,
+      draft.tool,
+      draft.codeAgent,
+      draft.body,
+    );
+  const codeTaskSelected = projectAgentSelected || selectedFileContinuation;
+  const inheritanceInvalid =
+    !activeFolder?.root ||
+    (inheritance?.key === inheritanceKey && !inheritance.valid);
   const { rows, more, load } = useRows<Chat>(
     "chats",
     { q, personal: !q.trim() },
@@ -485,6 +560,7 @@ function App() {
       draft.body ||
       draft.files.length ||
       draft.images.length ||
+      draft.codeAgent !== undefined ||
       draft.workflow !== null
     )
       drafts.current.set(k, draft);
@@ -631,25 +707,31 @@ function App() {
       let nextDraft: Draft = draft;
       const last = messages.at(-1);
       if (
-        !draft.tool &&
-        last?.tool === "code" &&
-        activeFolder?.root &&
-        followup(draft.body)
+        last &&
+        continuesCodeTask(last.tool, draft.tool, draft.codeAgent, draft.body)
       ) {
-        const [previous] = await api<
-          { paths: string; mode: string; body: string }[]
-        >("codeContext", { id, mid: last.id });
-        if (previous)
-          nextDraft = {
-            ...draft,
-            tool: "code",
-            previousRequest: previous.body,
-            continuation:
-              previous.mode === "inspect" && /^继续[。！!\s]*$/.test(draft.body)
+        if (!activeFolder?.root) requireCodeContext(null);
+        const previous = requireCodeContext(
+          await api<CodeContext[] | null>("codeContext", { id, mid: last.id }),
+        );
+        nextDraft = {
+          ...draft,
+          tool: "code",
+          codeAgent:
+            last.tool === "agent" ||
+            previous.agent === true ||
+            previous.agent === 1,
+          previousRequest: followup(draft.body) ? previous.body : undefined,
+          continuation: !followup(draft.body)
+            ? undefined
+            : last.tool === "agent"
+              ? codeContinuation(draft.body, previous.mode)
+              : previous.mode === "inspect" &&
+                  /^继续[。！!\s]*$/.test(draft.body)
                 ? "inspect"
                 : "preview",
-            paths: JSON.parse(previous.paths),
-          };
+          paths: followup(draft.body) ? JSON.parse(previous.paths) : undefined,
+        };
       }
       const ready = await prepare(
         nextDraft,
@@ -776,16 +858,28 @@ function App() {
                 .join(" · ")}
             </button>
           )}
+          {bot && m.tool === "agent" && (
+            <ProjectRun key={m.id} mid={m.id} state={m.state} />
+          )}
           {bot && m.state === "done" ? (
             <Message body={m.body} />
           ) : (
             <div className="plain">
-              {m.body || (!bot ? "" : m.state === "running" ? "正在思考…" : "")}
+              {m.body ||
+                (!bot || m.tool === "agent"
+                  ? ""
+                  : m.state === "running"
+                    ? "正在思考…"
+                    : "")}
               {m.state === "running" &&
                 (paused ? (
-                  <small>已暂停接收 · 服务商可能仍在生成和计费</small>
+                  <small>
+                    {m.tool === "agent"
+                      ? "已暂停后续步骤 · 已启动的命令仍会继续运行"
+                      : "已暂停接收 · 服务商可能仍在生成和计费"}
+                  </small>
                 ) : (
-                  <i className="cursor" />
+                  m.tool !== "agent" && <i className="cursor" />
                 ))}
             </div>
           )}
@@ -900,19 +994,37 @@ function App() {
           }}
           workflow={(w) => write({ ...draft, body: "", workflow: w })}
         />
-        {draft.tool && (
+        {(draft.tool || codeTaskSelected) && (
           <div className="row">
             <button
               className="choice"
               onClick={() =>
-                draft.tool === "code" ? show("code") : show("control")
+                draft.tool === "code" || codeTaskSelected
+                  ? show("code")
+                  : show("control")
               }
             >
-              {toolLabels[draft.tool]}{" "}
+              {projectAgentSelected
+                ? projectAgentMode
+                  ? "项目编程"
+                  : inheritanceInvalid
+                    ? "重新选择项目编程"
+                    : "正在核对项目…"
+                : selectedFileContinuation
+                  ? activeFolder?.root
+                    ? "选定文件"
+                    : "重新选择代码工作区"
+                  : toolLabels[draft.tool || ""]}{" "}
+              {projectAgentMode ? activeFolder?.name : ""}
               {draft.paths?.length ? draft.paths.length + " 个文件" : ""}
             </button>
-            <button title="取消工具" onClick={() => selectTool("")}>
+            <button
+              title={codeTaskSelected ? "切换为普通对话" : "取消工具"}
+              aria-label={codeTaskSelected ? "切换为普通对话" : "取消工具"}
+              onClick={() => selectTool("")}
+            >
               <X />
+              {codeTaskSelected && inheritanceInvalid && "普通对话"}
             </button>
           </div>
         )}
@@ -1097,7 +1209,15 @@ function App() {
           {busy && (
             <button
               id="pause"
-              title={paused ? "继续接收" : "暂停接收"}
+              title={
+                generating?.tool === "agent"
+                  ? paused
+                    ? "继续后续步骤"
+                    : "暂停后续步骤"
+                  : paused
+                    ? "继续接收"
+                    : "暂停接收"
+              }
               onClick={() =>
                 api(paused ? "resume" : "pause", { id, mid: generating?.id })
               }
@@ -1212,6 +1332,7 @@ function App() {
                         >
                           <button
                             className="grow"
+                            aria-expanded={expanded.includes(f.id)}
                             onClick={() => {
                               const next = expanded.includes(f.id)
                                 ? expanded.filter((k) => k !== f.id)
@@ -1461,10 +1582,10 @@ function App() {
       ) : pop === "code" ? (
         <CodePicker
           project={activeFolder}
-          draft={draft}
+          draft={projectAgentSelected ? { ...draft, codeAgent: true } : draft}
           close={close}
-          done={(paths) => {
-            write({ ...draft, tool: "code", paths });
+          done={(paths, codeAgent) => {
+            write({ ...draft, tool: "code", paths, codeAgent });
             close();
             focus.current?.focus();
           }}

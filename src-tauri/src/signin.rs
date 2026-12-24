@@ -248,6 +248,7 @@ fn save_connection(
         return Err("登录期间连接已变化，请重新选择".into());
     }
     if let Some(old) = previous {
+        crate::model::ensure_profile_idle(&tx, key)?;
         if old.id != key || old.email != email {
             return Err("账号已改变，请重新核对".into());
         }

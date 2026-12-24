@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod account;
 mod acp;
+mod agent;
+mod agent_protocol;
 mod appearance;
 mod capabilities;
 #[cfg(test)]
@@ -10,6 +12,7 @@ mod choices;
 mod cli;
 mod code;
 mod connections;
+mod identity;
 mod import;
 mod limits;
 mod media;
@@ -23,6 +26,7 @@ mod stock;
 mod store;
 mod usage_status;
 mod website;
+mod workspace_tools;
 use serde_json::{json, Value as V};
 use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
 use store::{connect, err, text, Result};
@@ -40,6 +44,7 @@ struct Workspace {
     active: Mutex<HashMap<String, runner::Generation>>,
     limits: Mutex<HashMap<String, (i64, V)>>,
     reviews: code::Reviews,
+    agents: agent::Approvals,
     sign_in: signin::SignIn,
     accounts: connections::Accounts,
     _lock: std::fs::File,
@@ -144,8 +149,9 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
               let dir=ws.path.with_file_name("code");
               std::fs::create_dir(&dir).map_err(err)?;
               std::fs::write(dir.join("demo.rs"),"before").map_err(err)?;
-              db.execute("UPDATE projects SET root=? WHERE id='test-project'",[dir.canonicalize().map_err(err)?.to_string_lossy().to_string()]).map_err(err)?;
-              Ok(V::Null)
+              let root=dir.canonicalize().map_err(err)?.to_string_lossy().into_owned();
+              db.execute("UPDATE projects SET root=? WHERE id='test-project'",[&root]).map_err(err)?;
+              Ok(root.into())
             }
             #[cfg(feature="smoke")]
             "seedLong"=>{
@@ -173,10 +179,23 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
             }
             #[cfg(feature="smoke")]
             "testExit"=>{app.exit(0); Ok(V::Null)}
-            "bind"|"scan"|"source"|"applyFile"|"undoFile"|"discardReview"=>code::handle(&app,&db,&ws.reviews,&a),
+            "agentStatus"|"agentApprove"|"agentUndo"=>agent::handle(&app,&ws,&db,&a),
+            "bind"|"scan"|"source"|"discardReview"=>code::handle(&app,&db,&ws.reviews,&a),
+            "applyFile"|"undoFile"=>{
+                let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+                let result=code::handle(&app,&tx,&ws.reviews,&a)?;
+                tx.commit().map_err(err)?;
+                Ok(result)
+            },
             "limits" => Ok(ws.limits.lock().map_err(err)?.get(text(&a,"id")).map(|(_,v)|v.clone()).unwrap_or(V::Null)),
-            "saveAccount" => ws.accounts.save(&mut db,&ws.keys,&a),
+            "saveAccount" => {
+                let _active=ws.active.lock().map_err(err)?;
+                ws.accounts.save(&mut db,&ws.keys,&a)
+            },
             "saveProfile" | "removeProfile" => {
+                // Match the project-start lock order: active, then database/keys.
+                // Keep the lock through the mutation, not only the busy check.
+                let _active=ws.active.lock().map_err(err)?;
                 let value=model::configure(&db, &ws.keys, &a)?;
                 let id=text(&a,"id");
                 if !id.is_empty(){ws.limits.lock().map_err(err)?.insert(id.to_string(),(store::now(),V::Null));}
@@ -329,6 +348,7 @@ fn main() {
                 http,
                 limits: Mutex::default(),
                 reviews: Default::default(),
+                agents: Default::default(),
                 sign_in: Default::default(),
                 accounts: Default::default(),
                 _lock: lock,

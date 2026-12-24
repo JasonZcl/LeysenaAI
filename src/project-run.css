@@ -1,0 +1,192 @@
+.codeModeChoices {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin: 16px 0 12px;
+}
+.codeModeChoices button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  white-space: normal;
+  padding: 14px;
+  border: 1px solid var(--line);
+  text-align: left;
+}
+.codeModeChoices button.active {
+  border-color: var(--accent);
+  background: var(--active);
+}
+.codeModeChoices small,
+.codeModeHint {
+  color: var(--muted);
+  font-size: 12px;
+}
+.codeModeHint {
+  margin-bottom: 14px;
+  line-height: 1.7;
+}
+.projectRun {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--paper);
+  margin: 5px 0 16px;
+  overflow: hidden;
+  font-size: 13px;
+}
+.projectRunHeader {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 13px 15px;
+}
+.projectRunHeader > svg {
+  color: var(--accent);
+}
+.projectRunHeader > div {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+}
+.projectRunHeader small,
+.projectRunHeader > span,
+.projectRunRoot {
+  color: var(--muted);
+  font-size: 12px;
+}
+.projectRunRoot {
+  padding: 0 15px 12px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.projectRunEmpty {
+  padding: 0 15px 14px;
+  color: var(--muted);
+}
+.projectRunStep {
+  border-top: 1px solid var(--line);
+}
+.projectRunStep > summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  list-style: none;
+  cursor: pointer;
+  padding: 11px 15px;
+}
+.projectRunStep > summary::-webkit-details-marker {
+  display: none;
+}
+.projectRunStep > summary > span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.projectRunStep > summary > small {
+  color: var(--muted);
+  white-space: nowrap;
+}
+.projectRunStep > summary:hover {
+  background: var(--shade);
+}
+.projectRunStep[data-state="waiting"] > summary {
+  background: var(--active);
+}
+.projectRunStep[data-state="error"] > summary > small,
+.projectRunError {
+  color: var(--danger);
+}
+.projectRunStepBody {
+  padding: 2px 15px 13px;
+  overflow-wrap: anywhere;
+}
+.projectRunOutput,
+.projectRunDiff .patch {
+  margin: 9px 0;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg);
+  font:
+    12px/1.6 Consolas,
+    "SFMono-Regular",
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  max-height: 320px;
+  tab-size: 2;
+}
+.projectRunHint {
+  margin: 8px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.projectRunCommandStatus {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.projectRunCommandStatus [data-failed="true"],
+.projectRunCommandError {
+  color: var(--danger);
+}
+.projectRunCommandError {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.projectRunActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 9px;
+}
+.projectRunDiff {
+  margin: 6px 0;
+}
+.projectRunDiff > summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.projectRunDiff > summary > span {
+  color: var(--muted);
+  font-size: 11px;
+  margin-left: 8px;
+}
+.projectRunError {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 15px;
+  border-top: 1px solid var(--line);
+}
+.projectRunError > span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.projectRunExpand {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 0 7px 6px;
+}
+.projectRunSpinner {
+  animation: projectRunSpin 1.5s linear infinite;
+}
+@keyframes projectRunSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .projectRunSpinner {
+    animation: none;
+  }
+}
+@media (max-width: 650px) {
+  .codeModeChoices {
+    grid-template-columns: 1fr;
+  }
+}

@@ -599,19 +599,17 @@ export function Control({
               >
                 <option value="ask">请求批准 · 按次确认</option>
                 <option value="assist">帮我批准 · 敏感操作先询问</option>
-                <option value="full">
-                  完全访问 · 允许自动写回选中的源文件
-                </option>
+                <option value="full">自动修改 · 允许写回项目普通文件</option>
               </select>
               <small>
-                发送代码前仍会显示文件清单。允许自动写回时，模型回复中的完整文件内容会替换所选文件。可在当前会话查看差异并撤销。
+                选定文件模式只处理本轮文件。项目编程会按需读取源码。“帮我批准”在删除、移动、清空文件或修改脚本、配置等敏感内容前会询问。“自动修改”允许直接写入和删除。终端命令始终逐条批准，命令产生的改动无法一键撤销。
               </small>
               <div className="bar">
                 {button(async () => {
                   if (
                     approval !== "ask" &&
                     !(await confirm(
-                      "允许自动执行部分工具并写回本轮选择的项目文件？",
+                      "允许自动执行部分工具并修改项目普通文件？项目编程中的终端命令仍需逐条批准。",
                       { title: "更改操作权限", confirmLabel: "允许并保存" },
                     ))
                   )

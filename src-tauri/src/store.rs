@@ -365,7 +365,14 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     (SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)) AS filenames, json_array_length(images) AS pictures,(SELECT tool FROM extras WHERE mid=messages.id) tool
     FROM messages WHERE chat=? AND id<? AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=messages.id) ORDER BY id DESC LIMIT 40) ORDER BY id",params![key,before])
   }
-  "codeContext"=>return list(db,"SELECT x.mode,x.paths,u.body FROM code_context x JOIN messages m ON m.id=x.mid JOIN messages u ON u.id=m.id-1 AND u.chat=m.chat AND u.user=1 JOIN chats c ON c.id=m.chat AND c.folder=x.project WHERE m.id=? AND m.chat=? AND m.state='done'",params![mid,key]),
+  "codeContext"=>return list(db,"SELECT x.mode,x.paths,coalesce(t.task,u.body) body,(a.mid IS NOT NULL) agent
+    FROM code_context x JOIN messages m ON m.id=x.mid
+    JOIN messages u ON u.id=m.id-1 AND u.chat=m.chat AND u.user=1
+    JOIN chats c ON c.id=m.chat AND c.folder=x.project
+    LEFT JOIN agent_runs a ON a.mid=m.id LEFT JOIN agent_tasks t ON t.mid=a.mid
+    WHERE m.id=? AND m.chat=? AND m.state IN ('done','failed','stopped')
+    AND (a.mid IS NULL OR (a.project=x.project AND EXISTS(
+      SELECT 1 FROM projects p WHERE p.id=a.project AND p.root=a.root AND p.root<>'')))",params![mid,key]),
   "attachments"=>return list(db,"SELECT files,images FROM messages WHERE id=? AND user=1",[mid]),
   "library"=>return list(db,"SELECT id,name,created,length(body) AS length,substr(body,1,90) AS preview FROM library WHERE ?1='' OR instr(lower(name),lower(?1)) OR instr(lower(body),lower(?1)) ORDER BY created DESC LIMIT 50 OFFSET ?2",params![term,offset]),
   "document"=>return list(db,"SELECT id,name,body AS text FROM library WHERE id=?",[key]),

@@ -102,6 +102,11 @@ pub fn configure(db: &Connection, keys: &Secrets, a: &V) -> Result<V> {
     } else {
         uuid::Uuid::parse_str(orig).map_err(err)?.to_string()
     };
+    // The caller holds Workspace.active while checking and changing a profile,
+    // so a new project run cannot register between this check and the update.
+    if !orig.is_empty() {
+        ensure_profile_idle(db, &k)?;
+    }
     let mut cache = keys.lock().map_err(err)?;
     if !orig.is_empty() {
         let (url, protocol, remember): (String, String, bool) = db
@@ -203,6 +208,17 @@ pub fn configure(db: &Connection, keys: &Secrets, a: &V) -> Result<V> {
         cache.insert(k.clone(), key);
     }
     Ok(k.into())
+}
+pub(crate) fn ensure_profile_idle(db: &Connection, profile: &str) -> Result<()> {
+    let busy: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_runs a JOIN messages m ON m.id=a.mid JOIN extras x ON x.mid=m.id WHERE m.state='running' AND x.profile=?)",
+        [profile],
+        |row| row.get(0),
+    ).map_err(err)?;
+    if busy {
+        return Err("此连接正在执行项目任务，请先停止或等待任务结束，再修改或移除连接".into());
+    }
+    Ok(())
 }
 pub fn forget(k: &str) -> Result<()> {
     match vault(k)?.delete_credential() {
@@ -345,7 +361,8 @@ impl Profile {
         Ok(())
     }
     pub fn payload(&self, history: &[V], sys: &str) -> (String, V) {
-        let (path, mut body) = self.base_payload(history, sys);
+        let sys = crate::identity::api(self, sys);
+        let (path, mut body) = self.base_payload(history, &sys);
         crate::capabilities::apply(self, &mut body);
         (path, body)
     }
@@ -536,14 +553,79 @@ pub struct Reply {
     pub tool_cost: f64,
     pub limits: Option<V>,
     done: bool,
+    action_complete: bool,
+    action_blocked: bool,
 }
 impl Reply {
+    pub fn action_complete(&self) -> bool {
+        self.action_complete && !self.action_blocked
+    }
+    fn track_action_completion(&mut self, v: &V) {
+        let ty = text(v, "type");
+        let c = &v["choices"][0];
+        let gem = &v["candidates"][0];
+        let response = if ty == "response.completed" {
+            &v["response"]
+        } else {
+            v
+        };
+        let completed = response["status"] == "completed";
+        let reasons = [
+            (&c["finish_reason"], "stop"),
+            (&gem["finishReason"], "STOP"),
+            (&v["stop_reason"], "end_turn"),
+            (&v["delta"]["stop_reason"], "end_turn"),
+        ];
+        // Failure is sticky: a later success marker or [DONE] cannot authorize
+        // text that was filtered, truncated, refused, or otherwise interrupted.
+        self.action_blocked |= reasons
+            .iter()
+            .any(|(reason, success)| !reason.is_null() && reason.as_str() != Some(*success))
+            || !v["error"].is_null()
+            || !v["response"]["error"].is_null()
+            || matches!(
+                ty,
+                "error"
+                    | "response.failed"
+                    | "response.incomplete"
+                    | "response.cancelled"
+                    | "response.canceled"
+            )
+            || [v, &v["response"]].iter().any(|object| {
+                matches!(
+                    text(object, "status"),
+                    "failed" | "incomplete" | "cancelled" | "canceled"
+                ) || !object["incomplete_details"].is_null()
+            })
+            || ty == "response.completed" && !completed
+            || !c["message"]["refusal"].is_null()
+            || !c["delta"]["refusal"].is_null()
+            || !v["promptFeedback"]["blockReason"].is_null()
+            || completed
+                && response["output"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        !item["status"].is_null() && item["status"] != "completed"
+                            || item["content"].as_array().is_some_and(|parts| {
+                                parts.iter().any(|part| part["type"] == "refusal")
+                            })
+                    })
+                });
+        self.action_complete |= completed
+            || reasons
+                .iter()
+                .any(|(reason, success)| reason.as_str() == Some(*success));
+    }
     pub fn consume(&mut self, raw: &str, update: &mut impl FnMut(&str)) -> Result<()> {
         if raw == "[DONE]" {
             self.done = true;
             return Ok(());
         }
-        let v: V = serde_json::from_str(raw).map_err(|_| "模型返回的数据格式不正确")?;
+        let v: V = serde_json::from_str(raw).map_err(|_| {
+            self.action_blocked = true;
+            "模型返回的数据格式不正确"
+        })?;
+        let terminated_before = self.done || self.action_complete;
+        self.track_action_completion(&v);
         let ty = text(&v, "type");
         if !v["error"].is_null()
             || matches!(ty, "error" | "response.failed" | "response.incomplete")
@@ -578,6 +660,7 @@ impl Reply {
         let gem = &v["candidates"][0];
         if c["finish_reason"] == "length"
             || v["delta"]["stop_reason"] == "max_tokens"
+            || v["stop_reason"] == "max_tokens"
             || gem["finishReason"] == "MAX_TOKENS"
         {
             return Err("回复达到输出限制".into());
@@ -613,6 +696,7 @@ impl Reply {
             }
         }
         if !s.is_empty() {
+            self.action_blocked |= terminated_before;
             self.body.push_str(&s);
             update(&s)
         }
@@ -622,6 +706,55 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn active_project_profiles_cannot_be_changed_or_removed() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::store::setup(&db).unwrap();
+        let keys = Secrets::default();
+        let mut settings = json!({"name":"Synthetic","model":"first","url":"http://localhost:1234/v1","protocol":"chat","key":"synthetic-key","remember":false});
+        let profile = configure(&db, &keys, &settings).unwrap();
+        settings["id"] = profile.clone();
+        settings["model"] = "second".into();
+        settings["key"] = "replacement-key".into();
+        db.execute_batch(
+            "INSERT INTO chats(id) VALUES('test');
+            INSERT INTO messages(id,chat,state) VALUES(1,'test','running');
+            INSERT INTO agent_runs VALUES(1,'project','synthetic-root','apply','ask');",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO extras(mid,profile) VALUES(1,?)",
+            [profile.as_str().unwrap()],
+        )
+        .unwrap();
+        for request in [&settings, &json!({"op":"removeProfile","id":profile})] {
+            assert!(configure(&db, &keys, request)
+                .unwrap_err()
+                .contains("正在执行项目任务"));
+        }
+        assert_eq!(
+            keys.lock().unwrap().get(profile.as_str().unwrap()).unwrap(),
+            "synthetic-key"
+        );
+        assert_eq!(
+            db.query_row("SELECT model FROM profiles", [], |row| row
+                .get::<_, String>(0))
+                .unwrap(),
+            "first"
+        );
+        assert!(ensure_profile_idle(&db, "unrelated-profile").is_ok());
+        for state in ["done", "failed", "stopped"] {
+            db.execute("UPDATE messages SET state=?", [state]).unwrap();
+            assert!(ensure_profile_idle(&db, profile.as_str().unwrap()).is_ok());
+        }
+        configure(&db, &keys, &settings).unwrap();
+        assert_eq!(
+            keys.lock().unwrap().get(profile.as_str().unwrap()).unwrap(),
+            "replacement-key"
+        );
+        configure(&db, &keys, &json!({"op":"removeProfile","id":profile})).unwrap();
+        assert!(keys.lock().unwrap().is_empty());
+    }
     #[test]
     fn selecting_a_model_clears_previous_chat_options() {
         let mut profile = Profile {
@@ -677,5 +810,99 @@ mod tests {
             r.consume(line, &mut |_| {}).unwrap();
             assert_eq!(r.body, "字");
         }
+    }
+    #[test]
+    fn project_actions_require_a_successful_protocol_completion() {
+        for raw in [
+            r#"{"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}]}"#,
+            r#"{"content":[{"text":"{}"}],"stop_reason":"end_turn"}"#,
+            r#"{"status":"completed","output":[{"content":[{"text":"{}"}]}]}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","output":[{"status":"completed","content":[{"type":"output_text","text":"{}"}]}]}}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"{}"}]},"finishReason":"STOP"}]}"#,
+        ] {
+            let mut reply = Reply::default();
+            reply.consume(raw, &mut |_| {}).unwrap();
+            assert!(reply.action_complete());
+        }
+        for raw in [
+            r#"{"choices":[{"message":{"content":"{}"}}]}"#,
+            r#"{"choices":[{"message":{"content":"{}"},"finish_reason":"content_filter"}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"{}"}]},"finishReason":"SAFETY"}]}"#,
+            r#"{"content":[{"text":"{}"}],"stop_reason":"stop_sequence"}"#,
+            r#"{"type":"response.completed","response":{"output":[{"content":[{"text":"{}"}]}]}}"#,
+            r#"{"type":"response.completed","response":{"status":"failed","output":[{"content":[{"text":"{}"}]}]}}"#,
+            r#"{"status":"completed","choices":[{"message":{"content":"{}"},"finish_reason":"content_filter"}]}"#,
+            r#"{"status":"completed","output":[{"status":"incomplete","content":[{"text":"{}"}]}]}"#,
+            r#"{"status":"completed","incomplete_details":{"reason":"max_output_tokens"},"output":[{"content":[{"text":"{}"}]}]}"#,
+            r#"{"choices":[{"message":{"content":"{}","refusal":"rejected"},"finish_reason":"stop"}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"{}"}]},"finishReason":"STOP"}],"promptFeedback":{"blockReason":"SAFETY"}}"#,
+        ] {
+            let mut reply = Reply::default();
+            reply.consume(raw, &mut |_| {}).unwrap();
+            assert!(!reply.action_complete());
+            // Ordinary chat continues to preserve text from compatible services.
+            assert_eq!(reply.body, "{}");
+        }
+        let mut reply = Reply::default();
+        assert!(reply
+            .consume(
+                r#"{"content":[{"text":"{}"}],"stop_reason":"max_tokens"}"#,
+                &mut |_| {}
+            )
+            .is_err());
+    }
+    #[test]
+    fn project_action_failures_cannot_be_overridden_by_later_success() {
+        let success = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+        for failure in [
+            r#"{"choices":[{"finish_reason":"length"}]}"#,
+            r#"{"choices":[{"finish_reason":"tool_calls"}]}"#,
+            r#"{"candidates":[{"finishReason":"SAFETY"}]}"#,
+            r#"{"delta":{"stop_reason":"max_tokens"}}"#,
+            r#"{"type":"response.failed","response":{"status":"failed"}}"#,
+            r#"{"type":"response.completed","response":{"status":"cancelled"}}"#,
+            r#"{"error":{"message":"synthetic failure"}}"#,
+            "invalid json",
+        ] {
+            for events in [[success, failure], [failure, success]] {
+                let mut reply = Reply::default();
+                for event in events {
+                    let _ = reply.consume(event, &mut |_| {});
+                }
+                reply.consume("[DONE]", &mut |_| {}).unwrap();
+                assert!(!reply.action_complete(), "unsafe action after {events:?}");
+            }
+        }
+    }
+    #[test]
+    fn project_actions_accept_usage_tails_but_not_text_after_termination() {
+        let mut reply = Reply::default();
+        for raw in [
+            r#"{"choices":[{"delta":{"content":"{}"}}]}"#,
+            r#"{"choices":[{"finish_reason":"stop"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#,
+            "[DONE]",
+        ] {
+            reply.consume(raw, &mut |_| {}).unwrap();
+        }
+        assert!(reply.action_complete());
+        assert_eq!(reply.input, Some(4));
+        reply
+            .consume(
+                r#"{"choices":[{"delta":{"content":"extra"}}]}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(!reply.action_complete());
+        assert_eq!(reply.body, "{}extra");
+        let mut reply = Reply::default();
+        reply.consume("[DONE]", &mut |_| {}).unwrap();
+        reply
+            .consume(
+                r#"{"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}]}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(!reply.action_complete());
     }
 }

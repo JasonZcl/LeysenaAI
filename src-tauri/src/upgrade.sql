@@ -87,3 +87,30 @@ CREATE TABLE IF NOT EXISTS run_documents(
  run INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, names TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS run_order ON runs(job,started DESC,id DESC);
+
+CREATE TABLE IF NOT EXISTS agent_runs(
+ mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+ project TEXT NOT NULL,root TEXT NOT NULL,mode TEXT NOT NULL,approval TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_steps(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,mid INTEGER NOT NULL REFERENCES agent_runs(mid) ON DELETE CASCADE,
+ seq INTEGER NOT NULL,title TEXT NOT NULL,tool TEXT NOT NULL,state TEXT NOT NULL,
+ input TEXT NOT NULL,output TEXT NOT NULL DEFAULT 'null',changes TEXT NOT NULL DEFAULT '[]',UNIQUE(mid,seq)
+);
+CREATE TABLE IF NOT EXISTS agent_tasks(
+ mid INTEGER PRIMARY KEY REFERENCES agent_runs(mid) ON DELETE CASCADE,task TEXT NOT NULL
+);
+UPDATE agent_steps SET state='interrupted' WHERE state IN ('waiting','approved','running');
+CREATE TRIGGER IF NOT EXISTS protect_agent_root BEFORE UPDATE OF root ON projects
+WHEN OLD.root IS NOT NEW.root AND EXISTS(
+ SELECT 1 FROM agent_runs r JOIN messages m ON m.id=r.mid WHERE r.project=OLD.id AND m.state='running'
+)
+BEGIN SELECT RAISE(ABORT,'项目任务正在运行，请先停止后再更换或解绑目录'); END;
+CREATE TRIGGER IF NOT EXISTS protect_agent_chat_move BEFORE UPDATE OF folder ON chats
+WHEN OLD.folder IS NOT NEW.folder AND EXISTS(
+ SELECT 1 FROM agent_runs r JOIN messages m ON m.id=r.mid WHERE m.chat=OLD.id AND m.state='running'
+)
+BEGIN SELECT RAISE(ABORT,'项目任务正在运行，请先停止后再移动会话'); END;
+CREATE TRIGGER IF NOT EXISTS protect_agent_project_delete BEFORE DELETE ON folders
+WHEN EXISTS(SELECT 1 FROM agent_runs r JOIN messages m ON m.id=r.mid WHERE r.project=OLD.id AND m.state='running')
+BEGIN SELECT RAISE(ABORT,'项目任务正在运行，请先停止后再删除项目'); END;

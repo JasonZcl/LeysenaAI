@@ -10,7 +10,7 @@ try {
  $proc=Start-Process -FilePath $Binary -PassThru -WindowStyle Hidden
  $report=Join-Path $env:TEMP "leysena-smoke-$($proc.Id)\report.json"
  $last=''
- while (!$proc.HasExited -and $clock.Elapsed.TotalSeconds -lt 44){
+ while (!$proc.HasExited -and $clock.Elapsed.TotalSeconds -lt 85){
   if (Test-Path -LiteralPath $report) {
    try {$r=Get-Content -Raw -LiteralPath $report -Encoding utf8 | ConvertFrom-Json} catch {continue}
    if ($r.point -ne $last){

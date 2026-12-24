@@ -1,6 +1,7 @@
 import {
   automaticCandidate,
   codeMode,
+  projectCodeMode,
   declinesWeb,
   wantsCode,
   wantsPage,
@@ -22,6 +23,7 @@ import {
 } from "./core";
 import { Modal } from "./views";
 import { Mic, ShieldCheck, FileCode2, Globe, ChevronDown } from "lucide-react";
+import "./project-run.css";
 export const toolLabels: Record<string, string> = {
   quotes: "行情播报",
   search: "联网搜索",
@@ -30,6 +32,7 @@ export const toolLabels: Record<string, string> = {
   web: "读取网页",
   image: "绘图与编辑",
   code: "代码工作区",
+  agent: "项目编程",
   voice: "实时语音",
 };
 export type Tools = Record<string, { id: string; model: string }>;
@@ -96,7 +99,8 @@ export async function prepare(
   if (declinesWeb(d.body) && ["web", "search"].includes(tool))
     throw Error("要求中已禁止联网，请取消联网工具。");
   if (!tool && wantsPage(d.body)) tool = "web";
-  if (!tool && project?.root && wantsCode(d.body)) tool = "code";
+  if (!tool && d.codeAgent !== false && project?.root && wantsCode(d.body))
+    tool = "code";
   if (tool === "auto" && declinesWeb(d.body)) tool = "";
   const tools = (await pref<Tools>("tools")) || {};
   const mode = (await pref<string>("approval")) || "ask";
@@ -152,7 +156,17 @@ export async function prepare(
     ...d,
     files: [...d.files],
     transient: [] as Attachment[],
-    codeMode: tool === "code" ? d.continuation || codeMode(d.body) : "",
+    codeMode:
+      tool === "code"
+        ? d.continuation ||
+          (d.codeAgent === true ? projectCodeMode(d.body) : codeMode(d.body))
+        : "",
+    agent: tool === "code" && d.codeAgent === true,
+    agentProject:
+      tool === "code" && d.codeAgent === true ? project?.id : undefined,
+    agentRoot:
+      tool === "code" && d.codeAgent === true ? project?.root : undefined,
+    agentApproval: ["ask", "assist", "full"].includes(mode) ? mode : "ask",
     secondary,
     tool,
     workflow:
@@ -166,6 +180,30 @@ export async function prepare(
   if (tool === "code") {
     if (!project?.root)
       throw Error("请先进入项目对话并在项目设置中绑定代码目录");
+    if (payload.agent) {
+      const scope =
+        payload.codeMode === "inspect"
+          ? "本轮只读取、搜索和分析项目，不修改文件、不执行命令。"
+          : payload.codeMode === "preview"
+            ? "本轮先展示差异，逐项批准后才写入。不会运行终端命令。"
+            : payload.agentApproval === "ask"
+              ? "每次修改文件前都会在聊天中等待批准。"
+              : payload.agentApproval === "assist"
+                ? "可自动修改普通文件。删除、移动、清空文件，以及修改常见脚本、配置或含网址的文件，需要逐项批准。"
+                : "允许自动新增、修改、移动和删除项目文件。";
+      const sharing =
+        payload.codeMode === "apply"
+          ? "读取的源码和命令输出会发送到此连接。每条终端命令都需要你单独批准。"
+          : "读取的源码会发送到此连接。";
+      if (
+        !(await confirm(
+          `项目：${project.name}\n目录：${project.root}\n模型：${p.name} · ${p.model}\n连接：${p.url}\n\n${scope}\n${sharing}`,
+          { title: "开始项目编程", confirmLabel: "开始本轮任务" },
+        ))
+      )
+        return;
+      return { payload, review };
+    }
     let paths = d.paths || [];
     if (!paths.length) {
       const names = (await api<string[]>("scan", { id: project.id })).filter(
@@ -299,14 +337,27 @@ export function CodePicker({
 }: {
   project?: Folder;
   draft: Draft;
-  done: (paths: string[]) => void;
+  done: (paths: string[], agent: boolean) => void;
   close: () => void;
 }) {
   const [paths, set] = useState<string[]>([]),
     [q, search] = useState(""),
+    [agent, setAgent] = useState(draft.codeAgent === true),
+    [scanError, setScanError] = useState(""),
     [selected, pick] = useState<string[]>(draft.paths || []);
   useEffect(() => {
-    if (project?.root) void api<string[]>("scan", { id: project.id }).then(set);
+    let alive = true;
+    if (project?.root)
+      void api<string[]>("scan", { id: project.id })
+        .then((result) => {
+          if (alive) set(result);
+        })
+        .catch((error) => {
+          if (alive) setScanError(String(error));
+        });
+    return () => {
+      alive = false;
+    };
   }, [project?.id]);
   return (
     <Modal title="代码工作区" close={close} wide>
@@ -315,6 +366,40 @@ export function CodePicker({
       ) : (
         <>
           <small>{project.root}</small>
+          <div
+            className="codeModeChoices"
+            role="group"
+            aria-label="代码工作方式"
+          >
+            <button
+              type="button"
+              aria-pressed={agent}
+              className={agent ? "active" : ""}
+              onClick={() => setAgent(true)}
+            >
+              <b>项目编程</b>
+              <small>按需查找源码、修改文件并运行项目命令</small>
+            </button>
+            <button
+              type="button"
+              aria-pressed={!agent}
+              className={!agent ? "active" : ""}
+              onClick={() => setAgent(false)}
+            >
+              <b>选定文件</b>
+              <small>仅分析或修改本轮选择的文件</small>
+            </button>
+          </div>
+          {agent && (
+            <p className="codeModeHint">
+              直接描述任务即可。下方文件可作为阅读起点，无需预先选齐。运行过程、修改差异和命令批准会显示在聊天中。
+            </p>
+          )}
+          {scanError && (
+            <small className="danger" role="alert">
+              {scanError}
+            </small>
+          )}
           <div className="bar">
             <input
               placeholder="按文件路径筛选"
@@ -349,11 +434,18 @@ export function CodePicker({
           </div>
           <div className="bar">
             <small>
-              已选 {selected.length} / 4 · 只处理 UTF-8 源文件，发送前可核对
+              已选 {selected.length} / 4 ·{" "}
+              {agent
+                ? "作为阅读起点，不限制后续查找"
+                : "只处理 UTF-8 源文件，发送前可核对"}
             </small>
             <div className="grow" />
-            <button className="primary" onClick={() => done(selected)}>
-              {selected.length ? "使用所选文件" : "自动推荐文件"}
+            <button className="primary" onClick={() => done(selected, agent)}>
+              {agent
+                ? "使用项目编程"
+                : selected.length
+                  ? "使用所选文件"
+                  : "自动推荐文件"}
             </button>
           </div>
         </>

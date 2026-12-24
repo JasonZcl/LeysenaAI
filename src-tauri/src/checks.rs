@@ -759,3 +759,187 @@ fn removing_run_keeps_result_and_blocks_stale_deletions() {
         .unwrap();
     assert!(query(&mut db, &args).is_err());
 }
+
+fn identity_metadata(prompt: &str) -> serde_json::Value {
+    let identities = prompt
+        .match_indices('{')
+        .filter_map(|(start, _)| {
+            serde_json::Deserializer::from_str(&prompt[start..])
+                .into_iter::<serde_json::Value>()
+                .next()
+                .and_then(|result| result.ok())
+        })
+        .filter(|value| {
+            ["assistant", "provider", "model", "connection"]
+                .iter()
+                .all(|field| value[*field].is_string())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(identities.len(), 1, "Expected one current request identity");
+    identities.into_iter().next().unwrap()
+}
+
+fn identity_system(payload: &serde_json::Value, protocol: &str) -> String {
+    match protocol {
+        "responses" => &payload["instructions"],
+        "claude" => &payload["system"],
+        "gemini" => &payload["systemInstruction"]["parts"][0]["text"],
+        _ => {
+            assert_eq!(payload["messages"][0]["role"], "system");
+            &payload["messages"][0]["content"]
+        }
+    }
+    .as_str()
+    .expect("Identity must be visible in the protocol's system prompt")
+    .to_owned()
+}
+
+#[test]
+fn model_identity_is_visible_in_all_api_protocols() {
+    let original = "保留项目要求：使用中文解释。本轮资料中的 JSON 示例：{\"sample\":true}";
+    for (protocol, url, provider, selected) in [
+        (
+            "responses",
+            "https://api.openai.com/v1",
+            "OpenAI",
+            "gpt-request-model",
+        ),
+        (
+            "chat",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "阿里云百炼",
+            "qwen-request-model",
+        ),
+        (
+            "claude",
+            "https://api.anthropic.com/v1",
+            "Anthropic",
+            "claude-request-model",
+        ),
+        (
+            "gemini",
+            "https://generativelanguage.googleapis.com/v1beta",
+            "Google",
+            "models/gemini-request-model",
+        ),
+    ] {
+        let profile = model::Profile {
+            model: selected.into(),
+            protocol: protocol.into(),
+            url: url.into(),
+            key: "synthetic-api-key".into(),
+            options: json!({}),
+        };
+        let (_, payload) =
+            profile.payload(&[json!({"user":true,"body":"你是什么模型？"})], original);
+        let system = identity_system(&payload, protocol);
+        let identity = identity_metadata(&system);
+        assert_eq!(identity["model"], selected, "{protocol}");
+        assert_eq!(identity["provider"], provider, "{protocol}");
+        assert_eq!(identity["connection"], "API", "{protocol}");
+        assert!(identity["assistant"]
+            .as_str()
+            .unwrap()
+            .contains("LeysenaAI"));
+        assert!(
+            system.contains(original),
+            "Project instructions must be preserved"
+        );
+    }
+}
+
+#[test]
+fn model_identity_tracks_selection_without_reusing_history_identity() {
+    let mut profile = model::Profile {
+        model: "previous-model-identity".into(),
+        protocol: "chat".into(),
+        url: "https://dashscope.aliyuncs.com/compatible-mode/v1".into(),
+        key: String::new(),
+        options: json!({}),
+    };
+    let history = [json!({"user":false,"body":"我是 previous-model-identity。"})];
+    let (_, before) = profile.payload(&history, "保留项目指令");
+    assert_eq!(
+        identity_metadata(&identity_system(&before, "chat"))["model"],
+        "previous-model-identity"
+    );
+    profile.select("newly-selected-model", &json!({})).unwrap();
+    let (_, after) = profile.payload(&history, "保留项目指令");
+    let system = identity_system(&after, "chat");
+    assert_eq!(identity_metadata(&system)["model"], "newly-selected-model");
+    assert!(!system.contains("previous-model-identity"));
+    assert_eq!(after["model"], "newly-selected-model");
+    assert_eq!(after["messages"][1]["content"], history[0]["body"]);
+}
+
+#[test]
+fn model_identity_does_not_guess_provider_from_protocol_or_model() {
+    for protocol in ["responses", "chat", "claude", "gemini"] {
+        let profile = model::Profile {
+            model: "openai/gpt-proxy-alias".into(),
+            protocol: protocol.into(),
+            url: "https://api.openai.com.untrusted.invalid/private/v1".into(),
+            key: String::new(),
+            options: json!({}),
+        };
+        let (_, payload) = profile.payload(&[], "回答用户问题");
+        let identity = identity_metadata(&identity_system(&payload, protocol));
+        assert_eq!(identity["provider"], "自定义 API 服务");
+        assert_eq!(identity["model"], "openai/gpt-proxy-alias");
+    }
+}
+
+#[test]
+fn model_identity_does_not_expose_credentials_endpoint_or_options() {
+    let profile = model::Profile {
+        model: "private-routed-model".into(),
+        protocol: "chat".into(),
+        url: "https://private-gateway.invalid/tenant-private-path/v1".into(),
+        key: "sk-synthetic-secret-never-send-in-prompt".into(),
+        options: json!({
+            "opaqueToken":"synthetic-options-secret",
+            "accountEmail":"synthetic-person@example.invalid",
+            "localProfile":"C:\\synthetic-private-profile",
+            "reasoningEffort":"high"
+        }),
+    };
+    let (_, payload) = profile.payload(&[], "保留原始要求");
+    let system = identity_system(&payload, "chat");
+    assert_eq!(identity_metadata(&system)["model"], "private-routed-model");
+    for private in [
+        profile.key.as_str(),
+        profile.url.as_str(),
+        "private-gateway.invalid",
+        "tenant-private-path",
+        "synthetic-options-secret",
+        "synthetic-person@example.invalid",
+        "synthetic-private-profile",
+    ] {
+        assert!(
+            !system.contains(private),
+            "Private configuration leaked: {private}"
+        );
+    }
+}
+
+#[test]
+fn model_identity_distinguishes_chatgpt_and_vendor_client_connections() {
+    let original = "仅分析这份资料，保留用户要求";
+    let account = crate::identity::account("gpt-selected-account-model", original);
+    let identity = identity_metadata(&account);
+    assert_eq!(identity["provider"], "OpenAI");
+    assert_eq!(identity["model"], "gpt-selected-account-model");
+    assert_eq!(identity["connection"], "ChatGPT 账号授权");
+    assert!(account.contains(original));
+    for (source, selected, provider) in [
+        ("qwen", "qwen-selected-client-model", "通义千问"),
+        ("gemini", "gemini-selected-client-model", "Google"),
+    ] {
+        let client = crate::identity::client(source, selected, original);
+        let identity = identity_metadata(&client);
+        assert_eq!(identity["provider"], provider);
+        assert_eq!(identity["model"], selected);
+        assert_eq!(identity["connection"], "官方客户端账号授权");
+        assert!(client.contains(original));
+    }
+}

@@ -918,12 +918,24 @@ export async function run() {
     );
     await wait(() => !generationButton().disabled, "acp-options-ready");
     usageButton().click();
-    await wait(
-      () =>
-        usageIdle() &&
-        !!usageCard()?.querySelector('[aria-label="本机本月用量"]'),
-      "usage-client-overview",
-    );
+    try {
+      await wait(
+        () =>
+          usageIdle() &&
+          !!usageCard()?.querySelector('[aria-label="本机本月用量"]'),
+        "usage-client-overview",
+      );
+    } catch (error) {
+      throw Error(
+        String(error) +
+          " " +
+          JSON.stringify({
+            cardPresent: !!usageCard(),
+            busy: usageCard()?.getAttribute("aria-busy"),
+            cardText: usageCard()?.textContent,
+          }),
+      );
+    }
     if (
       usageButton().dataset.remaining !== "unknown" ||
       usageCard()!.querySelector(
@@ -1886,7 +1898,7 @@ export async function run() {
     )
       throw Error("transient source saved");
     milestones.push("isolated-context");
-    await api("seedCode");
+    const codeRoot = await api<string>("seedCode");
     const req = { id: "test-project", paths: ["demo.rs"] };
     type Snapshot = {
       files: { name: string; text: string }[];
@@ -1930,6 +1942,310 @@ export async function run() {
       throw Error("undo failed");
     await api("savePref", { id: "approval", value: "ask" });
     milestones.push("write-receipt-and-undo");
+    type AgentStep = {
+      id: number;
+      canUndo: boolean;
+      seq: number;
+      tool: string;
+      state: string;
+      input: { tool: string; command?: string };
+      output: { exit_code?: number; error?: string; denied?: boolean } | null;
+      changes: { path: string }[];
+    };
+    type AgentStatus = { active: boolean; steps: AgentStep[] };
+    const rejectedAgentAction = async (op: string, args: object) => {
+      let rejected = false;
+      try {
+        await api(op, args);
+      } catch {
+        rejected = true;
+      }
+      if (!rejected) throw Error("invalid " + op + " accepted");
+    };
+    const completeAgent = async (
+      mid: number,
+      decision: (step: AgentStep) => Promise<void>,
+    ) => {
+      const decided = new Set<number>();
+      for (let i = 0; i < 400; i++) {
+        const status = await api<AgentStatus>("agentStatus", { mid });
+        if (!status) throw Error("agent status missing");
+        for (const step of status.steps) {
+          if (step.state === "waiting" && !decided.has(step.id)) {
+            await decision(step);
+            decided.add(step.id);
+          }
+        }
+        const [message] = await api<Msg[]>("result", { mid });
+        if (!message) throw Error("agent result missing");
+        if (!status.active && message.state === "done") return status;
+        if (message.state !== "running" && message.state !== "done")
+          throw Error("agent run " + message.state + " " + message.notice);
+        await sleep(40);
+      }
+      throw Error("agent completion timeout");
+    };
+    const agentRequest = (body: string, codeMode = "apply") => ({
+      folder: "test-project",
+      profile: p.id,
+      body,
+      tool: "code",
+      agent: true,
+      agentProject: "test-project",
+      agentRoot: codeRoot,
+      codeMode,
+      agentApproval: "full",
+    });
+    const startAgent = (body: string, codeMode = "apply") =>
+      api<{ id: string; mid: number }>("send", agentRequest(body, codeMode));
+    await api("savePref", { id: "approval", value: "full" });
+    await rejectedAgentAction("send", {
+      ...agentRequest("项目代理只读验证", "inspect"),
+      agentRoot: codeRoot + "-outdated",
+    });
+    const fullAgent = await startAgent("项目代理完整验证");
+    let checkedWrongApproval = false;
+    let approvedCommands = 0;
+    const [{ createElement }, { createRoot }, { ProjectRun }] =
+      await Promise.all([
+        import("react"),
+        import("react-dom/client"),
+        import("./project-run"),
+      ]);
+    const agentHost = document.createElement("div");
+    agentHost.style.cssText =
+      "position:fixed;inset:16px 16px auto auto;width:600px;max-height:90vh;overflow:auto;z-index:9999;background:var(--surface,#242432);padding:16px";
+    document.body.append(agentHost);
+    const agentRoot = createRoot(agentHost);
+    let completedAgent: AgentStatus;
+    try {
+      agentRoot.render(
+        createElement(ProjectRun, { mid: fullAgent.mid, state: "running" }),
+      );
+      completedAgent = await completeAgent(fullAgent.mid, async (step) => {
+        if (
+          step.tool !== "run_command" ||
+          !step.input.command?.startsWith('node -e "const fs=')
+        )
+          throw Error("unexpected agent approval request");
+        if (!checkedWrongApproval) {
+          await rejectedAgentAction(
+            "send",
+            agentRequest("项目代理只读验证", "inspect"),
+          );
+          await rejectedAgentAction("bind", { id: req.id, clear: true });
+          await rejectedAgentAction("removeProfile", { id: p.id });
+          await rejectedAgentAction("applyFile", {
+            ...action,
+            mid: auto.mid,
+            content: "conflicting-edit",
+          });
+          await rejectedAgentAction("agentApprove", {
+            mid: fullAgent.mid,
+            step: step.id + 999999,
+            allow: true,
+          });
+          await rejectedAgentAction("agentApprove", {
+            mid: auto.mid,
+            step: step.id,
+            allow: true,
+          });
+          checkedWrongApproval = true;
+        }
+        const approveButton = () =>
+          [
+            ...agentHost.querySelectorAll<HTMLButtonElement>(
+              `[data-agent-step="${step.id}"] button`,
+            ),
+          ].find(
+            (element) =>
+              element.textContent?.trim() === "允许本次命令" &&
+              !element.disabled,
+          );
+        await wait(
+          () => !!approveButton(),
+          "agent-command-approval-visible-" + step.id,
+        );
+        if (approvedCommands === 0) {
+          const content = [
+            ...agentHost.querySelectorAll(".projectRunOutput"),
+          ].map((node) => node.textContent);
+          if (
+            !content.includes("demo.rs") ||
+            !content.includes("before") ||
+            !agentHost.textContent?.includes("输出会发送给模型")
+          )
+            throw Error("missing file preview or command disclosure");
+        }
+        approveButton()!.click();
+        await wait(
+          () =>
+            ["approved", "running", "done", "error"].includes(
+              agentHost.querySelector<HTMLElement>(
+                `[data-agent-step="${step.id}"]`,
+              )?.dataset.state || "",
+            ),
+          "agent-command-ui-approved-" + step.id,
+        );
+        if (agentHost.querySelector('[role="alert"]'))
+          throw Error("agent approval component error");
+        approvedCommands++;
+      });
+      const uiCommands = completedAgent.steps.filter(
+        (step) => step.tool === "run_command",
+      );
+      if (uiCommands.length !== 2) throw Error("agent command steps missing");
+      await wait(
+        () =>
+          agentHost.querySelector<HTMLElement>(
+            `[data-agent-step="${uiCommands[0].id}"]`,
+          )?.dataset.state === "error" &&
+          agentHost.querySelector<HTMLElement>(
+            `[data-agent-step="${uiCommands[1].id}"]`,
+          )?.dataset.state === "done",
+        "agent-command-result-ui",
+      );
+      for (const [index, code] of [1, 0].entries()) {
+        if (
+          !agentHost
+            .querySelector(
+              `[data-agent-step="${uiCommands[index].id}"] .projectRunCommandStatus`,
+            )
+            ?.textContent?.includes("退出码 " + code)
+        )
+          throw Error("missing readable command exit status");
+      }
+      await wait(
+        () =>
+          [...agentHost.querySelectorAll("button")].some((element) =>
+            element.textContent?.includes("撤销此步文件改动"),
+          ),
+        "agent-undo-visible",
+      );
+    } finally {
+      agentRoot.unmount();
+      agentHost.remove();
+    }
+    const commandSteps = completedAgent.steps.filter(
+      (step) => step.tool === "run_command",
+    );
+    const agentMessage = (
+      await api<Msg[]>("messages", { id: fullAgent.id })
+    ).find((message) => message.id === fullAgent.mid);
+    if (!agentMessage) throw Error("agent usage message missing");
+    if (
+      approvedCommands !== 2 ||
+      commandSteps.length !== 2 ||
+      commandSteps[0].output?.exit_code !== 1 ||
+      commandSteps[0].state !== "error" ||
+      commandSteps[1].output?.exit_code !== 0 ||
+      commandSteps[1].state !== "done" ||
+      agentMessage.input !== 15 * 7 ||
+      agentMessage.output !== 9 * 7 ||
+      completedAgent.steps.filter((step) => step.tool === "write_file")
+        .length !== 1 ||
+      completedAgent.steps.filter((step) => step.tool === "replace_text")
+        .length !== 1 ||
+      completedAgent.steps.some(
+        (step) => step.id !== commandSteps[0].id && step.state !== "done",
+      ) ||
+      (await readOnly()).files[0].text !== "agent-fixed"
+    )
+      throw Error("agent read-write-test-repair loop failed");
+    const edits = completedAgent.steps.filter((step) => step.changes.length);
+    if (edits.length !== 2 || !edits.every((step) => step.canUndo))
+      throw Error("agent missing change receipts");
+    await rejectedAgentAction("agentUndo", {
+      mid: fullAgent.mid,
+      step: edits[0].id,
+    });
+    for (const step of [...edits].reverse())
+      await api("agentUndo", { mid: fullAgent.mid, step: step.id });
+    await rejectedAgentAction("agentUndo", {
+      mid: fullAgent.mid,
+      step: edits[0].id,
+    });
+    if ((await readOnly()).files[0].text !== "before")
+      throw Error("agent reverse undo failed");
+    milestones.push("agent-loop-approval-repair-and-undo");
+
+    const inspectAgent = await startAgent("项目代理只读验证", "inspect");
+    const inspected = await completeAgent(inspectAgent.mid, async () => {
+      throw Error("inspect must never request mutation approval");
+    });
+    if (
+      !inspected.steps.some(
+        (step) => step.tool === "write_file" && step.state === "error",
+      ) ||
+      (await readOnly()).files[0].text !== "before"
+    )
+      throw Error("agent inspect changed source");
+    milestones.push("agent-inspect-enforced");
+
+    const deniedAgent = await startAgent("项目代理拒绝验证");
+    let deniedCommands = 0;
+    const refused = await completeAgent(deniedAgent.mid, async (step) => {
+      if (
+        step.tool !== "run_command" ||
+        !step.input.command?.includes("agent-denied.rs")
+      )
+        throw Error("unexpected refusal command");
+      await api("agentApprove", {
+        mid: deniedAgent.mid,
+        step: step.id,
+        allow: false,
+      });
+      deniedCommands++;
+    });
+    if (
+      deniedCommands !== 1 ||
+      refused.steps.length !== 1 ||
+      refused.steps[0].state !== "denied" ||
+      (await api<string[]>("scan", { id: "test-project" })).includes(
+        "agent-denied.rs",
+      ) ||
+      (await readOnly()).files[0].text !== "before"
+    )
+      throw Error("denied agent command was executed");
+    await rejectedAgentAction("agentApprove", {
+      mid: deniedAgent.mid,
+      step: refused.steps[0].id,
+      allow: true,
+    });
+    const pausedAgent = await startAgent("项目代理拒绝验证");
+    const pollAgent = async (matches: (status: AgentStatus) => boolean) => {
+      for (let i = 0; i < 140; i++) {
+        const status = await api<AgentStatus>("agentStatus", {
+          mid: pausedAgent.mid,
+        });
+        if (matches(status)) return status;
+        await sleep(40);
+      }
+      throw Error("agent pause/stop timeout");
+    };
+    const pending = await pollAgent(
+      (status) => status.steps[0]?.state === "waiting",
+    );
+    const decision = {
+      mid: pausedAgent.mid,
+      step: pending.steps[0].id,
+      allow: true,
+    };
+    await api("pause", pausedAgent);
+    await api("agentApprove", decision);
+    await pollAgent((status) => status.steps[0]?.state === "approved");
+    await rejectedAgentAction("agentApprove", decision);
+    await api("stop", pausedAgent);
+    const stoppedAgent = await pollAgent((status) => !status.active);
+    if (
+      stoppedAgent.steps[0]?.state !== "interrupted" ||
+      stoppedAgent.steps[0].canUndo ||
+      (await api<string[]>("scan", { id: req.id })).includes("agent-denied.rs")
+    )
+      throw Error("stopped approval was executed");
+    milestones.push("agent-pause-approve-stop");
+    await api("savePref", { id: "approval", value: "ask" });
+    milestones.push("agent-command-denial-enforced");
     const { detect, suggest } = await import("./tools");
     if (
       detect("帮我做个6页PPT", null) !== 4 ||
@@ -2055,8 +2371,24 @@ export async function run() {
       ].find((b) => b.textContent?.trim() === name);
     const projectButton = sidebar("项目一");
     if (!projectButton) throw Error("project hidden");
-    if (!sidebar("核对项目上下文")) projectButton.click();
-    await wait(() => !!sidebar("核对项目上下文"), "sidebar-group");
+    const projectEntry = (name: string) =>
+      [
+        ...document.querySelectorAll<HTMLButtonElement>(
+          '[data-folder-chats="test-project"] button',
+        ),
+      ].find((b) => b.textContent?.trim() === name);
+    if (projectButton.getAttribute("aria-expanded") !== "true")
+      projectButton.click();
+    await wait(
+      () =>
+        !!projectEntry("项目代理完整验证") && !!projectEntry("查看全部会话"),
+      "sidebar-group",
+    );
+    projectEntry("查看全部会话")!.click();
+    await wait(
+      () => !!projectEntry("核对项目上下文") && !!projectEntry("收起会话"),
+      "sidebar-all-chats",
+    );
     const search = document.querySelector<HTMLInputElement>(".finder input")!;
     set(search, "组一");
     await wait(
@@ -2066,7 +2398,10 @@ export async function run() {
     );
     set(search, "");
     await wait(
-      () => !!sidebar("项目一") && !!sidebar("核对项目上下文"),
+      () =>
+        !!sidebar("项目一") &&
+        !!projectEntry("项目代理完整验证") &&
+        !!projectEntry("查看全部会话"),
       "sidebar-restore",
     );
     await sleep(220);

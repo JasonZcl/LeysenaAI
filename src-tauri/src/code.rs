@@ -132,10 +132,18 @@ fn validate(root: &Path, name: &str) -> Result<PathBuf> {
         }
     }
     let m = p.metadata().map_err(err)?;
-    if !m.is_file() || m.len() > 96 * 1024 || !p.canonicalize().map_err(err)?.starts_with(root) {
+    let canonical = p.canonicalize().map_err(err)?;
+    let relative = canonical
+        .strip_prefix(root)
+        .map_err(|_| "文件不在项目目录内")?;
+    if !m.is_file()
+        || m.len() > 96 * 1024
+        || !allowed(&relative.to_string_lossy().replace('\\', "/"))
+    {
         return Err("只支持 96 KB 内的项目源文件".into());
     }
-    Ok(p)
+    crate::workspace_tools::ensure_single_link(&canonical)?;
+    Ok(canonical)
 }
 fn scan(dir: &Path, prefix: &str, paths: &mut Vec<String>, remaining: &mut usize) {
     if prefix.matches('/').count() > 14 {
@@ -276,6 +284,8 @@ pub fn handle(app: &tauri::AppHandle, db: &Connection, reviews: &Reviews, a: &V)
         );
         return Ok(json!({"ticket":k,"reviewId":receipt,"files":docs}));
     }
+    // The caller holds an immediate transaction until this disk write finishes.
+    crate::agent::ensure_idle(db, &root)?;
     let mut cache = reviews.0.lock().map_err(err)?;
     let review = cache
         .get_mut(text(a, "ticket"))

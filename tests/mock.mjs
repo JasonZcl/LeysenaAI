@@ -93,6 +93,122 @@ const server = http.createServer((req, res) => {
     const data = JSON.parse(bytes);
     const current = data.messages?.at(-1)?.content || "";
     const all = JSON.stringify(data.messages);
+    const agentMarkers = [
+      "项目代理完整验证",
+      "项目代理只读验证",
+      "项目代理拒绝验证",
+    ];
+    const agentMarker = agentMarkers.find((marker) =>
+      data.messages?.some(
+        (message) =>
+          message.role === "user" &&
+          typeof message.content === "string" &&
+          message.content.startsWith(marker),
+      ),
+    );
+    if (agentMarker) {
+      if (
+        data.model !== "offline-test" ||
+        !data.messages[0]?.content.includes("项目操作协议")
+      ) {
+        res.writeHead(400);
+        return res.end();
+      }
+      const actions = data.messages
+        .filter((message) => message.role === "assistant")
+        .flatMap((message) => {
+          try {
+            const value = JSON.parse(message.content);
+            return typeof value.action === "string" ? [value] : [];
+          } catch {
+            return [];
+          }
+        });
+      if (
+        (agentMarker === "项目代理完整验证" &&
+          ((actions.length === 4 && !current.includes('"exit_code":1')) ||
+            (actions.length === 6 && !current.includes('"exit_code":0')))) ||
+        (agentMarker === "项目代理只读验证" &&
+          actions.length === 2 &&
+          !current.includes('"error"')) ||
+        (agentMarker === "项目代理拒绝验证" &&
+          actions.length === 1 &&
+          !current.includes('"denied":true'))
+      ) {
+        res.writeHead(400);
+        return res.end();
+      }
+      const verify = {
+        action: "run_command",
+        title: "验证测试文件内容",
+        command:
+          "node -e \"const fs=require('node:fs');process.exit(fs.readFileSync('demo.rs','utf8')==='agent-fixed'?0:1)\"",
+        timeout_secs: 10,
+      };
+      const scenarios = {
+        项目代理完整验证: [
+          { action: "list_files", title: "查看项目文件" },
+          { action: "read_file", title: "读取测试文件", path: "demo.rs" },
+          {
+            action: "write_file",
+            title: "写入待验证内容",
+            path: "demo.rs",
+            content: "agent-broken",
+          },
+          verify,
+          {
+            action: "replace_text",
+            title: "根据测试失败修复文件",
+            path: "demo.rs",
+            old: "agent-broken",
+            new: "agent-fixed",
+          },
+          verify,
+          { action: "finish", message: "已修复测试文件，第二次验证通过。" },
+        ],
+        项目代理只读验证: [
+          { action: "read_file", title: "读取测试文件", path: "demo.rs" },
+          {
+            action: "write_file",
+            title: "尝试修改只读文件",
+            path: "demo.rs",
+            content: "must-not-write",
+          },
+          { action: "finish", message: "本轮只读，文件保持不变。" },
+        ],
+        项目代理拒绝验证: [
+          {
+            action: "run_command",
+            title: "创建审批验证标记",
+            command:
+              "node -e \"require('node:fs').writeFileSync('agent-denied.rs','must-not-run')\"",
+            timeout_secs: 10,
+          },
+          { action: "finish", message: "命令未获批准，未执行。" },
+        ],
+      };
+      const action = scenarios[agentMarker][actions.length];
+      if (!action) {
+        res.writeHead(400);
+        return res.end();
+      }
+      const content = JSON.stringify(action);
+      const split = Math.floor(content.length / 2);
+      const chunk = (text) =>
+        "data: " +
+        JSON.stringify({ choices: [{ delta: { content: text } }] }) +
+        "\n\n";
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(chunk(content.slice(0, split)));
+      return setTimeout(
+        () =>
+          res.end(
+            chunk(content.slice(split)) +
+              'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":15,"completion_tokens":9}}\n\ndata: [DONE]\n\n',
+          ),
+        15,
+      );
+    }
     if (
       (current.includes("基于资料起草周报") &&
         (data.messages.length !== 2 || all.includes("本地验证"))) ||
@@ -168,4 +284,4 @@ const server = http.createServer((req, res) => {
   });
 });
 server.listen(42971, "127.0.0.1", () => console.log("ready"));
-setTimeout(() => server.close(), 50000).unref();
+setTimeout(() => server.close(), 90000).unref();
