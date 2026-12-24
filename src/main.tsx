@@ -1,6 +1,7 @@
 import {
   codeRoute,
   followup,
+  interruptedProjectTask,
   resolveCodeMode,
   requireCodeContext,
   type CodeContext,
@@ -11,11 +12,16 @@ import { ChatStreams } from "./chat-stream";
 import { chatListComponents, useChatScroll } from "./chat-scroll";
 import { useChatSummary } from "./chat-summary";
 import { StreamingBody } from "./streaming-body";
+import { BrowserShell, useBrowserPane } from "./browser-pane";
+import { CommandMenu } from "./command-menu";
+import { workspaceShortcut } from "./workspace-shortcuts";
+import { PlainLinks } from "./web-links";
 import { connectionEvent } from "./connection-events";
 import { connectionLabel } from "./providers";
 import { ModelOptions, type Selection } from "./ModelOptions";
 import { ApprovalMenu, useApprovalMode } from "./ApprovalMenu";
 import { ComposerAdd } from "./ComposerAdd";
+import { previousPrompt, promptKey, readAttachments } from "./composer-input";
 import { peekModelCatalog } from "./model-catalog-cache";
 import { modelControls } from "./model-controls";
 import { AppSettings, type Appearance } from "./AppSettings";
@@ -28,13 +34,19 @@ import {
   Media,
   Voice,
   Slash,
+  slashItems,
   prepare,
   finishReview,
   registerReview,
   toolLabels,
 } from "./tools";
 import { useBudget } from "./control";
-import { confirm, ConfirmationHost, FeedbackToast } from "./dialogs";
+import {
+  confirm,
+  ConfirmationHost,
+  FeedbackToast,
+  useActiveLayer,
+} from "./dialogs";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
@@ -51,6 +63,7 @@ import {
   FileText,
   Files,
   FolderClosed,
+  Globe,
   House,
   ListChecks,
   Mic,
@@ -109,8 +122,11 @@ const nav = [
   ["定时任务", Clock3],
 ] as const;
 const logo = "/logo.png";
+const mod = navigator.platform.includes("Mac") ? "⌘" : "Ctrl+";
+const compactWindow = window.matchMedia("(max-width: 1079px)");
 const init: Meta = { profiles: [], folders: [], jobs: [], paused: [] };
 type Pop =
+  | "commands"
   | "settings"
   | "preferences"
   | "usage"
@@ -218,12 +234,16 @@ function App() {
   const [pendingSelectionKeys, setPendingSelectionKeys] = useState<string[]>(
     [],
   );
-  const [fold, toggle] = useState(false),
+  const [sidebarClosed, toggle] = useState(false),
+    [compact, setCompact] = useState(compactWindow.matches),
     [q, search] = useState(""),
     [pop, show] = useState<Pop>(null);
   const [draft, write] = useState<Draft>(empty),
     [toast, notice] = useState(""),
     [sending, sendLock] = useState(false);
+  const [slashIndex, setSlashIndex] = useState<number | null>(null);
+  const [reading, setReading] = useState(0);
+  const pendingFiles = useRef(0);
   const info = useCallback((s: string) => notice(s), []);
   const approval = useApprovalMode(info);
   const { showLatest, jumpToLatest, scrollerRef, align } = useChatScroll();
@@ -233,9 +253,8 @@ function App() {
     openRev = useRef(0),
     loadingHistory = useRef<number | null>(null),
     idRef = useRef(""),
-    drafts = useRef(new Map<string, Draft>());
-  const focus = useRef<HTMLTextAreaElement>(null),
-    find = useRef<HTMLInputElement>(null);
+    drafts = useRef(new Map<string, { draft: Draft; model: string }>());
+  const focus = useRef<HTMLTextAreaElement>(null);
 
   const id = chat?.id || "",
     target = chat ? chat.folder : folder;
@@ -290,8 +309,7 @@ function App() {
       ...prev,
       body: prev.body.startsWith("/") ? "" : prev.body,
       tool,
-      workflow:
-        tool === "image" || tool === "browser" ? null : prev.workflow,
+      workflow: tool === "image" || tool === "browser" ? null : prev.workflow,
       paths: undefined,
       codeAgent: !tool && codeTaskSelected ? false : undefined,
       previousMode: undefined,
@@ -304,7 +322,21 @@ function App() {
   const paused = meta.paused.includes(id);
   const activeFolder = meta.folders.find((f) => f.id === target);
   const lastMessage = messages.at(-1);
+  const browser = useBrowserPane();
+  const activeLayer = useActiveLayer();
+  const fold = sidebarClosed || (compact && browser.visible);
+  useEffect(() => {
+    const resize = () => setCompact(compactWindow.matches);
+    compactWindow.addEventListener("change", resize);
+    return () => compactWindow.removeEventListener("change", resize);
+  }, []);
+  function toggleSidebar() {
+    if (compact && browser.visible) browser.hide();
+    else browser.shrink();
+    toggle(!fold);
+  }
   const chatSummary = useChatSummary({
+    onOpenReview: browser.hide,
     id,
     project: activeFolder,
     lastMid: lastMessage?.id,
@@ -319,16 +351,19 @@ function App() {
       if (idRef.current === id) show((previous) => previous ?? preview);
     },
   });
-  const route = codeRoute(
-    draft,
-    approval,
-    !!activeFolder?.root,
-    lastMessage?.tool,
-  );
+  const interrupted =
+    activeFolder?.root && profile && chat?.profile === profile.id
+      ? interruptedProjectTask(draft, approval, messages)
+      : undefined;
+  const contextId = interrupted?.anchorId ?? lastMessage?.id;
+  const route = interrupted
+    ? { agent: true, inherit: true, fixedMode: undefined }
+    : codeRoute(draft, approval, !!activeFolder?.root, lastMessage?.tool);
   const inherit = route?.inherit === true;
   const inheritanceKey = JSON.stringify([
     id,
     lastMessage?.id,
+    contextId,
     lastMessage?.state,
     activeFolder?.id,
     activeFolder?.root,
@@ -347,7 +382,7 @@ function App() {
     )
       return;
     let alive = true;
-    void api<CodeContext[] | null>("codeContext", { id, mid: lastMessage.id })
+    void api<CodeContext[] | null>("codeContext", { id, mid: contextId })
       .then((context) => {
         if (alive)
           setInheritance({
@@ -379,17 +414,19 @@ function App() {
           draft.body,
           approval,
           projectAgentMode,
-          inherit ? inheritance?.mode : draft.previousMode,
+          interrupted?.mode ??
+            (inherit ? inheritance?.mode : draft.previousMode),
         )
       : undefined);
   const inheritanceInvalid =
     !activeFolder?.root ||
     (inherit && inheritance?.key === inheritanceKey && !inheritance.valid);
-  const { rows, more, load } = useRows<Chat>(
-    "chats",
-    { q, personal: !q.trim() },
-    tick,
-  );
+  const {
+    rows,
+    more,
+    load,
+    loading: searching,
+  } = useRows<Chat>("chats", { q, personal: !q.trim() }, tick);
   const refresh = useCallback(() => update((v) => v + 1), []);
   function markSelectionPending(key: string, delta: number) {
     const count = (selectionPending.current.get(key) || 0) + delta;
@@ -605,13 +642,17 @@ function App() {
       draft.codeAgent !== undefined ||
       draft.workflow !== null
     )
-      drafts.current.set(k, draft);
+      drafts.current.set(k, { draft, model });
     else drafts.current.delete(k);
   }
   function switchTo(c: Chat | null, f = "", keep = false) {
+    browser.shrink();
     if (!keep) remember();
     const k = c?.id || "";
     const version = ++visit.current;
+    pendingFiles.current = 0;
+    setReading(0);
+    setSlashIndex(null);
     openRev.current++;
     loadingHistory.current = null;
     idRef.current = k;
@@ -625,9 +666,13 @@ function App() {
     older(false);
     go(0);
     show(null);
-    write(drafts.current.get(k || "new:" + f) || empty());
-    if (c?.profile && meta.profiles.some((p) => p.id === c.profile))
-      choose(c.profile);
+    const saved = drafts.current.get(k || "new:" + f);
+    write(saved?.draft ?? empty());
+    const connection = saved?.model || c?.profile;
+    if (connection && meta.profiles.some((p) => p.id === connection))
+      choose(connection);
+    else if (saved?.model)
+      info("草稿原来的连接已移除，请在发送前重新选择连接。");
     if (k) void reload(k);
     requestAnimationFrame(() => {
       if (visit.current === version) focus.current?.focus();
@@ -646,33 +691,73 @@ function App() {
     }
     switchTo(c);
   }
-  useEffect(() => {
-    function keys(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        if (pop || connecting || loginError) close();
-        else if (q) search("");
-        return;
+  function focusBrowser() {
+    chatSummary.dismissReview();
+    browser.focusAddress();
+  }
+  type Shortcut = NonNullable<ReturnType<typeof workspaceShortcut>>;
+  const activate = React.useEffectEvent((shortcut: Shortcut) => {
+    if (activeLayer !== document.body) {
+      if (shortcut === "address") {
+        const input = activeLayer.querySelector<HTMLInputElement>(
+          ".browserToolbar input",
+        );
+        input?.focus();
+        input?.select();
       }
-      if (pop || connecting || loginError || !(e.ctrlKey || e.metaKey)) return;
-      switch (e.key.toLowerCase()) {
-        case "k":
-          toggle(false);
-          requestAnimationFrame(() => find.current?.focus());
-          break;
-        case "b":
-          toggle((x) => !x);
-          break;
-        case "n":
-          home();
-          break;
-        default:
-          return;
-      }
-      e.preventDefault();
+      return;
     }
-    window.addEventListener("keydown", keys);
-    return () => window.removeEventListener("keydown", keys);
+    if (pop || connecting || loginError) return;
+    switch (shortcut) {
+      case "menu":
+        show("commands");
+        break;
+      case "sidebar":
+        toggleSidebar();
+        break;
+      case "new":
+        home();
+        break;
+      case "settings":
+        show("preferences");
+        break;
+      case "address":
+        focusBrowser();
+        break;
+      case "browser":
+        chatSummary.dismissReview();
+        browser.newTab();
+        break;
+    }
   });
+  const keys = React.useEffectEvent((e: KeyboardEvent) => {
+    if (e.key === "Escape") {
+      if (
+        activeLayer !== document.body ||
+        e.defaultPrevented ||
+        e.isComposing ||
+        e.keyCode === 229
+      )
+        return;
+      if (pop || connecting || loginError) close();
+      else if (q) search("");
+      return;
+    }
+    const shortcut = workspaceShortcut(e);
+    if (!shortcut) return;
+    e.preventDefault();
+    if (!e.repeat) activate(shortcut);
+  });
+  useEffect(() => {
+    const native = listen<Shortcut>("workspace-shortcut", ({ payload }) =>
+      activate(payload),
+    );
+    window.addEventListener("keydown", keys);
+    return () => {
+      window.removeEventListener("keydown", keys);
+      void native.then((stop) => stop());
+    };
+  }, []);
   useEffect(() => {
     // Replacing the most recent 40 rows can leave the item count unchanged.
     if (page === 0 && id) align();
@@ -705,6 +790,8 @@ function App() {
   }, [draft]);
   async function send() {
     if (
+      pendingFiles.current ||
+      reading ||
       sending ||
       busy ||
       savingApproval ||
@@ -794,7 +881,7 @@ function App() {
         if (!activeFolder?.root) requireCodeContext(null);
         const context = await api<CodeContext[] | null>("codeContext", {
           id,
-          mid: last.id,
+          mid: contextId,
         });
         if (!stillHere()) return;
         const previous = requireCodeContext(context);
@@ -802,9 +889,14 @@ function App() {
           ...draft,
           tool: "code",
           codeAgent: route.agent,
-          previousRequest: followup(draft.body) ? previous.body : undefined,
-          previousMode: previous.mode,
-          paths: followup(draft.body) ? JSON.parse(previous.paths) : undefined,
+          previousRequest:
+            interrupted?.request.body ??
+            (followup(draft.body) ? previous.body : undefined),
+          previousMode: interrupted?.mode ?? previous.mode,
+          paths:
+            !interrupted && followup(draft.body)
+              ? JSON.parse(previous.paths)
+              : undefined,
         };
       }
       const ready = await prepare(
@@ -837,7 +929,7 @@ function App() {
       if (ready.review?.reviewId)
         registerReview(sent.mid, ready.review, refresh);
       const draftKey = id || "new:" + folder;
-      if (stillHere() || drafts.current.get(draftKey) === draft)
+      if (stillHere() || drafts.current.get(draftKey)?.draft === draft)
         drafts.current.delete(draftKey);
       setSelections((previous) => {
         if (previous[selectionKey] !== selection) return previous;
@@ -877,35 +969,35 @@ function App() {
   }
   async function attachFiles(files: File[]) {
     const version = visit.current;
-    const images: Picture[] = [];
-    const docs: Attachment[] = [];
-    for (const f of files) {
-      if (visit.current !== version) return;
-      if (f.type.startsWith("image/")) {
-        if (draft.images.length + images.length >= 4)
-          throw Error("每轮最多添加 4 张图片");
-        images.push(await picture(f));
-      } else {
-        if (draft.files.length + docs.length >= 4)
-          throw Error("每轮最多添加 4 份资料");
-        docs.push(await readFile(f));
+    const current = () => visit.current === version && idRef.current === id;
+    pendingFiles.current += files.length;
+    setReading(pendingFiles.current);
+    try {
+      const added = await readAttachments(
+        files,
+        () => (current() ? latestDraft.current : undefined),
+        readFile,
+        picture,
+      );
+      if (!added || !current()) return;
+      write((v) =>
+        v.files.length + added.files.length > 4 ||
+        v.images.length + added.images.length > 4
+          ? v
+          : {
+              ...v,
+              files: [...v.files, ...added.files],
+              images: [...v.images, ...added.images],
+            },
+      );
+    } catch (error) {
+      if (current()) info(String(error));
+    } finally {
+      if (current()) {
+        pendingFiles.current -= files.length;
+        setReading(pendingFiles.current);
       }
     }
-    if (visit.current !== version || idRef.current !== id) return;
-    const currentDraft = latestDraft.current;
-    if (currentDraft.files.length + docs.length > 4)
-      throw Error("每轮最多添加 4 份资料");
-    if (currentDraft.images.length + images.length > 4)
-      throw Error("每轮最多添加 4 张图片");
-    write((v) =>
-      v.files.length + docs.length > 4 || v.images.length + images.length > 4
-        ? v
-        : {
-            ...v,
-            files: [...v.files, ...docs],
-            images: [...v.images, ...images],
-          },
-    );
   }
   function workflow(w: number | null) {
     write((v) => ({
@@ -928,6 +1020,16 @@ function App() {
   const row = (m: Msg, i: number) => {
     const bot = !m.user;
     const projectReply = bot && m.tool === "agent";
+    const previous = messages[i - 1];
+    const reuseInProject =
+      bot &&
+      !m.tool &&
+      !m.source &&
+      m.workflow == null &&
+      !!activeFolder?.root &&
+      previous?.user === 1 &&
+      previous.pictures > 0 &&
+      previous.id + 1 === m.id;
     const content =
       bot && m.state === "done" ? (
         <Message chat body={m.body} />
@@ -939,7 +1041,9 @@ function App() {
           paused={paused}
         />
       ) : (
-        <div className="plain">{m.body}</div>
+        <div className="plain">
+          <PlainLinks body={m.body} />
+        </div>
       );
     return (
       <article
@@ -1074,28 +1178,82 @@ function App() {
                       ? "查看与导出"
                       : (workflows[m.workflow] || "文档") + " · 查看成果"}
                   </button>
+                  {m.id === lastMessage?.id &&
+                    (m.projectMode === "inspect" ||
+                      m.projectMode === "preview") &&
+                    activeFolder?.root && (
+                      <button
+                        title="将继续修改的要求带入输入框，发送后执行"
+                        disabled={busy || sending || !!reading}
+                        onClick={async () => {
+                          const current = latestDraft.current;
+                          const version = visit.current;
+                          if (
+                            (current.body ||
+                              current.files.length ||
+                              current.images.length) &&
+                            !(await confirm("用继续修改的要求替换当前草稿吗？"))
+                          )
+                            return;
+                          if (
+                            version !== visit.current ||
+                            pendingFiles.current ||
+                            current !== latestDraft.current
+                          )
+                            return;
+                          write({
+                            ...empty(),
+                            body: "继续修改",
+                            tool: "code",
+                            codeAgent: true,
+                          });
+                          focus.current?.focus();
+                        }}
+                      >
+                        <Braces /> 继续修改
+                      </button>
+                    )}
                 </>
               )}
               {bot &&
-                m.state !== "done" &&
-                i > 0 &&
-                messages[i - 1]?.user === 1 && (
+                (m.state !== "done" || reuseInProject) &&
+                previous?.user === 1 && (
                   <button
+                    disabled={busy || sending || !!reading}
+                    title={
+                      reuseInProject
+                        ? "将原问题和图片带入项目编程，确认后再发送"
+                        : "重新编辑"
+                    }
                     onClick={async () => {
                       const version = visit.current;
                       const draftAtClick = latestDraft.current;
-                      const x = messages[i - 1];
+                      if (
+                        (draftAtClick.body ||
+                          draftAtClick.files.length ||
+                          draftAtClick.images.length) &&
+                        !(await confirm("要用原消息和附件替换当前草稿吗？"))
+                      )
+                        return;
                       const [raw] = await api<
                         { files: string; images: string }[]
-                      >("attachments", { mid: x.id });
+                      >("attachments", { mid: previous.id });
                       if (visit.current !== version || idRef.current !== id)
                         return;
                       if (!raw) return info("原消息已移除");
-                      if (latestDraft.current !== draftAtClick)
+                      if (
+                        latestDraft.current !== draftAtClick ||
+                        pendingFiles.current
+                      )
                         return info("草稿已更新，已保留当前输入内容。");
                       const restored: Draft = {
-                        body: x.body,
-                        workflow: x.workflow,
+                        body: previous.body,
+                        workflow: previous.workflow,
+                        ...(reuseInProject && {
+                          tool: "code",
+                          codeAgent: true,
+                          workflow: null,
+                        }),
                         files: JSON.parse(raw.files),
                         images: JSON.parse(raw.images),
                       };
@@ -1105,8 +1263,8 @@ function App() {
                       focus.current?.focus();
                     }}
                   >
-                    <RotateCcw />
-                    重新编辑
+                    {reuseInProject ? <Braces /> : <RotateCcw />}
+                    {reuseInProject ? "转为项目任务" : "重新编辑"}
                   </button>
                 )}
             </div>
@@ -1115,6 +1273,34 @@ function App() {
       </article>
     );
   };
+  const suggestions =
+    slashIndex === null ? [] : slashItems(draft.body, !!activeFolder?.root);
+  const highlighted = Math.min(slashIndex ?? 0, suggestions.length - 1);
+  function chooseSuggestion(index: number) {
+    const { value } = suggestions[index];
+    setSlashIndex(null);
+    if (typeof value === "number") return workflow(value);
+    write((v) => ({ ...v, body: "" }));
+    selectTool(value);
+  }
+  function promptKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    const action = promptKey(e.nativeEvent, highlighted, suggestions.length);
+    if (action == null) return;
+    if (action === "recall") {
+      const body = previousPrompt(messages, draft, reading);
+      if (!body) return;
+      e.preventDefault();
+      write((v) => ({ ...v, body }));
+      return;
+    }
+    e.preventDefault();
+    if (typeof action === "number") setSlashIndex(action);
+    else if (action === "dismiss") {
+      e.stopPropagation();
+      setSlashIndex(null);
+    } else if (action === "select") chooseSuggestion(highlighted);
+    else if (!e.repeat) void send();
+  }
   const composer = (
     <div className={id ? "composeWrap" : "composeWrap newChat"}>
       {budget && (
@@ -1124,14 +1310,27 @@ function App() {
       )}
       <div className="composer">
         <Slash
-          body={draft.body}
-          project={!!activeFolder?.root}
-          select={(s) => {
-            write((v) => ({ ...v, body: "" }));
-            selectTool(s);
-          }}
-          workflow={workflow}
+          items={suggestions}
+          active={highlighted}
+          highlight={setSlashIndex}
+          choose={chooseSuggestion}
         />
+        {!!activeFolder?.root &&
+          draft.images.length > 0 &&
+          !codeTaskSelected &&
+          !draft.tool &&
+          draft.workflow === null && (
+            <div className="row composerScope">
+              <small>普通对话 · 不读取项目文件</small>
+              <button
+                className="choice"
+                onClick={() => selectTool("agent")}
+                title="保留图片和文字，使用当前项目的代码工具"
+              >
+                <Braces /> 切换到项目编程
+              </button>
+            </div>
+          )}
         {(draft.tool ||
           (codeTaskSelected &&
             (draft.body.trim() ||
@@ -1187,9 +1386,17 @@ function App() {
             {showCodeScope && profile && activeFolder?.root && !busy && (
               <small
                 className="projectAudience"
-                title={profile.url}
+                title={
+                  interrupted
+                    ? "继续处理「" +
+                      interrupted.request.body +
+                      "」 · " +
+                      profile.url
+                    : profile.url
+                }
                 data-task-mode={taskMode}
               >
+                {interrupted && "继续原任务 · "}
                 {taskMode === "browser" ? (
                   <>逐步审批 · 网页快照由 {profile.name} 处理</>
                 ) : (
@@ -1235,8 +1442,14 @@ function App() {
             </button>
           </div>
         )}
-        {draft.files.length + draft.images.length > 0 && (
+        {draft.files.length + draft.images.length + reading > 0 && (
           <div className="attached">
+            {reading > 0 && (
+              <span className="readingFiles" role="status">
+                <Paperclip aria-hidden="true" />
+                正在读取 {reading} 个附件…
+              </span>
+            )}
             {draft.files.map((f, i) => (
               <button
                 key={i}
@@ -1272,8 +1485,17 @@ function App() {
         <textarea
           ref={focus}
           id="prompt"
+          aria-controls={suggestions.length ? "slash-list" : undefined}
+          aria-autocomplete="list"
+          aria-activedescendant={
+            suggestions.length ? "slash-" + highlighted : undefined
+          }
           value={draft.body}
-          onChange={(e) => write({ ...draft, body: e.target.value })}
+          onChange={(e) => {
+            const body = e.target.value;
+            setSlashIndex(body.startsWith("/") ? 0 : null);
+            write((v) => ({ ...v, body }));
+          }}
           rows={id ? 2 : 3}
           placeholder={
             draft.tool === "browser"
@@ -1290,33 +1512,18 @@ function App() {
             const files = Array.from(e.clipboardData.files);
             if (files.length) {
               e.preventDefault();
-              void attachFiles(files).catch((error) => info(String(error)));
+              void attachFiles(files);
             }
           }}
-          onKeyDown={(e) => {
-            if (
-              e.key === "Enter" &&
-              !e.shiftKey &&
-              !e.nativeEvent.isComposing &&
-              e.keyCode !== 229
-            ) {
-              e.preventDefault();
-              const command = e.currentTarget
-                .closest(".composer")
-                ?.querySelector<HTMLButtonElement>(".slash button:only-child");
-              if (command) return command.click();
-              void send();
-            }
-          }}
+          onKeyDown={promptKeyDown}
+          onBlur={() => setSlashIndex(null)}
         />
         <div className="composeTools">
           <ComposerAdd
             key={id || "new:" + folder}
             project={activeFolder?.kind === "project"}
             browserAvailable={!!activeFolder?.root}
-            attach={(files) =>
-              void attachFiles(files).catch((error) => info(String(error)))
-            }
+            attach={attachFiles}
             library={() => go(3)}
             select={selectTool}
             workflow={workflow}
@@ -1398,10 +1605,12 @@ function App() {
           )}
           <button
             id="send"
-            title={busy ? "停止生成" : "发送 · Enter"}
+            title={
+              busy ? "停止生成" : reading ? "正在读取附件…" : "发送 · Enter"
+            }
             disabled={
               sending ||
-              (!busy && savingApproval) ||
+              (!busy && (savingApproval || reading > 0)) ||
               pendingSelectionKeys.includes(selectionKey)
             }
             className="send"
@@ -1416,14 +1625,20 @@ function App() {
     </div>
   );
   return (
-    <div className={"shell " + (fold ? "fold" : "")}>
+    <BrowserShell
+      folded={fold}
+      openLink={(url) => {
+        if (activeLayer === document.body) chatSummary.dismissReview();
+        browser.open(url);
+      }}
+    >
       {!fold && (
         <aside className="side">
           <div className="brand">
             <img src={logo} />
             LeysenaAI
             <div className="grow" />
-            <button title="收起侧栏" onClick={() => toggle(true)}>
+            <button title="收起侧栏" onClick={toggleSidebar}>
               <PanelLeft />
             </button>
           </div>
@@ -1431,7 +1646,7 @@ function App() {
             <SquarePen />
             新建对话
             <div className="grow" />
-            <kbd>{navigator.platform.includes("Mac") ? "⌘" : "Ctrl+"}N</kbd>
+            <kbd>{mod}N</kbd>
           </button>
           <nav>
             {nav.map(([label, Icon], i) => (
@@ -1448,7 +1663,6 @@ function App() {
           <div className="finder">
             <Search />
             <input
-              ref={find}
               placeholder="搜索项目、分组和会话"
               value={q}
               onChange={(e) => {
@@ -1456,11 +1670,18 @@ function App() {
               }}
             />
             {q ? (
-              <button onClick={() => search("")}>
+              <button title="清空搜索" onClick={() => search("")}>
                 <X />
               </button>
             ) : (
-              <kbd>{navigator.platform.includes("Mac") ? "⌘ K" : "Ctrl+K"}</kbd>
+              <button
+                className="openCommands"
+                title="搜索与命令"
+                aria-label="搜索与命令"
+                onClick={() => show("commands")}
+              >
+                <kbd>{mod}K</kbd>
+              </button>
             )}
           </div>
           <div className="sidelist">
@@ -1541,7 +1762,7 @@ function App() {
             </div>
             {!rows.length && (
               <small className="hint">
-                {q ? "没有匹配的会话" : "暂无会话"}
+                {searching ? "加载中…" : q ? "没有匹配的会话" : "暂无会话"}
               </small>
             )}
             {rows.map((c) => (
@@ -1597,11 +1818,14 @@ function App() {
         <div className="top">
           {fold && (
             <>
-              <button title="展开侧栏" onClick={() => toggle(false)}>
+              <button title="展开侧栏" onClick={toggleSidebar}>
                 <PanelLeft />
               </button>
               <button onClick={() => home()} title="新建对话">
                 <SquarePen />
+              </button>
+              <button title="搜索与命令" onClick={() => show("commands")}>
+                <Search />
               </button>
             </>
           )}
@@ -1617,6 +1841,19 @@ function App() {
           )}
           <strong>{page ? nav[page][0] : chat?.title || "工作台"}</strong>
           <div className="grow" />
+          {!browser.visible && (
+            <button
+              title={browser.hidden ? "恢复浏览器" : "打开浏览器"}
+              className={browser.hidden ? "resumeBrowser" : ""}
+              onClick={() => {
+                if (!browser.hidden) return focusBrowser();
+                chatSummary.dismissReview();
+                browser.restore();
+              }}
+            >
+              <Globe />
+            </button>
+          )}
           {page === 0 && activeFolder?.kind === "project" && (
             <button
               className="chatHeaderAction"
@@ -1715,10 +1952,77 @@ function App() {
         )}
       </main>
       {page === 0 && chatSummary.panel}
-      {pop === "settings" ||
-      pop === "preferences" ||
-      pop === "usage" ||
-      pop === "control" ? (
+      {browser.pane}
+      {pop === "commands" ? (
+        <CommandMenu
+          current={page === 0 ? id : ""}
+          folders={meta.folders}
+          openChat={open}
+          startChat={home}
+          close={close}
+          commands={[
+            {
+              label: "新建对话",
+              keywords: "新建会话 new chat",
+              icon: SquarePen,
+              shortcut: mod + "N",
+              run: () => home(),
+            },
+            {
+              label: browser.visible
+                ? "聚焦网页地址"
+                : browser.hidden
+                  ? "恢复浏览器"
+                  : "打开浏览器",
+              keywords: "浏览器 网址 网页 地址栏 browser url",
+              icon: Globe,
+              shortcut: mod + "L",
+              run: focusBrowser,
+            },
+            {
+              label: "新建浏览器标签页",
+              keywords: "新建网页 tab browser",
+              icon: Plus,
+              shortcut: mod + "T",
+              run: () => {
+                chatSummary.dismissReview();
+                browser.newTab();
+              },
+            },
+            {
+              label: "设置",
+              keywords: "偏好设置 settings preferences",
+              icon: SettingsIcon,
+              shortcut: mod + ",",
+              run: () => show("preferences"),
+            },
+            {
+              label: fold ? "展开侧栏" : "收起侧栏",
+              keywords: "侧边栏 sidebar",
+              icon: PanelLeft,
+              shortcut: mod + "B",
+              run: toggleSidebar,
+            },
+            {
+              label: "模型连接",
+              keywords: "模型设置 models connections",
+              icon: Plug,
+              run: () => show("settings"),
+            },
+            ...nav.map(([label, icon], i) => ({
+              label,
+              icon,
+              run: () => {
+                browser.shrink();
+                go(i);
+              },
+            })),
+          ]}
+        />
+      ) : pop === "settings" ||
+        pop === "preferences" ||
+        pop === "usage" ||
+        pop === "control" ? (
         <AppSettings
           key={pop}
           {...shared}
@@ -1793,6 +2097,13 @@ function App() {
           <ChatEdit
             {...shared}
             chat={pop.chat}
+            onModelSaved={() => {
+              setSelections((previous) => {
+                const next = { ...previous };
+                delete next[JSON.stringify([pop.chat.id, pop.chat.profile])];
+                return next;
+              });
+            }}
             removed={() => {
               if (id === pop.chat.id) home();
             }}
@@ -1858,7 +2169,7 @@ function App() {
         </Modal>
       )}
       <FeedbackToast message={toast} onDismiss={() => notice("")} />
-    </div>
+    </BrowserShell>
   );
 }
 createRoot(document.getElementById("root")!).render(

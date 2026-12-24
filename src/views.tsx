@@ -77,6 +77,9 @@ import {
 } from "./core";
 import Markdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { WebLink } from "./web-links";
+import { remarkWebLinks } from "./web-url";
+import { remarkReplyLabels } from "./reply-markdown";
 import "./chat-markdown.css";
 
 function ChatCodeBlock({
@@ -178,30 +181,11 @@ export const Message = memo(function Message({
   return (
     <div className="md">
       <Markdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkReplyLabels, remarkWebLinks]}
         components={{
           ...(chat && chatBlocks),
           img: ({ alt }) => <span>{alt || "图片"}</span>,
-          a: ({ children, href }) => (
-            <button
-              className="url textlink"
-              title={href}
-              onClick={async () => {
-                if (
-                  href &&
-                  /^https?:\/\//i.test(href) &&
-                  (await confirm("在系统浏览器中打开以下链接？\n" + href, {
-                    title: "打开链接",
-                    confirmLabel: "在浏览器打开",
-                  }))
-                )
-                  await api("openLink", { url: href });
-              }}
-            >
-              {children}
-              {href && href !== children ? " (" + href + ")" : ""}
-            </button>
-          ),
+          a: WebLink,
         }}
       >
         {body}
@@ -210,31 +194,60 @@ export const Message = memo(function Message({
   );
 });
 export function useRows<T>(op: string, params: object, tick: number) {
-  const [rows, setRows] = useState<T[]>([]),
-    [offset, setOffset] = useState(0),
-    [more, setMore] = useState(false);
   const p = JSON.stringify(params);
+  const key = op + ":" + p;
+  const [page, setPage] = useState<{
+    key: string;
+    tick: number;
+    rows: T[];
+    more: boolean;
+    error?: string;
+  }>();
+  const [requested, setRequested] = useState(0);
+  const current = page?.key === key ? page : undefined;
+  const offset = current?.tick === tick ? requested : 0;
   useEffect(() => {
-    setOffset(0);
-  }, [op, p, tick]);
+    setRequested(0);
+  }, [key, tick]);
   useEffect(() => {
     let live = true;
+    const args = JSON.parse(p);
     const timer = setTimeout(
-      () =>
-        api<T[]>(op, { ...JSON.parse(p), offset }).then((r) => {
-          if (live) {
-            setRows((prev) => (offset ? [...prev.slice(0, offset), ...r] : r));
-            setMore(r.length === 50);
-          }
-        }),
-      JSON.parse(p).q ? 180 : 0,
+      async () => {
+        try {
+          const result = await api<T[]>(op, { ...args, offset });
+          if (!live) return;
+          setPage((prev) => ({
+            key,
+            tick,
+            rows:
+              offset && prev?.key === key
+                ? [...prev.rows.slice(0, offset), ...result]
+                : result,
+            more: result.length === 50,
+          }));
+        } catch (error) {
+          if (!live) return;
+          setPage({ key, tick, rows: [], more: false, error: String(error) });
+          throw error;
+        }
+      },
+      args.q ? 150 : 0,
     );
     return () => {
       live = false;
       clearTimeout(timer);
     };
-  }, [op, p, tick, offset]);
-  return { rows, more, load: () => setOffset((n) => n + 50) };
+  }, [op, key, p, tick, offset]);
+  // Never offer stale results for a different query, even during debounce.
+  const rows = current?.rows ?? [];
+  return {
+    rows,
+    more: current?.more && current.tick === tick && rows.length > offset,
+    load: () => setRequested(rows.length),
+    loading: !current || current.tick !== tick,
+    error: current?.error,
+  };
 }
 export type Shared = {
   meta: Meta;
@@ -1030,7 +1043,8 @@ export function ChatEdit({
   refresh,
   close,
   removed,
-}: Shared & { chat: Chat; removed: () => void }) {
+  onModelSaved,
+}: Shared & { chat: Chat; removed: () => void; onModelSaved?: () => void }) {
   const [fixed, model] = useState(chat.fixedModel || "");
   const [name, set] = useState(chat.title),
     [folder, move] = useState(chat.folder || ""),
@@ -1040,22 +1054,26 @@ export function ChatEdit({
       <form
         onSubmit={async (e) => {
           e.preventDefault();
-          if (fixed !== (chat.fixedModel || ""))
-            await api(fixed.trim() ? "setSelection" : "clearSelection", {
-              id: chat.id,
-              profile: chat.profile,
-              model: fixed.trim(),
-            });
-          await api("rename", { id: chat.id, name });
-          await api("move", {
-            id: chat.id,
-            folder,
-            secondary:
-              meta.folders.find((f) => f.id === folder)?.kind === "project"
-                ? secondary
-                : "",
-          });
-          refresh();
+          const modelChanged = fixed.trim() !== (chat.fixedModel || "");
+          const moved =
+            folder !== (chat.folder || "") ||
+            secondary !== (chat.secondary || "");
+          const changes = {
+            ...(name !== chat.title && { name }),
+            ...(modelChanged && { profile: chat.profile, model: fixed.trim() }),
+            ...(moved && {
+              folder,
+              secondary:
+                meta.folders.find((f) => f.id === folder)?.kind === "project"
+                  ? secondary
+                  : "",
+            }),
+          };
+          if (Object.keys(changes).length) {
+            await api("editChat", { id: chat.id, ...changes });
+            if (modelChanged) onModelSaved?.();
+            refresh();
+          }
           close();
         }}
       >

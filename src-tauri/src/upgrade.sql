@@ -8,6 +8,11 @@ CREATE TABLE IF NOT EXISTS run_info(
  run INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
  legacy_id TEXT UNIQUE, state TEXT, elapsed INTEGER
 );
+-- Startup holds the workspace lock. An attempt with no reply, failure or
+-- recorded outcome was interrupted before a message could be attached.
+UPDATE runs SET error='上次运行在生成回复前中断'
+ WHERE mid IS NULL AND error IS NULL
+ AND NOT EXISTS(SELECT 1 FROM run_info WHERE run=runs.id);
 CREATE TABLE IF NOT EXISTS job_context(
  job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
  project TEXT NOT NULL DEFAULT '', locked INTEGER NOT NULL DEFAULT 0, options TEXT
@@ -107,6 +112,10 @@ CREATE TABLE IF NOT EXISTS agent_steps(
 );
 CREATE TABLE IF NOT EXISTS agent_tasks(
  mid INTEGER PRIMARY KEY REFERENCES agent_runs(mid) ON DELETE CASCADE,task TEXT NOT NULL
+);
+-- An explicit switch to ordinary chat terminates automatic project follow-ups.
+CREATE TABLE IF NOT EXISTS chat_only(
+ mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
 );
 UPDATE agent_steps SET state='interrupted' WHERE state IN ('waiting','approved','running');
 CREATE TRIGGER IF NOT EXISTS protect_agent_root BEFORE UPDATE OF root ON projects

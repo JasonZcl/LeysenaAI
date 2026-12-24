@@ -59,6 +59,7 @@ type SummaryProps = {
   paused: boolean;
   onAddSource: () => void;
   onPreview: (preview: Preview) => void;
+  onOpenReview?: () => void;
 };
 
 const sections = [
@@ -141,6 +142,7 @@ export function useChatSummary(props: SummaryProps) {
     trigger.current?.focus({ preventScroll: true });
   };
   return {
+    dismissReview: () => select(undefined),
     button: (
       <div ref={anchor} className="chatSummaryAnchor">
         <button
@@ -167,6 +169,7 @@ export function useChatSummary(props: SummaryProps) {
           selected={selected}
           close={close}
           choose={(scope, path) => {
+            props.onOpenReview?.();
             setPopup(undefined);
             select({ key, scope, path });
           }}

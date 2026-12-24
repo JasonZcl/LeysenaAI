@@ -279,6 +279,15 @@ nav button svg {
 .finder button {
   padding: 2px;
 }
+.finder button.openCommands {
+  border: 1px solid var(--line);
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+.top button.resumeBrowser {
+  color: var(--accent);
+  background: var(--active);
+}
 .sidelist {
   flex: 1;
   overflow-y: auto;
@@ -501,6 +510,16 @@ main {
 .attached {
   flex-wrap: wrap;
   margin-bottom: 9px;
+}
+.readingFiles {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 9px;
+  font-size: 12px;
+  color: var(--accent);
+  background: var(--shade);
 }
 .attached button,
 .chip {
@@ -1071,8 +1090,7 @@ input[type="checkbox"] {
   .side {
     width: 218px;
   }
-  .composeTools button span,
-  .finder kbd {
+  .composeTools button span {
     display: none;
   }
   .model {
@@ -1306,6 +1324,10 @@ input[type="checkbox"] {
 .slash button {
   padding: 6px 9px;
   color: var(--muted);
+}
+.slash button[aria-selected="true"] {
+  background: var(--active);
+  color: var(--accent);
 }
 .gridScroll {
   overflow: auto;

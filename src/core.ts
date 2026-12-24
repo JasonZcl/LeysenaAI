@@ -105,6 +105,8 @@ export type Doc = {
 export type Attachment = { id?: string; name: string; text: string };
 export type Picture = { name: string; mediaType: string; data: string };
 export type Msg = {
+  projectMode?: string;
+  resumeKind?: "chat" | "inspection" | "project";
   reviewId?: string;
   id: number;
   user: number;

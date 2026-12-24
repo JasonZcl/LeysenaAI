@@ -722,7 +722,20 @@ fn needs_approval(
 }
 
 fn trim_context(context: &mut Vec<V>, task: &mut usize, limit: usize, max_items: usize) {
-    let sizes: Vec<_> = context.iter().map(|v| v.to_string().len()).collect();
+    // This budget is for text, not the base64 transport encoding of images.
+    // Count the fields sent as text without serializing a screenshot per step.
+    let sizes: Vec<_> = context
+        .iter()
+        .map(|message| {
+            let attachments = message["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|file| text(file, "name").len() + text(file, "text").len() + 16)
+                .sum::<usize>();
+            text(message, "body").len() + attachments + 16
+        })
+        .collect();
     let mut size = sizes.iter().sum::<usize>();
     let mut removed = 0;
     // Remove prior turns up to a user boundary. Never split a tool request
@@ -794,7 +807,11 @@ async fn approve(
         decision: send,
         review: review.cloned(),
     };
-    ws.agents.0.lock().map_err(err)?.insert((mid, step), pending);
+    ws.agents
+        .0
+        .lock()
+        .map_err(err)?
+        .insert((mid, step), pending);
     // Register the in-memory details before notifying the frontend. Remove
     // them on every exit path, including cancellation and database errors.
     let result = match set_step(app, ws, mid, step, "waiting", &V::Null) {
@@ -816,16 +833,41 @@ fn claims_missing_access(message: &str) -> bool {
     static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"(?ix)
-            (?:我|(?:当前|本次|本轮|这个)(?:会话|环境|对话|工作区|模式))
+            (?:我|本轮|本次|(?:当前|本次|本轮|这个)(?:会话|环境|对话|工作区|模式))
             (?:当前|现在|目前|仍然|仍)?
             (?:
-                (?:是|为|处于|只有|仅有|仅具备|仅支持)?只读(?:分析能力|权限|模式|状态|能力|访问|[，。,.]|$)
+                (?:是|为|处于|只有|仅有|仅具备|仅支持)?只读(?:分析能力|权限|模式|状态|能力|访问|检查[，。][^\n]{0,64}需要(?:进入|切换到)可编辑模式|[，。,.]|$)
                 |(?:没有|无|不具备|未获得|缺少|未提供)(?:可用的|直接|项目|本地)?
                 (?:文件编辑|文件写入|编辑文件|写入文件|修改文件|修改项目文件|写入|终端执行|终端|执行命令|命令执行|运行命令)
                 (?:的)?(?:能力|权限|工具|接口)
             )
             |(?:this|the\s+current)\s+(?:session|workspace|environment)\s+is\s+read[-\s]only
             |I\s+(?:only\s+have\s+read[-\s]only\s+access|(?:have\s+no|lack|do\s+not\s+have|don't\s+have)\s+(?:write|terminal|shell|file[-\s]editing)\s+(?:tools?|permissions?|access))",
+        )
+        .unwrap()
+    });
+    CLAIM.is_match(message)
+}
+
+// A screenshot may prompt the model to assume this is a text-only chat.
+// Never second-guess an actual tool result, or offer source access in a
+// browser-only task. A truthful statement about missing write access in
+// inspect mode is unrelated to whether the project can be read.
+fn missed_project_access(mode: &str, steps: i64, message: &str) -> bool {
+    if mode == "browser" || steps != 0 {
+        return false;
+    }
+    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)
+            (?:我|(?:当前|本次|本轮|这个)(?:会话|环境|对话|工作区)(?:中|里)?)
+            (?:当前|现在|目前|仍然|仍)?
+            (?:(?:只|仅)(?:能)?看到[^。！？\n]{0,32}[，,]\s*)?
+            (?:没有|无法|不能|未能|不具备|未提供|缺少|无权|看不到|访问不到)
+            (?:可|直接|实际|访问|读取|查看|获取|调用|使用|到|的|该|当前|这个|本机|本地|你|您)*
+            (?:项目文件|(?:(?:项目|仓库)的?)?(?:源代码|源码|源文件|代码库)|文件(?:操作|读取|访问)工具)
+            |我(?:现在|目前)?(?:只|仅)(?:能)?看到[^。！？\n]{0,24}截图[，。][^。！？\n]{0,18}(?:上传|提供|接入)(?:项目)?(?:源码|源代码|项目文件)
+            |I\s+(?:cannot|can't|don't\s+have|have\s+no)\s+(?:read|access|see|open|inspect|access\s+to|direct\s+access\s+to)\s+(?:(?:your|the|this|local|project)\s+)*(?:source\s+code|project\s+files|codebase|repository)\b",
         )
         .unwrap()
     });
@@ -845,7 +887,7 @@ fn remind_access(context: &mut Vec<V>, raw: &str, reminded: &mut bool) -> bool {
         "上次答复称缺少项目操作权限，过长内容已省略。"
     };
     context.push(json!({"user":false,"body":excerpt}));
-    context.push(json!({"user":true,"body":"LeysenaAI 执行记录：本轮尚未请求修改或运行命令，没有权限被拒绝。请依据本轮开发者协议核对可用的 JSON 操作。仅按用户原始要求继续，若需要编辑或验证，请通过协议请求。若只需分析、预览、无需改动或存在具体阻碍，请直接 finish 如实说明，不要为证明能力而执行操作。"}));
+    context.push(json!({"user":true,"body":"LeysenaAI 执行记录：项目目录已绑定。本轮尚未请求修改或运行命令，没有权限被拒绝。若需要核对源码，请按本轮开发者协议输出 list_files 或 search 的 JSON 操作，再用 read_file 查看相关文件。不要仅因用户附了截图就要求重新上传项目。仅按用户原始要求和本轮允许的操作继续，遵守审批限制。若只需分析、预览、无需改动或存在具体阻碍，请直接 finish 如实说明，不要为证明能力而执行操作。"}));
     true
 }
 
@@ -870,7 +912,7 @@ pub async fn run(
     );
     let mut files = WorkspaceTools::new(&config.root)?;
     // Browser state belongs exclusively to this run. Dropping the task also
-    // closes its window and invalidates all cached page and element handles.
+    // closes all its windows and invalidates cached page and element handles.
     let mut browser = crate::browser::Browser::default();
     let mut calls = Calls::default();
     let mut invalid = 0;
@@ -926,17 +968,22 @@ pub async fn run(
             };
             let (title, action) = match step {
                 Step::Finish(message) => {
-                    if config.mode == "apply"
+                    let missed_project = missed_project_access(&config.mode, seq, &message);
+                    let missed_execution = config.mode == "apply"
                         && config.approval == "fullAccess"
                         && successful_reads_only
                         && !denied
                         && claims_missing_access(&message)
-                        && pref(&connect(&ws.path)?, "approval")? == "fullAccess"
-                    {
+                        && pref(&connect(&ws.path)?, "approval")? == "fullAccess";
+                    if missed_project || missed_execution {
                         if remind_access(&mut context, &raw, &mut reminded) {
                             continue;
                         }
-                        total.body = "本轮允许编辑项目和运行命令，但模型没有发起这些请求，也没有收到权限拒绝。本轮未修改项目文件，未运行测试。".into();
+                        total.body = if missed_project {
+                            "项目目录已绑定，但模型没有请求查看项目文件。本轮未核对源码、修改文件或运行测试。"
+                        } else {
+                            "本轮允许编辑项目和运行命令，但模型没有发起这些请求，也没有收到权限拒绝。本轮未修改项目文件，未运行测试。"
+                        }.into();
                         return Ok(());
                     }
                     total.body = message;
@@ -1113,14 +1160,21 @@ pub async fn run(
                         // information or sensitive element labels. The model
                         // receives the approved observation in this run only;
                         // SQLite and the activity panel receive a small receipt.
-                        let receipt = (tool == "browser" && action["op"] == "snapshot")
-                            .then(|| json!({
+                        let receipt = match (tool, text(&action, "op")) {
+                            ("browser", "tabs") => Some(json!({
+                                "ok": value["ok"], "activeTabId": value["activeTabId"],
+                                "count": value["tabs"].as_array().map_or(0, Vec::len)
+                            })),
+                            ("browser", "snapshot") => Some(json!({
                                 "ok":value["ok"],
+                                "tabId":value["tabId"],
                                 "origin":value["origin"],
                                 "elementCount":value["elements"].as_array().map_or(0, Vec::len),
                                 "textChars":text(&value, "text").chars().count(),
                                 "truncated":value["truncated"]
-                            }));
+                            })),
+                            _ => None,
+                        };
                         set_step(
                             app,
                             ws,
@@ -1187,6 +1241,7 @@ mod tests {
     #[test]
     fn only_explicit_capability_claims_trigger_access_review() {
         for reply in [
+            "本轮为只读检查，已完成定位，尚未修改文件或运行测试。需要进入可编辑模式后才能落实修复。",
             "但当前会话只有只读分析能力，实际完成代码修改和回归测试需要具备项目文件编辑及终端执行能力的工作区。",
             "我目前没有文件编辑工具。",
             "当前环境没有终端执行权限。",
@@ -1208,6 +1263,33 @@ mod tests {
     }
 
     #[test]
+    fn a_project_can_read_sources_even_when_the_task_includes_a_screenshot() {
+        for reply in [
+            "**当前执行状态：**本轮对话中我只能看到你提供的截图，没有可访问的项目源码和文件操作工具，因此还没有实际修改项目。",
+            "当前会话没有文件操作工具。",
+            "我目前无法读取当前项目的源码。",
+            "我只能看到截图，请上传项目文件。",
+            "I don't have access to your project files.",
+        ] {
+            for mode in ["inspect", "preview", "apply"] {
+                assert!(missed_project_access(mode, 0, reply), "{reply}");
+                assert!(!missed_project_access(mode, 1, reply), "{reply}");
+            }
+            assert!(!missed_project_access("browser", 0, reply), "{reply}");
+        }
+        for reply in [
+            "我没有修改项目源码。",
+            "当前会话只有只读权限。",
+            "我没有文件编辑工具。",
+            "上传项目文件后，页面将显示项目名称。",
+            "用户没有访问项目文件的权限时应禁用编辑按钮。",
+            "I have not changed the source code.",
+        ] {
+            assert!(!missed_project_access("inspect", 0, reply), "{reply}");
+        }
+    }
+
+    #[test]
     fn access_reminder_is_sent_only_once_per_task() {
         let mut context = vec![json!({"user":true,"body":"继续"})];
         let mut reminded = false;
@@ -1217,6 +1299,7 @@ mod tests {
         assert!(text(&context[1], "body").len() < 4096);
         assert_eq!(context[2]["user"], true);
         assert!(text(&context[2], "body").contains("只需分析"));
+        assert!(text(&context[2], "body").contains("list_files"));
         assert!(!remind_access(&mut context, "", &mut reminded));
         assert_eq!(context.len(), 3);
     }
@@ -1354,6 +1437,40 @@ mod tests {
             }
             assert!(!needs_approval(&config, &current, "read_file", &[], true));
         }
+    }
+
+    #[test]
+    fn screenshot_bytes_do_not_evict_prior_turns_or_tool_results() {
+        let db = project(Path::new("root"));
+        db.execute(
+            "UPDATE messages SET images=? WHERE id=1",
+            [r#"[{"data":"previous"}]"#],
+        )
+        .unwrap();
+        let latest = json!({
+            "user": true, "body": "见截图，继续排查",
+            "images": [{"mediaType":"image/png", "data":"X".repeat(300_000)}],
+        });
+        let mut rows = history(&db, "c", "p", latest).unwrap();
+        let mut task = rows.len() - 1;
+        trim_context(&mut rows, &mut task, 120_000, 12);
+        assert_eq!(task, 2);
+        assert!(rows[0].get("images").is_none());
+        for tool in ["list_files", "read_file"] {
+            rows.push(json!({"user":false, "body":tool}));
+            rows.push(json!({"user":true, "body":"结果"}));
+        }
+        trim_context(&mut rows, &mut task, 220_000, usize::MAX);
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows[3]["body"], "list_files");
+        assert_eq!(text(&rows[task]["images"][0], "data").len(), 300_000);
+
+        // Large *text* attachments should still count towards the budget.
+        rows[task]["files"] = json!([{"name":"log.txt","text":"A".repeat(230_000)}]);
+        trim_context(&mut rows, &mut task, 220_000, usize::MAX);
+        assert_eq!(task, 0);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1]["body"], "read_file");
     }
 
     #[test]

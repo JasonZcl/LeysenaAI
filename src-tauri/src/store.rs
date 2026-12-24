@@ -162,6 +162,48 @@ fn resume(db: &Connection, key: &str) -> Result<usize> {
     )
     .map_err(err)
 }
+fn set_chat_selection(db: &Connection, a: &V) -> Result<usize> {
+    let selection = crate::model::selection(a)?;
+    db.execute(
+        "INSERT INTO chat_options SELECT id,?1 FROM chats WHERE id=?2 AND profile=?3
+         ON CONFLICT(chat) DO UPDATE SET options=excluded.options",
+        params![selection.to_string(), text(a, "id"), text(a, "profile")],
+    )
+    .map_err(err)
+}
+
+fn move_chat(tx: &rusqlite::Transaction<'_>, a: &V) -> Result<()> {
+    let key = text(a, "id");
+    let folder = text(a, "folder");
+    let secondary = text(a, "secondary");
+    let moved = tx
+        .execute(
+            "UPDATE chats SET folder=?1 WHERE id=?2 AND (?1='' OR EXISTS(SELECT 1 FROM folders WHERE id=?1))",
+            params![folder, key],
+        )
+        .map_err(err)?;
+    if moved != 1 {
+        return Err("会话或目标项目、分组已不存在，请刷新后重试".into());
+    }
+    if secondary.is_empty() {
+        tx.execute("DELETE FROM groups WHERE chat=?", [key])
+            .map_err(err)?;
+    } else {
+        let joined = tx
+            .execute(
+                "INSERT INTO groups(chat,folder) SELECT ?1,id FROM folders WHERE id=?2 AND kind='group'
+                 AND EXISTS(SELECT 1 FROM folders WHERE id=?3 AND kind='project')
+                 ON CONFLICT(chat) DO UPDATE SET folder=excluded.folder",
+                params![key, secondary, folder],
+            )
+            .map_err(err)?;
+        if joined != 1 {
+            return Err("目标项目或附加分组无效，请重新选择".into());
+        }
+    }
+    Ok(())
+}
+
 const CHAT_FIELDS: &str = "c.*,json_extract(o.options,'$.model') fixedModel,
     json_extract(o.options,'$.reasoningEffort') reasoningEffort,
     json_extract(o.options,'$.serviceTier') serviceTier,
@@ -368,6 +410,19 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
    return list(db,"SELECT * FROM (SELECT id,user,body,created,model,state,notice,workflow,coalesce((SELECT m.favorite FROM message_scope s JOIN messages m ON m.id=s.source WHERE s.mid=messages.id AND s.kind='delivery'),favorite) favorite,input,output,elapsed,
     (SELECT source FROM message_scope WHERE mid=messages.id AND kind='delivery') source,
     (SELECT receipt FROM code_reviews WHERE mid=messages.id) reviewId,
+    (SELECT a.mode FROM agent_runs a JOIN chats c ON c.id=messages.chat AND c.folder=a.project
+       JOIN projects p ON p.id=c.folder AND p.root=a.root AND p.root<>'' WHERE a.mid=messages.id) projectMode,
+    (SELECT CASE
+       WHEN x.tool='' AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=x.mid)
+          AND NOT EXISTS(SELECT 1 FROM chat_only WHERE mid=x.mid) THEN 'chat'
+       WHEN x.tool='agent' AND a.approval='fullAccess' AND a.mode IN ('apply','inspect')
+          AND a.project=c.folder AND a.root=p.root AND NOT EXISTS(
+            SELECT 1 FROM agent_steps WHERE mid=x.mid AND state='denied')
+         THEN CASE WHEN a.mode='inspect' AND t.task=(SELECT body FROM messages WHERE id=x.mid-1)
+              THEN 'inspection' ELSE 'project' END END
+      FROM extras x JOIN chats c ON c.id=messages.chat AND c.profile=x.profile
+      JOIN projects p ON p.id=c.folder AND p.root<>'' LEFT JOIN agent_runs a ON a.mid=x.mid
+      LEFT JOIN agent_tasks t ON t.mid=x.mid WHERE x.mid=messages.id AND messages.user=0) resumeKind,
     (SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)) AS filenames, json_array_length(images) AS pictures,(SELECT tool FROM extras WHERE mid=messages.id) tool
     FROM messages WHERE chat=? AND id<? AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=messages.id) ORDER BY id DESC LIMIT 40) ORDER BY id",params![key,before])
   }
@@ -398,22 +453,26 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     {extra} ORDER BY {order},id DESC LIMIT 50 OFFSET ?3"),params![term,key,offset,a["trash"]==true,text(a,"kind"),text(a,"category"),text(a,"project"),a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX),text(a,"model"),text(a,"chat"),a["paused"].to_string(),a["unfiled"]==true])
   }
   "usage"=>return list(db,"SELECT model,count(*) AS calls,count(input) AS metered,sum(input) AS input,sum(output) AS output FROM messages WHERE user=0 AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=messages.id AND kind IN ('file','delivery')) AND created>=? GROUP BY model ORDER BY calls DESC",[a["since"].as_i64().unwrap_or(0)]),
-  "setSelection"=>{
-    let selection=crate::model::selection(a)?;
-    changed=db.execute("INSERT INTO chat_options SELECT id,?1 FROM chats WHERE id=?2 AND profile=?3 ON CONFLICT(chat) DO UPDATE SET options=excluded.options",params![selection.to_string(),key,text(a,"profile")]).map_err(err)?;
-  }
+  "setSelection"=>changed=set_chat_selection(db,a)?,
   "clearSelection"=>changed=db.execute("DELETE FROM chat_options WHERE chat=?",[key]).map_err(err)?,
   "pin"=>changed=db.execute("UPDATE chats SET pinned=1-pinned WHERE id=?",[key]).map_err(err)?,
   "rename"=>changed=db.execute("UPDATE chats SET title=? WHERE id=?",params![name(a)?,key]).map_err(err)?,
-  "move"=>{
-   let folder=text(a,"folder");
+  "editChat"|"move"=>{
    let tx=db.transaction().map_err(err)?;
-   tx.execute("DELETE FROM groups WHERE chat=?",[key]).map_err(err)?;
-   if !text(a,"secondary").is_empty() && text(a,"secondary")!=folder {
-     tx.execute("INSERT INTO groups SELECT ?1,id FROM folders WHERE id=?2 AND kind='group'",params![key,text(a,"secondary")]).map_err(err)?;
+   if op=="editChat"{
+     if a.get("name").is_some() && tx.execute("UPDATE chats SET title=? WHERE id=?",params![name(a)?,key]).map_err(err)?!=1 {
+       return Err("会话不存在，请刷新后重试".into())
+     }
+     if let Some(model)=a.get("model"){
+       let updated=if model==""{
+         tx.execute("DELETE FROM chat_options WHERE chat=?1 AND EXISTS(SELECT 1 FROM chats WHERE id=?1 AND profile=?2)",params![key,text(a,"profile")]).map_err(err)?
+       }else{set_chat_selection(&tx,a)?};
+       if updated!=1{return Err("会话或连接已变化，请刷新后重试".into())}
+     }
    }
-   changed=tx.execute("UPDATE chats SET folder=?1 WHERE id=?2 AND (?1='' OR EXISTS(SELECT 1 FROM folders WHERE id=?1))",params![folder,key]).map_err(err)?;
+   if op=="move" || a.get("folder").is_some(){move_chat(&tx,a)?;}
    tx.commit().map_err(err)?;
+   return Ok(V::Null)
   }
   "folder"=>{
    let kind=if text(a,"kind")=="project"{"project"}else{"group"};
@@ -565,6 +624,124 @@ pub fn save_pref(db: &Connection, key: &str, value: &V) -> Result<()> {
     )
     .map_err(err)?;
     Ok(())
+}
+
+#[test]
+fn moving_a_chat_keeps_both_memberships_on_invalid_destinations() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO folders(id,kind) VALUES ('p','project'),('p2','project'),('g','group'),('g2','group');
+         INSERT INTO chats(id,folder) VALUES ('c','p');
+         INSERT INTO groups(chat,folder) VALUES ('c','g');",
+    )
+    .unwrap();
+    let membership = json!({"op":"membership","id":"c"});
+    for (folder, secondary) in [
+        ("missing", "g2"),
+        ("p2", "missing"),
+        ("p2", "p"),
+        ("g2", "g"),
+    ] {
+        assert!(query(
+            &mut db,
+            &json!({"op":"move","id":"c","folder":folder,"secondary":secondary})
+        )
+        .is_err());
+        assert_eq!(
+            query(&mut db, &membership).unwrap(),
+            json!([{"folder":"p","secondary":"g"}])
+        );
+    }
+    query(
+        &mut db,
+        &json!({"op":"move","id":"c","folder":"p2","secondary":"g2"}),
+    )
+    .unwrap();
+    assert_eq!(
+        query(&mut db, &membership).unwrap(),
+        json!([{"folder":"p2","secondary":"g2"}])
+    );
+    query(&mut db, &json!({"op":"move","id":"c","folder":""})).unwrap();
+    assert_eq!(
+        query(&mut db, &membership).unwrap(),
+        json!([{"folder":"","secondary":""}])
+    );
+}
+
+#[test]
+fn editing_a_running_chat_rolls_back_title_and_model_when_move_is_blocked() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO folders(id,kind) VALUES ('p','project'),('g','group');
+         INSERT INTO projects(id,root) VALUES ('p','root');
+         INSERT INTO chats(id,title,folder,profile) VALUES ('c','原会话','p','profile');
+         INSERT INTO groups(chat,folder) VALUES ('c','g');
+         INSERT INTO messages(id,chat,user,state) VALUES (1,'c',0,'running');
+         INSERT INTO agent_runs VALUES (1,'p','root','apply','ask');",
+    )
+    .unwrap();
+    query(
+        &mut db,
+        &json!({"op":"setSelection","id":"c","profile":"profile","model":"old","reasoningEffort":"high"}),
+    )
+    .unwrap();
+    let read = json!({"op":"chat","id":"c"});
+    let original = query(&mut db, &read).unwrap();
+    let edit = json!({"op":"editChat","id":"c","name":"修改","model":"new","profile":"profile","folder":""});
+    assert!(query(&mut db, &edit)
+        .unwrap_err()
+        .contains("项目任务正在运行"));
+    assert_eq!(query(&mut db, &read).unwrap(), original);
+
+    db.execute("UPDATE messages SET state='done' WHERE id=1", [])
+        .unwrap();
+    query(&mut db, &edit).unwrap();
+    let updated = query(&mut db, &read).unwrap();
+    assert_eq!(updated[0]["title"], "修改");
+    assert_eq!(updated[0]["fixedModel"], "new");
+    assert_eq!(updated[0]["folder"], "");
+    assert!(updated[0]["secondary"].is_null());
+}
+
+#[test]
+fn editing_only_the_title_preserves_selection_and_skips_folder_writes() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO chats(id,title,folder,profile) VALUES ('c','旧标题','','profile');
+         CREATE TRIGGER reject_move BEFORE UPDATE OF folder ON chats
+         BEGIN SELECT RAISE(ABORT,'unexpected move'); END;",
+    )
+    .unwrap();
+    query(
+        &mut db,
+        &json!({"op":"setSelection","id":"c","profile":"profile","model":"old","reasoningEffort":"high"}),
+    )
+    .unwrap();
+    query(&mut db, &json!({"op":"editChat","id":"c","name":"新标题"})).unwrap();
+    let read = json!({"op":"chat","id":"c"});
+    let renamed = query(&mut db, &read).unwrap();
+    assert_eq!(renamed[0]["title"], "新标题");
+    assert_eq!(renamed[0]["fixedModel"], "old");
+    assert_eq!(renamed[0]["reasoningEffort"], "high");
+    for model in ["", "new"] {
+        assert!(query(
+            &mut db,
+            &json!({"op":"editChat","id":"c","name":"不应保存","profile":"stale","model":model})
+        )
+        .is_err());
+        assert_eq!(query(&mut db, &read).unwrap(), renamed);
+    }
+    query(
+        &mut db,
+        &json!({"op":"editChat","id":"c","profile":"profile","model":""}),
+    )
+    .unwrap();
+    assert!(query(&mut db, &read).unwrap()[0]["fixedModel"].is_null());
 }
 
 #[test]

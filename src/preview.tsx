@@ -3,6 +3,7 @@ import { useState, useEffect, useRef } from "react";
 import { api, slideText, copy, type Task } from "./core";
 import { readSheets, sheets as workbook } from "./sheets";
 import { Message } from "./views";
+import { PlainLinks } from "./web-links";
 import { Media } from "./tools";
 type Sheet = { name: string; cells: string[][] };
 function Grid({ sheets }: { sheets: Sheet[] }) {
@@ -279,7 +280,9 @@ export function ResultPreview({
       ) : ext === "xlsx" || ext === "csv" ? (
         <Grid sheets={workbook(body)} />
       ) : ext === "txt" ? (
-        <pre>{body}</pre>
+        <pre>
+          <PlainLinks body={body} />
+        </pre>
       ) : (
         <div className={ext === "pdf" || ext === "docx" ? "paper" : ""}>
           <Message body={body} />

@@ -8,6 +8,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { CircleHelp, TriangleAlert, X } from "lucide-react";
+import { workspaceShortcut } from "./workspace-shortcuts";
 import "./dialogs.css";
 
 type Layer = {
@@ -18,6 +19,9 @@ type Layer = {
 const layers: Layer[] = [];
 const layerListeners = new Set<() => void>();
 const currentFeedbackTarget = () => layers.at(-1)?.element ?? document.body;
+export function useActiveLayer() {
+  return useSyncExternalStore(subscribeLayers, currentFeedbackTarget);
+}
 function subscribeLayers(listener: () => void) {
   layerListeners.add(listener);
   return () => {
@@ -77,7 +81,7 @@ export function FeedbackToast({
   message: string;
   onDismiss: () => void;
 }) {
-  const target = useSyncExternalStore(subscribeLayers, currentFeedbackTarget);
+  const target = useActiveLayer();
   return message
     ? createPortal(
         <div
@@ -138,11 +142,18 @@ export function Modal({
     focusLayer(layer);
     syncLayers();
     const keydown = (event: KeyboardEvent) => {
-      if (layers.at(-1) !== layer) return;
+      if (layers.at(-1) !== layer || event.isComposing || event.keyCode === 229)
+        return;
       if (event.key === "Escape") {
+        // An editor with an uncommitted draft handles Escape first.
+        if (
+          event.target instanceof Element &&
+          event.target.matches("[data-escape-editing]")
+        )
+          return;
         event.preventDefault();
         event.stopImmediatePropagation();
-        if (!event.isComposing) onClose.current();
+        onClose.current();
       } else if (event.key === "Tab") {
         const items = [
           ...layer.element.querySelectorAll<HTMLElement>(controls),
@@ -161,10 +172,7 @@ export function Modal({
           event.preventDefault();
           (event.shiftKey ? last : first)?.focus();
         }
-      } else if (
-        (event.ctrlKey || event.metaKey) &&
-        ["n", "k", "b"].includes(event.key.toLowerCase())
-      ) {
+      } else if (workspaceShortcut(event)) {
         // Global chat shortcuts must not move the underlying workspace during a decision.
         event.preventDefault();
         event.stopPropagation();

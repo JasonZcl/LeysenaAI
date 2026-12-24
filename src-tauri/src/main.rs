@@ -5,6 +5,7 @@ mod agent;
 mod agent_protocol;
 mod appearance;
 mod browser;
+mod browser_pane;
 mod capabilities;
 mod chat_summary;
 #[cfg(test)]
@@ -30,6 +31,8 @@ mod summary_git;
 mod usage_status;
 mod website;
 mod workspace_tools;
+#[cfg(target_os = "macos")]
+mod workspace_menu;
 use serde_json::{json, Value as V};
 use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
 use store::{connect, err, text, Result};
@@ -53,8 +56,9 @@ struct Workspace {
     _lock: std::fs::File,
 }
 #[tauri::command]
-async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V> {
-    if window.label() != "main" {
+async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
+    // The browser shares the OS window. Only the local UI may call workspace commands.
+    if webview.label() != "main" {
         return Err("此窗口无权访问工作区".into());
     }
     if text(&a, "op") == "startupStatus" {
@@ -62,12 +66,12 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
     }
     if text(&a, "op") == "appearance" {
         let dark = a["dark"].as_bool().ok_or("无效的外观设置")?;
-        appearance::apply(&window, dark).await?;
+        appearance::apply(&webview, dark).await?;
         return Ok(V::Null);
     }
     if app.try_state::<Workspace>().is_none() {
         if text(&a, "op") == "closeStartup" {
-            window.close().map_err(err)?;
+            webview.window().close().map_err(err)?;
             return Ok(V::Null);
         }
         return Err("工作区尚未就绪，请切回已启动的 LeysenaAI。".into());
@@ -75,6 +79,12 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
     #[cfg(feature = "smoke")]
     {
         let op = text(&a, "op");
+        if op == "testExternalUrl" {
+            return Ok(json!(*browser_pane::EXTERNAL_URL.lock().map_err(err)?));
+        }
+        if op == "testBrowserBounds" {
+            return browser_pane::test_bounds(&webview);
+        }
         if op == "testReadCounts" {
             return Ok(json!(*READ_COUNTS.lock().map_err(err)?));
         }
@@ -126,6 +136,11 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
     }
     if text(&a, "op") == "website" {
         return website::handle(&app, &a).await;
+    }
+    if matches!(text(&a, "op"), "browserPane" | "openExternalLink") {
+        return tauri::async_runtime::spawn_blocking(move || browser_pane::handle(&webview, &a))
+            .await
+            .map_err(err)?;
     }
     if matches!(
         text(&a, "op"),
@@ -251,11 +266,6 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
                 let root=folder.into_path().map_err(err)?;
                 if repair{import::repair(&mut db,&root)}else{import::workspace(&mut db,&root)}
             }
-            "openLink"=>{
-             let url=reqwest::Url::parse(text(&a,"url")).map_err(err)?;
-             if !matches!(url.scheme(),"http"|"https")||url.password().is_some()||!url.username().is_empty()||url.host().is_none(){return Err("仅可打开普通网页链接".into())}
-             open::that_detached(url.as_str()).map_err(err)?;Ok(V::Null)
-            }
             "openDocument"=>{
               use base64::{engine::general_purpose::STANDARD,Engine};
               let ext=text(&a,"ext");
@@ -332,6 +342,8 @@ fn main() {
             }
         })
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            workspace_menu::install(app.handle())?;
             #[cfg(not(feature = "smoke"))]
             let root = app.path().app_data_dir()?;
             #[cfg(feature = "smoke")]

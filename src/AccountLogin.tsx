@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, LogIn, Trash2, ExternalLink, UserRound } from "lucide-react";
+import { Check, LogIn, Trash2, BookOpen, UserRound } from "lucide-react";
 import { api, type Profile } from "./core";
 import { agentInfo, loginNames, type Access, type Provider } from "./providers";
+import { WebLink } from "./web-links";
 
 type Props = {
   provider: Provider;
@@ -140,13 +141,10 @@ export function AccountLogin({
           <small>
             仅支持文字和文字资料。当前账号、历史记录和工具权限由本机客户端管理，请先检查客户端的自动授权设置。切换账号后请重新核对。
           </small>
-          <button
-            className="textlink"
-            onClick={() => api("openLink", { url: agent.docs })}
-          >
-            <ExternalLink />
+          <WebLink href={agent.docs}>
+            <BookOpen aria-hidden="true" />
             安装与登录说明
-          </button>
+          </WebLink>
         </div>
       )}
       {gateway && !profile && (

@@ -1,3 +1,5 @@
+import { checkInterruptedTask, checkProjectImages, checkWorkspace } from "./smoke-workspace";
+import { checkAgentTabs } from "./smoke-agent-tabs";
 import { api, type Meta, type Msg, type Chat, readFile } from "./core";
 import type { CodeMode } from "./actions";
 import type { ApprovalMode } from "./approval";
@@ -12,12 +14,13 @@ export async function run() {
       point,
       milestones,
       frontendMs: Math.round(performance.now()),
+      window: [innerWidth, innerHeight],
       rendered: document.querySelectorAll("article").length,
       overflow: document.body.scrollWidth > innerWidth,
     });
-  const wait = async (check: () => boolean, msg: string) => {
+  const wait = async (check: () => boolean | Promise<boolean>, msg: string) => {
     for (let i = 0; i < 160; i++) {
-      if (check()) {
+      if (await check()) {
         milestones.push(msg);
         return;
       }
@@ -233,6 +236,39 @@ export async function run() {
       !button("使用 API 密钥连接");
     await wait(() => cleanChat() && !!button("模型连接"), "home");
     await report("home");
+    if (previewMode === "agent-tabs") {
+      await checkAgentTabs({ wait, button, set });
+      await report("ok");
+      return;
+    }
+    if (
+      previewMode === "project-continue" ||
+      previewMode === "project-manual"
+    ) {
+      await checkInterruptedTask(
+        { wait, button, set },
+        previewMode === "project-manual",
+      );
+      await report("ok");
+      return;
+    }
+    if (previewMode === "project-images") {
+      await checkProjectImages({ wait, button, set });
+      await report("ok");
+      return;
+    }
+    if (previewMode === "browser-links" || previewMode === "browser-pane") {
+      await checkWorkspace(previewMode, {
+        wait,
+        button,
+        set,
+        changeSelect,
+        escape,
+      });
+      previewReady = previewMode === "browser-pane";
+      await report(previewReady ? "browser-pane" : "ok");
+      return;
+    }
     await sleep(3500);
     checkComposerTargets();
     await openAdd();

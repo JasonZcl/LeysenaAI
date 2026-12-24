@@ -37,6 +37,7 @@ import {
   type ProjectProgress,
 } from "./project-progress";
 import { confirm } from "./dialogs";
+import { PlainLinks } from "./web-links";
 import "./project-run.css";
 
 type Run = {
@@ -70,13 +71,20 @@ const valueText = (value: unknown) =>
     : typeof value === "string"
       ? value
       : JSON.stringify(value, null, 2);
-function TextOutput({ value }: { value: unknown }) {
+function TextOutput({
+  value,
+  links = false,
+}: {
+  value: unknown;
+  links?: boolean;
+}) {
   const [full, setFull] = useState(false);
   const text = valueText(value);
+  const visible = full ? text : text.slice(0, 80000);
   return text ? (
     <>
       <pre className="projectRunOutput">
-        {full ? text : text.slice(0, 80000)}
+        {links ? <PlainLinks body={visible} /> : visible}
         {!full && text.length > 80000 ? "\n…还有更多内容" : ""}
       </pre>
       {text.length > 80000 && (
@@ -152,7 +160,7 @@ function CommandOutput({ value }: { value: unknown }) {
   const result = projectCommandResult(value);
   return (
     <div className="projectRunCommandResult">
-      <TextOutput value={result.text} />
+      <TextOutput value={result.text} links />
       {result.error && <p className="projectRunCommandError">{result.error}</p>}
       {result.message && <p className="projectRunHint">{result.message}</p>}
       <div className="projectRunCommandStatus">
@@ -487,6 +495,8 @@ export function ProjectRun({
   function browserPanel(step: Step) {
     const names: Record<string, string> = {
       open: "打开网页",
+      tabs: "列出标签页",
+      switch: "切换标签页",
       snapshot: "读取页面",
       click: "点击元素",
       fill: "填写内容",
@@ -494,7 +504,7 @@ export function ProjectRun({
       back: "返回上一页",
       forward: "前往下一页",
       reload: "刷新页面",
-      close: "关闭浏览器",
+      close: "关闭标签页",
     };
     const op = typeof step.input?.op === "string" ? step.input.op : "";
     const known = Object.prototype.hasOwnProperty.call(names, op);
@@ -503,13 +513,19 @@ export function ProjectRun({
       typeof step.input?.origin === "string" ? step.input.origin : "";
     const waitingForReview = active && step.state === "waiting";
     const candidate = waitingForReview ? step.browserReview : undefined;
+    const tabId =
+      typeof step.input?.tabId === "number" ? step.input.tabId : undefined;
     // Approval must use the live native plan, not the model's description
     // or the redacted history receipt. Never turn missing details into consent.
     const review =
       known &&
       candidate?.tool === "browser" &&
       candidate.op === op &&
-      (candidate.op === "close" || (origin && candidate.origin === origin))
+      (candidate.op === "tabs" ||
+        (tabId &&
+          candidate.tabId === tabId &&
+          (candidate.op === "close" ||
+            (origin && candidate.origin === origin))))
         ? candidate
         : undefined;
     const target =
@@ -518,14 +534,16 @@ export function ProjectRun({
         : undefined;
     const ready = Boolean(
       review &&
-        (review.op !== "open" || review.url) &&
-        (review.op !== "fill" || typeof review.text === "string") &&
-        (review.op !== "scroll" ||
-          review.direction === "up" ||
-          review.direction === "down") &&
-        ((review.op !== "click" && review.op !== "fill") ||
-          (target?.id && target.label && target.role &&
-            (review.op !== "fill" || target.editable))),
+      (review.op !== "open" || review.url) &&
+      (review.op !== "fill" || typeof review.text === "string") &&
+      (review.op !== "scroll" ||
+        review.direction === "up" ||
+        review.direction === "down") &&
+      ((review.op !== "click" && review.op !== "fill") ||
+        (target?.id &&
+          target.label &&
+          target.role &&
+          (review.op !== "fill" || target.editable))),
     );
     const data = (step.output ?? {}) as Record<string, unknown>;
     const hint =
@@ -536,10 +554,12 @@ export function ProjectRun({
           : op === "click"
             ? "点击可能提交表单、发布内容或改变账号状态。请在浏览器窗口核对目标，网页操作不能通过文件撤销恢复。"
             : op === "open"
-              ? "将在独立浏览器中访问此地址。网页可能发生重定向，读取页面内容需要另行批准。"
+              ? "将在新的独立窗口访问此地址。网页可能发生重定向，读取页面内容需要另行批准。"
               : op === "close"
-                ? "关闭本轮独立浏览器窗口，未保存的网页内容可能丢失。"
-                : "仅允许本次浏览器操作。读取页面内容需要另行批准。";
+                ? "仅关闭指定标签页，未保存的网页内容可能丢失。"
+                : op === "tabs"
+                  ? "将本轮标签页的编号、站点和活动状态发送给模型，不含网页正文和完整网址。"
+                  : "仅允许本次浏览器操作。读取页面内容需要另行批准。";
     return {
       ready,
       name,
@@ -547,26 +567,39 @@ export function ProjectRun({
         <div className="projectBrowserPanel" data-browser-op={op}>
           <div className="projectBrowserHeading">
             <ShieldCheck aria-hidden="true" />
-            <strong>独立浏览器 · {name}</strong>
+            <strong>
+              独立浏览器 · {name}
+              {tabId ? " #" + tabId : ""}
+            </strong>
           </div>
           {origin && (
             <div className="projectBrowserField">
-              <small>{op === "open" ? "目标站点" : "当前站点"}</small>
+              <small>
+                {op === "open" || op === "switch" ? "目标站点" : "当前站点"}
+              </small>
               <bdi dir="ltr">{origin}</bdi>
             </div>
           )}
           {ready && review?.op === "open" && (
             <div className="projectBrowserField">
               <small>完整访问地址</small>
-              <pre className="projectRunOutput" dir="ltr">{review.url}</pre>
+              <pre className="projectRunOutput" dir="ltr">
+                {review.url}
+              </pre>
             </div>
           )}
           {ready && target && (
             <div className="projectBrowserField">
-              <small>网页元素 #{target.id} · <bdi>{target.role}</bdi></small>
-              <strong><bdi>{target.label}</bdi></strong>
+              <small>
+                网页元素 #{target.id} · <bdi>{target.role}</bdi>
+              </small>
+              <strong>
+                <bdi>{target.label}</bdi>
+              </strong>
               {target.destination && (
-                <small>链接目标：<bdi dir="ltr">{target.destination}</bdi></small>
+                <small>
+                  链接目标：<bdi dir="ltr">{target.destination}</bdi>
+                </small>
               )}
             </div>
           )}
@@ -579,21 +612,26 @@ export function ProjectRun({
             </div>
           )}
           {ready && review?.op === "scroll" && (
-            <small>滚动方向：{review.direction === "up" ? "向上" : "向下"}</small>
+            <small>
+              滚动方向：{review.direction === "up" ? "向上" : "向下"}
+            </small>
           )}
-          {waitingForReview && (
-            ready ? (
+          {waitingForReview &&
+            (ready ? (
               <p className="projectRunHint">{hint}</p>
             ) : (
               <p className="projectRunCommandError" role="alert">
                 未获取到完整的浏览器审批详情，暂时无法批准。请等待刷新或拒绝本次操作。
               </p>
-            )
-          )}
+            ))}
           {step.state === "done" && op === "snapshot" && (
             <p className="projectRunHint">
-              已读取 {typeof data.textChars === "number" ? data.textChars : 0} 个字符、
-              {typeof data.elementCount === "number" ? data.elementCount : 0} 个交互元素
+              已读取 {typeof data.textChars === "number" ? data.textChars : 0}{" "}
+              个字符、
+              {typeof data.elementCount === "number"
+                ? data.elementCount
+                : 0}{" "}
+              个交互元素
               {data.truncated === true ? "（部分内容已截断）" : ""}。
               执行记录不保存网页正文。
             </p>

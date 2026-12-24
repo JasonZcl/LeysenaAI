@@ -1,5 +1,5 @@
-//! One isolated browser per project run. Planning never opens a page or runs
-//! JavaScript. The executor must obtain explicit approval for each Plan.
+//! Each project run owns its isolated browser windows. Planning never opens a
+//! page or runs JavaScript. The executor must obtain approval for every Plan.
 use crate::{
     store::{self, text, Result},
     Workspace,
@@ -8,6 +8,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value as V};
 use std::{
+    collections::BTreeMap,
     net::Ipv4Addr,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -16,12 +17,14 @@ use std::{
     time::Duration,
 };
 use tauri::{
-    webview::NewWindowResponse, AppHandle, Manager, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
+    webview::{NewWindowResponse, PermissionResponse},
+    AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 use tokio_util::sync::CancellationToken;
 
 const PREFIX: &str = "agent-browser-";
+const TAB_LIMIT: usize = 8;
+const UNKNOWN_TAB: &str = "浏览器标签页不存在或已关闭，请通过 tabs 查看当前标签页";
 const STALE: &str = "网页或目标元素已变化，请重新读取页面后再操作";
 const CLOSED: &str = "浏览器窗口已关闭，请重新打开网页";
 const BAD_URL: &str = "只允许普通 HTTPS 网站，或明确指定端口的本机开发预览地址";
@@ -92,7 +95,12 @@ pub(crate) fn fields(object: &Map<String, V>) -> Result<&'static [&'static str]>
             checked_url(string("url"))?;
             Ok(&["op", "url"])
         }
-        "snapshot" | "back" | "forward" | "reload" | "close" => Ok(&["op"]),
+        "snapshot" | "back" | "forward" | "reload" | "tabs" => Ok(&["op"]),
+        "close" if !object.contains_key("tabId") => Ok(&["op"]),
+        "switch" | "close" => {
+            tab_id(object)?;
+            Ok(&["op", "tabId"])
+        }
         "scroll" => {
             if !matches!(string("direction"), "up" | "down") {
                 return Err("浏览器滚动方向必须为 up 或 down".into());
@@ -117,31 +125,82 @@ pub(crate) fn fields(object: &Map<String, V>) -> Result<&'static [&'static str]>
     }
 }
 
+fn tab_id(object: &Map<String, V>) -> Result<u32> {
+    object
+        .get("tabId")
+        .and_then(V::as_u64)
+        .and_then(|id| u32::try_from(id).ok())
+        .filter(|&id| id > 0)
+        .ok_or_else(|| "请提供浏览器返回的正整数 tabId".into())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Stamp {
+    window: String,
     url: Url,
     revision: u64,
+}
+
+pub(crate) enum BrowserProxy {
+    System,
+    #[cfg(windows)]
+    Direct,
+    #[cfg(windows)]
+    Custom(Url),
+}
+
+// Both interactive and agent webviews must respect the saved connection
+// policy. Never fall back to a direct connection or expose proxy credentials.
+pub(crate) fn browser_proxy(app: &AppHandle) -> Result<BrowserProxy> {
+    let db = store::connect(&app.state::<Workspace>().path)?;
+    let proxy = store::pref(&db, "proxy")?;
+    let unsupported = "浏览器不支持当前代理配置，请检查网络设置";
+    match text(&proxy, "mode") {
+        "" | "system" => Ok(BrowserProxy::System),
+        #[cfg(windows)]
+        "direct" => Ok(BrowserProxy::Direct),
+        #[cfg(windows)]
+        "custom" => {
+            let u = Url::parse(text(&proxy, "url")).map_err(|_| unsupported)?;
+            if !text(&proxy, "user").is_empty()
+                || proxy["saved"] == true
+                || !matches!(u.scheme(), "http" | "socks5")
+                || !u.username().is_empty()
+                || u.password().is_some()
+                || u.host_str().is_none()
+                || u.query().is_some()
+                || u.fragment().is_some()
+                || !matches!(u.path(), "" | "/")
+            {
+                return Err(unsupported.into());
+            }
+            Ok(BrowserProxy::Custom(u))
+        }
+        _ => Err(unsupported.into()),
+    }
 }
 
 struct Tab {
     window: WebviewWindow,
     scope: Scope,
     revision: Arc<AtomicU64>,
+    snapshot: Option<Snapshot>,
     // WebView2 must not reuse the main window's user data directory.
     #[cfg(windows)]
     _profile: tempfile::TempDir,
 }
 
 impl Tab {
-    fn create(app: &AppHandle, url: Url) -> Result<Self> {
+    fn create(app: &AppHandle, id: u32, url: Url) -> Result<Self> {
         let allowed = scope(&url).ok_or(BAD_URL)?;
         let navigation_scope = allowed.clone();
         let revision = Arc::new(AtomicU64::new(0));
         let navigation_revision = revision.clone();
         let label = format!("{PREFIX}{}", uuid::Uuid::new_v4().simple());
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
-            .title("LeysenaAI 浏览器 · 网页操作需在主窗口确认")
+        let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
+            .title(format!(
+                "LeysenaAI 浏览器 · 标签页 {id} · 网页操作需在主窗口确认"
+            ))
             .inner_size(1150., 810.)
             .min_inner_size(480., 360.)
             .incognito(true)
@@ -154,6 +213,7 @@ impl Tab {
                 true
             })
             .on_new_window(|_, _| NewWindowResponse::Deny)
+            .on_permission_request(|_, _| PermissionResponse::Deny)
             .on_download(|_, _| false);
         #[cfg(windows)]
         let profile = tempfile::Builder::new()
@@ -161,62 +221,32 @@ impl Tab {
             .tempdir()
             .map_err(|_| "无法创建隔离浏览器目录")?;
         #[cfg(windows)]
-        {
-            builder = builder.data_directory(profile.path().to_path_buf());
-        }
-        // Respect the saved connection policy. Never silently fall back to a
-        // direct connection or pass proxy credentials to a remote page.
-        let db = store::connect(&app.state::<Workspace>().path)?;
-        let proxy = store::pref(&db, "proxy")?;
-        let unsupported = "浏览器不支持当前代理配置，请检查网络设置";
-        match text(&proxy, "mode") {
-            "" | "system" => {}
-            "direct" => {
-                #[cfg(windows)]
-                {
-                    builder = builder.additional_browser_args(
-                        "--no-proxy-server --disable-features=msWebOOUI,msPdfOOUI",
-                    );
-                }
-                #[cfg(not(windows))]
-                return Err(unsupported.into());
-            }
-            "custom" => {
-                let u = Url::parse(text(&proxy, "url")).map_err(|_| unsupported)?;
-                if !text(&proxy, "user").is_empty()
-                    || proxy["saved"] == true
-                    || !matches!(u.scheme(), "http" | "socks5")
-                    || !u.username().is_empty()
-                    || u.password().is_some()
-                    || u.host_str().is_none()
-                    || u.query().is_some()
-                    || u.fragment().is_some()
-                    || !matches!(u.path(), "" | "/")
-                {
-                    return Err(unsupported.into());
-                }
-                #[cfg(windows)]
-                {
-                    builder = builder.proxy_url(u);
-                }
-                #[cfg(not(windows))]
-                return Err(unsupported.into());
-            }
-            _ => return Err(unsupported.into()),
-        }
-        drop(db);
+        let builder = builder.data_directory(profile.path().to_path_buf());
+        let builder = match browser_proxy(app)? {
+            BrowserProxy::System => builder,
+            #[cfg(windows)]
+            BrowserProxy::Direct => builder.additional_browser_args(
+                "--no-proxy-server --disable-features=msWebOOUI,msPdfOOUI",
+            ),
+            #[cfg(windows)]
+            BrowserProxy::Custom(url) => builder.proxy_url(url),
+        };
         let window = builder.build().map_err(|_| "无法启动独立浏览器窗口")?;
         Ok(Self {
             window,
             scope: allowed,
             revision,
+            snapshot: None,
             #[cfg(windows)]
             _profile: profile,
         })
     }
 
     fn live(&self) -> bool {
-        self.window.app_handle().get_webview_window(self.window.label()).is_some()
+        self.window
+            .app_handle()
+            .get_webview_window(self.window.label())
+            .is_some()
     }
 
     fn stamp(&self) -> Result<Stamp> {
@@ -230,7 +260,11 @@ impl Tab {
         {
             return Err("网页尚未就绪或正在跳转，请等待页面加载完成".into());
         }
-        Ok(Stamp { url, revision })
+        Ok(Stamp {
+            window: self.window.label().to_owned(),
+            url,
+            revision,
+        })
     }
 }
 
@@ -328,9 +362,11 @@ impl Snapshot {
 }
 
 enum Work {
-    Open(Url),
-    Close,
-    Page { stamp: Stamp, request: V },
+    Open { id: u32, url: Url },
+    Tabs,
+    Switch { id: u32, stamp: Stamp },
+    Close(u32),
+    Page { id: u32, stamp: Stamp, request: V },
 }
 
 pub(crate) struct Plan {
@@ -342,46 +378,89 @@ pub(crate) struct Plan {
 
 impl Plan {
     pub(crate) fn receipt(&self) -> V {
-        json!({"tool":"browser", "op":self.review["op"], "origin":self.review["origin"]})
+        let mut value =
+            json!({"tool":"browser", "op":self.review["op"], "origin":self.review["origin"]});
+        if let Some(id) = self.review.get("tabId") {
+            value["tabId"] = id.clone();
+        }
+        value
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Browser {
-    tab: Option<Tab>,
-    snapshot: Option<Snapshot>,
+    tabs: BTreeMap<u32, Tab>,
+    active: Option<u32>,
+    // Do not recycle IDs. Even identical URLs and navigation revisions cannot
+    // make a plan for a closed tab applicable to its replacement.
+    issued: u32,
 }
 
 impl Browser {
+    fn next_id(&self) -> Result<u32> {
+        if self.tabs.values().filter(|tab| tab.live()).count() >= TAB_LIMIT {
+            return Err(format!(
+                "最多可打开 {TAB_LIMIT} 个浏览器标签页，请先关闭不再使用的页面"
+            ));
+        }
+        self.issued
+            .checked_add(1)
+            .ok_or_else(|| "浏览器标签页编号已用尽".into())
+    }
+
     pub(crate) fn plan(&self, action: &V) -> Result<Plan> {
         let object = action.as_object().ok_or("无效的浏览器操作")?;
         let allowed = fields(object)?;
         if action["tool"] != "browser"
-            || object.keys().any(|k| k != "tool" && !allowed.contains(&k.as_str()))
+            || object
+                .keys()
+                .any(|k| k != "tool" && !allowed.contains(&k.as_str()))
         {
             return Err("浏览器操作包含不支持的字段".into());
         }
         let op = text(action, "op");
-        if op == "open" {
-            let url = checked_url(text(action, "url"))?;
+        if op == "tabs" {
             return Ok(Plan {
-                review: json!({"tool":"browser", "op":op, "url":url.as_str(), "origin":url.origin().ascii_serialization()}),
-                work: Work::Open(url),
+                review: json!({"tool":"browser","op":op}),
+                work: Work::Tabs,
             });
         }
-        let tab = self.tab.as_ref().ok_or("请先使用浏览器打开网页")?;
+        if op == "open" {
+            let id = self.next_id()?;
+            let url = checked_url(text(action, "url"))?;
+            return Ok(Plan {
+                review: json!({"tool":"browser","op":op,"tabId":id,"url":url.as_str(),"origin":url.origin().ascii_serialization()}),
+                work: Work::Open { id, url },
+            });
+        }
+        let id = if object.contains_key("tabId") {
+            tab_id(object)?
+        } else {
+            self.active.ok_or("请先打开网页或切换到仍存在的标签页")?
+        };
+        let tab = self
+            .tabs
+            .get(&id)
+            .filter(|tab| tab.live())
+            .ok_or(UNKNOWN_TAB)?;
         if op == "close" {
             return Ok(Plan {
-                review: json!({"tool":"browser", "op":op}),
-                work: Work::Close,
+                review: json!({"tool":"browser","op":op,"tabId":id}),
+                work: Work::Close(id),
             });
         }
         let stamp = tab.stamp()?;
-        let mut review = json!({"tool":"browser", "op":op, "origin":stamp.url.origin().ascii_serialization()});
+        let mut review = json!({"tool":"browser","op":op,"tabId":id,"origin":stamp.url.origin().ascii_serialization()});
+        if op == "switch" {
+            return Ok(Plan {
+                review,
+                work: Work::Switch { id, stamp },
+            });
+        }
         let mut request = json!({"op":op, "url":stamp.url.as_str()});
         match op {
             "click" | "fill" => {
-                let snapshot = self.snapshot.as_ref().ok_or(STALE)?;
+                let snapshot = tab.snapshot.as_ref().ok_or(STALE)?;
                 let id = action["id"].as_u64().ok_or(STALE)?;
                 let target = snapshot.target(&stamp, id, op == "fill")?;
                 request["target"] = json!(target);
@@ -399,18 +478,33 @@ impl Browser {
             "snapshot" | "back" | "forward" | "reload" => {}
             _ => return Err("无效的浏览器操作".into()),
         }
-        Ok(Plan { review, work: Work::Page { stamp, request } })
+        Ok(Plan {
+            review,
+            work: Work::Page { id, stamp, request },
+        })
     }
 
-    fn close(&mut self) -> Result<()> {
-        self.snapshot = None;
-        if let Some(tab) = &self.tab {
-            if tab.live() {
-                tab.window.destroy().map_err(|_| "无法关闭浏览器窗口")?;
-            }
-        }
-        self.tab = None;
-        Ok(())
+    // The user can also close a window directly. Never silently re-target a
+    // pending browser operation to a different page after a native close.
+    fn remove_closed(&mut self) {
+        self.tabs.retain(|_, tab| tab.live());
+        self.active = self.active.filter(|id| self.tabs.contains_key(id));
+    }
+
+    fn list_tabs(&self) -> V {
+        let tabs: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|(&id, tab)| {
+                // Keep paths, query strings, titles and page contents out of the list.
+                let origin = tab
+                    .stamp()
+                    .ok()
+                    .map(|s| s.url.origin().ascii_serialization());
+                json!({"tabId":id,"active":Some(id) == self.active,"origin":origin})
+            })
+            .collect();
+        json!({"ok":true,"requested":"tabs","activeTabId":self.active,"tabs":tabs})
     }
 
     pub(crate) async fn execute(
@@ -422,30 +516,54 @@ impl Browser {
         if stop.is_cancelled() {
             return Err("已停止项目任务".into());
         }
-        // Element references are single-use, even if the operation times out.
-        self.snapshot = None;
+        self.remove_closed();
         match plan.work {
-            Work::Close => {
-                self.close()?;
-                Ok(json!({"ok":true,"requested":"close"}))
-            }
-            Work::Open(url) => {
-                let origin = url.origin().ascii_serialization();
-                let next_scope = scope(&url).ok_or(BAD_URL)?;
-                if let Some(tab) = self.tab.as_ref().filter(|t| t.live() && t.scope == next_scope) {
-                    tab.window.navigate(url).map_err(|_| "网页导航失败")?;
-                    let _ = tab.window.unminimize();
-                    let _ = tab.window.set_focus();
-                } else {
-                    self.close()?;
-                    self.tab = Some(Tab::create(app, url)?);
+            Work::Tabs => Ok(self.list_tabs()),
+            Work::Close(id) => {
+                let tab = self.tabs.get(&id).ok_or(UNKNOWN_TAB)?;
+                tab.window.destroy().map_err(|_| "无法关闭浏览器窗口")?;
+                self.tabs.remove(&id);
+                if self.active == Some(id) {
+                    self.active = self.tabs.keys().next_back().copied();
                 }
+                Ok(json!({"ok":true,"requested":"close","tabId":id,"activeTabId":self.active}))
+            }
+            Work::Open { id, url } => {
+                if self.next_id()? != id {
+                    return Err(STALE.into());
+                }
+                let origin = url.origin().ascii_serialization();
+                let tab = Tab::create(app, id, url)?;
+                self.tabs.insert(id, tab);
+                self.issued = id;
+                self.active = Some(id);
                 // Navigation is asynchronous. Only a subsequent snapshot can
                 // establish that the destination loaded successfully.
-                Ok(json!({"ok":true,"requested":"open","origin":origin,"needs_snapshot":true}))
+                Ok(
+                    json!({"ok":true,"requested":"open","tabId":id,"origin":origin,"needs_snapshot":true}),
+                )
             }
-            Work::Page { stamp, request } => {
-                let tab = self.tab.as_ref().ok_or(CLOSED)?;
+            Work::Switch { id, stamp } => {
+                let tab = self.tabs.get(&id).ok_or(UNKNOWN_TAB)?;
+                if tab.stamp()? != stamp {
+                    return Err(STALE.into());
+                }
+                let _ = tab.window.unminimize();
+                tab.window.set_focus().map_err(|_| "无法切换浏览器标签页")?;
+                self.active = Some(id);
+                let needs_snapshot = tab.snapshot.as_ref().is_none_or(|s| s.stamp != stamp);
+                Ok(
+                    json!({"ok":true,"requested":"switch","tabId":id,"origin":stamp.url.origin().ascii_serialization(),"needs_snapshot":needs_snapshot}),
+                )
+            }
+            Work::Page { id, stamp, request } => {
+                if self.active != Some(id) {
+                    return Err(STALE.into());
+                }
+                let tab = self.tabs.get_mut(&id).ok_or(CLOSED)?;
+                // Element references are single-use, even on timeout. Only
+                // consume the references belonging to this exact window.
+                tab.snapshot = None;
                 if tab.stamp()? != stamp {
                     return Err(STALE.into());
                 }
@@ -455,14 +573,15 @@ impl Browser {
                     if tab.stamp()? != stamp {
                         return Err(STALE.into());
                     }
-                    let (snapshot, output) = Snapshot::parse(stamp, value)?;
-                    self.snapshot = Some(snapshot);
+                    let (snapshot, mut output) = Snapshot::parse(stamp, value)?;
+                    tab.snapshot = Some(snapshot);
+                    output["tabId"] = json!(id);
                     return Ok(output);
                 }
                 if text(&value, "requested") != op {
                     return Err("浏览器没有确认本次操作，请重新读取网页核对结果".into());
                 }
-                Ok(json!({"ok":true,"requested":op,"needs_snapshot":true}))
+                Ok(json!({"ok":true,"requested":op,"tabId":id,"needs_snapshot":true}))
             }
         }
     }
@@ -470,7 +589,11 @@ impl Browser {
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        let _ = self.close();
+        for tab in self.tabs.values() {
+            if tab.live() {
+                let _ = tab.window.destroy();
+            }
+        }
     }
 }
 
@@ -531,7 +654,11 @@ mod tests {
     use super::*;
 
     fn stamp() -> Stamp {
-        Stamp { url: Url::parse("https://example.org/page").unwrap(), revision: 2 }
+        Stamp {
+            window: "agent-browser-first".into(),
+            url: Url::parse("https://example.org/page").unwrap(),
+            revision: 2,
+        }
     }
 
     fn fixture() -> V {
@@ -542,7 +669,7 @@ mod tests {
                 {"id":2,"role":"textbox","label":"搜索","editable":true,"destination":""}
             ],
             "truncated":false,"viewport":{"width":1280,"height":720},
-            "denied":true,"command":"untrusted","applied":true
+            "denied":true,"command":"untrusted","applied":true,"tabId":999
         })
     }
 
@@ -588,10 +715,74 @@ mod tests {
     }
 
     #[test]
+    fn tabs_are_addressed_by_positive_host_ids_only() {
+        for op in ["switch", "close"] {
+            let action = json!({"op":op, "tabId":42});
+            assert_eq!(
+                fields(action.as_object().unwrap()).unwrap(),
+                &["op", "tabId"]
+            );
+            for invalid in [
+                json!(0),
+                json!(-1),
+                json!(0.5),
+                json!("2"),
+                V::Null,
+                json!(1u64 << 32),
+            ] {
+                let request = json!({"op":op, "tabId":invalid});
+                assert!(fields(request.as_object().unwrap()).is_err());
+            }
+        }
+        assert!(fields(json!({"op":"switch"}).as_object().unwrap()).is_err());
+        assert!(fields(json!({"op":"close"}).as_object().unwrap()).is_ok());
+        let browser = Browser::default();
+        for op in ["open", "tabs", "snapshot", "click", "switch", "close"] {
+            let mut request = json!({"tool":"browser","op":op,"tabId":1});
+            if op == "open" {
+                request["url"] = json!("https://example.org");
+            }
+            // IDs cannot be chosen by open, and neither switch nor close
+            // may select a page belonging to a different run.
+            assert!(browser.plan(&request).is_err());
+        }
+    }
+
+    #[test]
+    fn browser_tab_plans_do_not_reuse_closed_ids_or_reveal_urls() {
+        let mut browser = Browser::default();
+        browser.issued = 8;
+        let open =
+            json!({"tool":"browser","op":"open","url":"https://example.org/private?secret=1"});
+        for _ in 0..2 {
+            let plan = browser.plan(&open).unwrap();
+            assert_eq!(
+                plan.receipt(),
+                json!({
+                    "tool":"browser","op":"open","origin":"https://example.org","tabId":9
+                })
+            );
+        }
+        // Planning an open does not create a page or consume an ID.
+        let list = browser
+            .plan(&json!({"tool":"browser","op":"tabs"}))
+            .unwrap();
+        assert!(matches!(list.work, Work::Tabs));
+        assert_eq!(
+            browser.list_tabs(),
+            json!({
+                "ok":true,"requested":"tabs","activeTabId":null,"tabs":[]
+            })
+        );
+        browser.issued = u32::MAX;
+        assert!(browser.plan(&open).is_err());
+    }
+
+    #[test]
     fn snapshots_do_not_forward_injected_fields_or_reuse_stale_targets() {
         let (snapshot, output) = Snapshot::parse(stamp(), fixture()).unwrap();
         assert_eq!(output["untrusted"], true);
-        for key in ["denied", "command", "applied", "page"] {
+        for key in ["denied", "command", "applied", "page", "tabId"] {
             assert!(output.get(key).is_none());
         }
         assert!(snapshot.target(&stamp(), 1, false).is_ok());
@@ -600,6 +791,9 @@ mod tests {
         let mut changed = stamp();
         changed.revision += 1;
         assert!(snapshot.target(&changed, 2, true).is_err());
+        let mut other_tab = stamp();
+        other_tab.window = "agent-browser-second".into();
+        assert!(snapshot.target(&other_tab, 2, true).is_err());
         let mut duplicate = fixture();
         duplicate["elements"][1]["id"] = json!(1);
         assert!(Snapshot::parse(stamp(), duplicate).is_err());

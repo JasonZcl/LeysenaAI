@@ -15,7 +15,9 @@ export type BrowserTarget = {
 
 // Only present while the native executor is waiting for a user decision.
 // Never cache review details in the saved step history or disclosure state.
-export type BrowserReview = { tool: "browser" } & (
+export type BrowserReview = { tool: "browser"; tabId?: number } & (
+  | { op: "tabs" }
+  | { op: "switch"; origin: string }
   | { op: "open"; origin: string; url: string }
   | { op: "snapshot" | "back" | "forward" | "reload"; origin: string }
   | { op: "click"; origin: string; target: BrowserTarget }

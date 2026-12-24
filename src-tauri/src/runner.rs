@@ -498,7 +498,18 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
         }
     }
     if let Some(config) = &agent_config {
-        crate::agent::register(&tx, mid, config, &request_body)?;
+        // Keep the original task stable across repeated short continuations.
+        // Each new instruction is already stored in its own user message.
+        let original = text(a, "previousRequest");
+        crate::agent::register(
+            &tx,
+            mid,
+            config,
+            if original.is_empty() { body } else { original },
+        )?;
+    } else if a["codeAgent"] == false && tool.is_empty() {
+        tx.execute("INSERT INTO chat_only(mid) VALUES(?)", [mid])
+            .map_err(err)?;
     }
     if bound {
         tx.execute("INSERT INTO message_scope(mid,kind) VALUES(?,'run')", [mid])
@@ -718,11 +729,7 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
         } else {
             deltas
                 .drive(controlled(stop, paused, request), |chunk| {
-                    let _ = app.emit_to(
-                        "main",
-                        "delta",
-                        json!({"id":key,"mid":mid,"chunk":chunk}),
-                    );
+                    let _ = app.emit_to("main", "delta", json!({"id":key,"mid":mid,"chunk":chunk}));
                 })
                 .await
         };
@@ -821,6 +828,46 @@ fn scheduled_network_allowed(permission: &str, sensitive: bool) -> bool {
         _ => false,
     }
 }
+
+// Advancing a schedule and recording the attempt must survive a restart together.
+// Release the write transaction before loading documents or starting any work.
+fn claim_run(db: &mut Connection, job: &V, manual: bool, started: i64) -> Result<Option<i64>> {
+    let key = text(job, "id");
+    let at = job["at"].as_i64().unwrap_or(0);
+    if !manual && (at > started || job["enabled"] != 1) {
+        return Ok(None);
+    }
+    let tx = db.transaction().map_err(err)?;
+    if !manual {
+        let next = if job["repeat"] == "interval" {
+            interval(at, started, job["minutes"].as_i64().unwrap_or(5))
+        } else {
+            next(at, text(job, "repeat"), started)
+        };
+        let count = tx
+            .execute(
+                "UPDATE jobs SET at=?,enabled=? WHERE id=? AND at=? AND enabled=1",
+                params![next.unwrap_or(at), next.is_some(), key, at],
+            )
+            .map_err(err)?;
+        if count == 0 {
+            return Ok(None);
+        }
+    }
+    let inserted = tx
+        .execute(
+            "INSERT INTO runs(job,title,started) SELECT id,?2,?3 FROM jobs WHERE id=?1",
+            params![key, text(job, "name"), started],
+        )
+        .map_err(err)?;
+    if inserted != 1 {
+        return Err("计划不存在或无法创建运行记录".into());
+    }
+    let run = tx.last_insert_rowid();
+    tx.commit().map_err(err)?;
+    Ok(Some(run))
+}
+
 pub fn job(app: &AppHandle, db: &mut Connection, k: &str, manual: bool) -> Result<V> {
     static CLAIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _claim = CLAIM.lock().map_err(err)?;
@@ -849,32 +896,9 @@ pub fn job(app: &AppHandle, db: &mut Connection, k: &str, manual: bool) -> Resul
             Ok(V::Null)
         };
     }
-    let at = job["at"].as_i64().unwrap_or(0);
-    if !manual {
-        if at > now() || job["enabled"] != 1 {
-            return Ok(V::Null);
-        }
-        let next = if job["repeat"] == "interval" {
-            interval(at, now(), job["minutes"].as_i64().unwrap_or(5))
-        } else {
-            next(at, text(job, "repeat"), now())
-        };
-        let count = db
-            .execute(
-                "UPDATE jobs SET at=?,enabled=? WHERE id=? AND at=? AND enabled=1",
-                params![next.unwrap_or(at), next.is_some(), k, at],
-            )
-            .map_err(err)?;
-        if count == 0 {
-            return Ok(V::Null);
-        }
-    }
-    db.execute(
-        "INSERT INTO runs(job,title,started) VALUES(?,?,?)",
-        params![k, text(job, "name"), now()],
-    )
-    .map_err(err)?;
-    let run = db.last_insert_rowid();
+    let Some(run) = claim_run(db, job, manual, now())? else {
+        return Ok(V::Null);
+    };
     // Resolve the document ids from the same job snapshot as the recipient.
     let raw_docs = job["docs"].as_str().unwrap_or("[]");
     let Ok(expected) = serde_json::from_str::<Vec<String>>(raw_docs) else {
@@ -1180,6 +1204,71 @@ mod tests {
         assert!(next(t, "daily", t + 86400000 * 7).unwrap() > t + 86400000 * 7);
         assert_eq!(interval(t, t + 610000, 5), Some(t + 900000));
         assert!(next(t, "once", t).is_none())
+    }
+
+    #[test]
+    fn claiming_a_run_rolls_back_the_schedule_if_recording_fails() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::store::setup(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO jobs(id,name,at,repeat,enabled) VALUES('j','定时任务',1000,'interval',1);
+             CREATE TRIGGER reject_run BEFORE INSERT ON runs
+             BEGIN SELECT RAISE(ABORT,'cannot write run'); END;",
+        )
+        .unwrap();
+        let job = &list(&db, "SELECT * FROM jobs", []).unwrap()[0];
+        let schedule = |db: &Connection| {
+            db.query_row("SELECT at,enabled FROM jobs WHERE id='j'", [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))
+            })
+            .unwrap()
+        };
+        assert!(claim_run(&mut db, job, false, 1100).is_err());
+        assert_eq!(schedule(&db), (1000, true));
+        db.execute_batch("DROP TRIGGER reject_run").unwrap();
+        assert!(claim_run(&mut db, job, true, 1100).unwrap().is_some());
+        assert_eq!(schedule(&db), (1000, true));
+        assert!(claim_run(&mut db, job, false, 1200).unwrap().is_some());
+        assert_eq!(schedule(&db), (301000, true));
+        assert_eq!(claim_run(&mut db, job, false, 1200).unwrap(), None);
+        assert_eq!(
+            list(&db, "SELECT started FROM runs ORDER BY id", []).unwrap(),
+            json!([{"started":1100},{"started":1200}])
+        );
+    }
+
+    #[test]
+    fn startup_recovers_only_unfinished_run_claims_without_replaying_them() {
+        use crate::store::{query, setup};
+        let mut db = Connection::open_in_memory().unwrap();
+        setup(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO jobs(id,name,at,repeat,enabled) VALUES('j','单次任务',1000,'once',1);
+             INSERT INTO bindings(job) VALUES('j');
+             INSERT INTO runs(id,job,started,error) VALUES(1,'other',1,'原有错误'),(2,'other',2,NULL);
+             INSERT INTO run_info(run,state) VALUES(2,'skipped');",
+        )
+        .unwrap();
+        let job = &list(&db, "SELECT * FROM jobs", []).unwrap()[0];
+        let run = claim_run(&mut db, job, false, 1100).unwrap().unwrap();
+        let remove = json!({"op":"removeRun","id":"j","run":run,"started":1100,"mid":null});
+        assert!(query(&mut db, &remove).is_err());
+        setup(&db).unwrap();
+        setup(&db).unwrap();
+        assert_eq!(claim_run(&mut db, job, false, 1200).unwrap(), None);
+        let rows = query(&mut db, &json!({"op":"runs","id":"j"})).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["state"], "failed");
+        assert!(text(&rows[0], "detail").contains("中断"));
+        let others = query(&mut db, &json!({"op":"runs","id":"other"})).unwrap();
+        assert_eq!(others[0]["state"], "skipped");
+        assert!(others[0]["error"].is_null());
+        assert_eq!(others[1]["detail"], "原有错误");
+        query(&mut db, &remove).unwrap();
+        assert_eq!(
+            query(&mut db, &json!({"op":"runs","id":"j"})).unwrap(),
+            json!([])
+        );
     }
 }
 

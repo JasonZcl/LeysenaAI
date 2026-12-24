@@ -7,6 +7,7 @@ import {
   type CodeMode,
 } from "./actions";
 import { track } from "./activity";
+import { slashQuery } from "./composer-input";
 import { approvalMode, automaticWrite, type ApprovalMode } from "./approval";
 import { useEffect, useState, useRef } from "react";
 import { confirm } from "./dialogs";
@@ -904,50 +905,53 @@ export function Voice({
     </Modal>
   );
 }
-export function Slash({
-  body,
-  project,
-  select,
-  workflow,
-}: {
-  body: string;
-  project: boolean;
-  select: (s: string) => void;
-  workflow: (w: number) => void;
-}) {
-  if (!body.startsWith("/") || body.length > 14) return null;
-  const query = body.slice(1).trim().toLowerCase();
-  const items = [
-    ...(project
-      ? [
-          { s: toolLabels.agent, fn: () => select("agent") },
-          { s: toolLabels.browser, fn: () => select("browser") },
-        ]
-      : []),
-    ...["search", "image", "compute"].map((k) => ({
-      s: toolLabels[k],
-      fn: () => select(k),
-    })),
-    ...workflows.map((s, i) => ({ s, fn: () => workflow(i) })),
-    ...["web", "auto", "code", "voice", "quotes"].map((k) => ({
-      s: toolLabels[k],
-      fn: () => select(k),
-    })),
-    { s: "定时任务", fn: () => select("schedule") },
+export function slashItems(body: string, project: boolean) {
+  const query = slashQuery(body);
+  if (query === null) return [];
+  const tool = (value: string) => ({ label: toolLabels[value], value });
+  return [
+    ...(project ? [tool("agent"), tool("browser")] : []),
+    ...["search", "image", "compute"].map(tool),
+    ...workflows.map((label, value) => ({ label, value })),
+    ...["web", "auto", "code", "voice", "quotes"].map(tool),
+    { label: "定时任务", value: "schedule" },
   ]
     .filter(
-      (x) =>
-        x.s.toLowerCase().includes(query) ||
-        (x.s === toolLabels.browser && "browser".startsWith(query)) ||
-        (query === "ppt" && x.s === workflows[4]),
+      ({ label, value }) =>
+        label.toLowerCase().includes(query) ||
+        (value === "browser" && "browser".startsWith(query)) ||
+        (query === "ppt" && value === 4),
     )
     .slice(0, 5);
+}
+
+export function Slash({
+  items,
+  active,
+  highlight,
+  choose,
+}: {
+  items: ReturnType<typeof slashItems>;
+  active: number;
+  highlight: (index: number) => void;
+  choose: (index: number) => void;
+}) {
   if (!items.length) return null;
   return (
-    <div className="slash" role="group" aria-label="快捷指令">
-      {items.map((i) => (
-        <button key={i.s} onClick={i.fn}>
-          {i.s}
+    <div className="slash" id="slash-list" role="listbox" aria-label="快捷指令">
+      {items.map(({ label, value }, index) => (
+        <button
+          key={value}
+          id={"slash-" + index}
+          type="button"
+          role="option"
+          aria-selected={index === active}
+          tabIndex={-1}
+          onMouseDown={(e) => e.preventDefault()}
+          onMouseMove={() => highlight(index)}
+          onClick={() => choose(index)}
+        >
+          {label}
         </button>
       ))}
     </div>

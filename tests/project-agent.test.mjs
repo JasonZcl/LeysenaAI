@@ -8,10 +8,118 @@ import {
   projectCodeMode,
   resolveCodeMode,
   inheritsProjectAgent,
+  interruptedProjectTask,
   requireCodeContext,
   projectCommandResult,
   projectStepOutput,
 } from "../src/actions.ts";
+
+function interruptedHistory(original) {
+  const rows = [
+    { id: 2, user: 0, resumeKind: "project", state: "done", tool: "agent" },
+  ];
+  for (const [body, resumeKind] of [
+    [original, "chat"],
+    ["继续", "chat"],
+    ["继续", "chat"],
+    ["继续", "inspection"],
+  ]) {
+    const id = rows.at(-1).id + 1;
+    const common = { state: "done", filenames: "[]", workflow: null };
+    rows.push(
+      { ...common, id, user: 1, body, pictures: id === 3 ? 2 : 0 },
+      { ...common, id: id + 1, user: 0, resumeKind, body: "请直接修改源码" },
+    );
+  }
+  return rows;
+}
+
+test("bare continuations recover an interrupted edit across chat and an orphan inspection", () => {
+  const messages = interruptedHistory(
+    "这个问题请解决一下，图片二这里太占位置了，帮我优化一下",
+  );
+  for (const length of [3, 5, 7, 9]) {
+    for (const selection of [{}, { tool: "code", codeAgent: true }]) {
+      const draft = { body: "继续", workflow: null, ...selection };
+      const found = interruptedProjectTask(
+        draft,
+        "fullAccess",
+        messages.slice(0, length),
+      );
+      assert.equal(found?.request, messages[1]);
+      assert.equal(found.anchorId, 2);
+      assert.equal(
+        resolveCodeMode(draft.body, "fullAccess", true, found.mode),
+        "apply",
+      );
+    }
+  }
+});
+
+test("interrupted work cannot cross an unrelated turn, opt-out, or different project scope", () => {
+  const draft = { body: "继续", workflow: null };
+  const rows = interruptedHistory("修复项目代码");
+  for (const variant of [
+    { tool: "browser" },
+    { tool: "code", codeAgent: false },
+    { codeAgent: false },
+    { workflow: 1 },
+    { body: "只读分析" },
+    { images: [{}] },
+    { paths: ["src.ts"] },
+  ])
+    assert.equal(
+      interruptedProjectTask({ ...draft, ...variant }, "fullAccess", rows),
+      undefined,
+    );
+  for (const mode of ["ask", "assist", "full", undefined])
+    assert.equal(interruptedProjectTask(draft, mode, rows), undefined);
+  for (const [i, patch] of [
+    [0, { resumeKind: null }],
+    [2, { resumeKind: null }],
+    [3, { body: "检查代码，不要修改" }],
+    [4, { resumeKind: null }],
+    [5, { pictures: 1 }],
+    [6, { state: "failed" }],
+    [7, { body: "只看一下" }],
+    [8, { resumeKind: "project" }],
+  ]) {
+    const copy = structuredClone(rows);
+    Object.assign(copy[i], patch);
+    assert.equal(interruptedProjectTask(draft, "fullAccess", copy), undefined);
+  }
+  for (const request of [
+    "帮我优化这张图片",
+    "只读分析这段代码，不要改",
+    "优化代码先给我方案",
+    "优化代码的文案，只给我建议",
+    "为什么标签页被挡住了",
+    "测试一下浏览器打开本地页面",
+  ]) {
+    assert.equal(
+      interruptedProjectTask(draft, "fullAccess", interruptedHistory(request)),
+      undefined,
+      request,
+    );
+  }
+});
+
+test("manually choosing project tools on a continuation keeps real mode boundaries", () => {
+  const draft = { body: "继续", tool: "code", codeAgent: true, workflow: null };
+  assert.equal(codeRoute(draft, "fullAccess", true, "agent").inherit, true);
+  for (const mode of ["inspect", "preview", "browser", "apply"])
+    assert.equal(resolveCodeMode(draft.body, "fullAccess", true, mode), mode);
+  assert.equal(
+    codeRoute({ ...draft, paths: ["src.rs"] }, "fullAccess", true, "agent")
+      .inherit,
+    false,
+  );
+  assert.equal(
+    codeRoute({ ...draft, body: "新的项目请求" }, "fullAccess", true, "agent")
+      .inherit,
+    false,
+  );
+});
 
 test("bound full-access chat starts real project actions without a tool click", () => {
   for (const body of [
@@ -487,5 +595,94 @@ test("explicit project requests override earlier continuation scope", () => {
     ])
       assert.equal(codeContinuation(message, previous), "inspect", message);
     assert.equal(codeContinuation("先看修改差异", previous), "preview");
+  }
+});
+
+test("a screenshot-backed fix stays in a bound project across turns", () => {
+  const request = {
+    body: "这个问题你解决一下，还有就是图片二的这个太占位置了，你优化一下",
+    images: [{}, {}],
+    workflow: null,
+  };
+  for (const policy of ["ask", "assist", "fullAccess"]) {
+    assert.deepEqual(codeRoute(request, policy, true, "agent"), {
+      agent: true,
+      inherit: true,
+    });
+  }
+  assert.equal(
+    resolveCodeMode(request.body, "fullAccess", true, "apply"),
+    "apply",
+  );
+  assert.deepEqual(codeRoute(request, "fullAccess", true), {
+    agent: true,
+    inherit: false,
+  });
+  for (const body of [
+    "图二这里太占位置了，优化一下",
+    "按这张截图改一下",
+    "看看图片，地址栏被挡住了，请调整",
+    "打开两个地址只显示一个标签页，地址栏太短，请优化",
+  ]) {
+    assert.deepEqual(
+      codeRoute({ ...request, body }, "fullAccess", true, "agent"),
+      {
+        agent: true,
+        inherit: true,
+      },
+      body,
+    );
+  }
+  assert.equal(codeRoute(request, "fullAccess", false, "agent"), undefined);
+  for (const override of [
+    { codeAgent: false },
+    { tool: "image" },
+    { workflow: 0 },
+  ])
+    assert.equal(
+      codeRoute({ ...request, ...override }, "fullAccess", true, "agent"),
+      undefined,
+    );
+  assert.equal(codeRoute(request, "ask", true), undefined);
+});
+
+test("UI questions can inspect the project without authorizing writes", () => {
+  for (const body of [
+    "理论上为什么两个地址只打开了浏览器一个tab",
+    "图里的地址栏太占空间了，只分析原因，不要修改",
+  ]) {
+    for (const images of [[], [{}]]) {
+      const route = codeRoute(
+        { body, images, workflow: null },
+        "fullAccess",
+        true,
+      );
+      assert.equal(route?.agent, true, body);
+      assert.equal(resolveCodeMode(body, "fullAccess", true), "inspect", body);
+    }
+  }
+});
+
+test("image and document work do not acquire project tools from a previous turn", () => {
+  for (const body of [
+    "帮我处理这个图片",
+    "优化这张照片",
+    "只分析截图中的问题，不要修改代码",
+    "图片太占空间了，帮我压缩一下",
+    "请总结关于浏览器优化的文章",
+    "帮我优化这封邮件",
+    "翻译截图上的文案",
+    "提取图片二的内容",
+  ]) {
+    assert.equal(
+      codeRoute(
+        { body, images: [{}], workflow: null },
+        "fullAccess",
+        true,
+        "agent",
+      ),
+      undefined,
+      body,
+    );
   }
 });

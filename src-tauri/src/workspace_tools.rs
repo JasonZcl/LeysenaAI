@@ -1131,6 +1131,17 @@ pub async fn command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn project_dir() -> tempfile::TempDir {
+        // macOS TMPDIR commonly starts with the /var symlink. Use the same
+        // physical root as the project picker, keeping symlinks inside the fixture.
+        if cfg!(target_os = "macos") {
+            tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+        } else {
+            tempfile::tempdir().unwrap()
+        }
+    }
+
     fn read(tools: &mut WorkspaceTools, path: &str) {
         tools
             .query(&json!({"tool":"read_file","path":path}))
@@ -1138,7 +1149,7 @@ mod tests {
     }
     #[test]
     fn create_edit_move_delete_and_conflict_checked_undo() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         let mut tools = WorkspaceTools::new(dir.path()).unwrap();
         let create = tools
             .plan(&json!({"tool":"write_file","path":"src/demo.rs","content":"old\n"}))
@@ -1169,7 +1180,7 @@ mod tests {
     }
     #[test]
     fn writes_require_read_and_conflicts_do_not_touch_any_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         fs::write(dir.path().join("a.txt"), "a").unwrap();
         let mut tools = WorkspaceTools::new(dir.path()).unwrap();
         let action = json!({"tool":"write_file","path":"a.txt","content":"b"});
@@ -1188,7 +1199,7 @@ mod tests {
     }
     #[test]
     fn rollback_restores_prior_items_after_later_write_failure() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         let blocker = dir.path().join("readonly.txt");
         fs::write(&blocker, "file").unwrap();
         let original = fs::metadata(&blocker).unwrap().permissions();
@@ -1215,7 +1226,7 @@ mod tests {
     }
     #[test]
     fn paths_exclude_secrets_devices_and_builds_but_allow_project_configs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         let mut tools = WorkspaceTools::new(dir.path()).unwrap();
         for path in [
             "../out.txt",
@@ -1261,7 +1272,7 @@ mod tests {
     }
     #[test]
     fn settings_components_are_visible_without_exposing_configuration_or_directories() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         let root = dir.path();
         let visible = [
             "src/AppSettings.jsx",
@@ -1318,7 +1329,7 @@ mod tests {
     }
     #[test]
     fn queries_are_bounded_and_search_does_not_grant_write() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         fs::write(dir.path().join("large.txt"), "needle 中文\n".repeat(20000)).unwrap();
         let mut tools = WorkspaceTools::new(dir.path()).unwrap();
         let result = tools
@@ -1341,7 +1352,7 @@ mod tests {
 
     #[test]
     fn exact_crlf_snippets_can_be_replaced_without_changing_unread_lines() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         let file = dir.path().join("windows.txt");
         fs::write(&file, "first\r\nsecond\r\nthird\r\n").unwrap();
         let mut tools = WorkspaceTools::new(dir.path()).unwrap();
@@ -1367,7 +1378,7 @@ mod tests {
 
     #[test]
     fn lf_model_snippets_match_uniform_crlf_but_never_normalize_mixed_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         let file = dir.path().join("windows.txt");
         fs::write(&file, "first\r\nsecond\r\nthird\r\n").unwrap();
         let mut tools = WorkspaceTools::new(dir.path()).unwrap();
@@ -1404,7 +1415,7 @@ mod tests {
 
     #[test]
     fn paginated_reads_accumulate_only_returned_bytes_of_the_same_version() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         let file = dir.path().join("pages.txt");
         fs::write(&file, "one\ntwo\nthree\n").unwrap();
         let mut tools = WorkspaceTools::new(dir.path()).unwrap();
@@ -1446,7 +1457,7 @@ mod tests {
 
     #[test]
     fn clipped_long_lines_and_reads_past_eof_do_not_grant_full_overwrites() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         let body = format!("{}UNREAD\n", "x".repeat(OUTPUT_LIMIT + 20));
         fs::write(dir.path().join("long.txt"), &body).unwrap();
         let mut tools = WorkspaceTools::new(dir.path()).unwrap();
@@ -1473,7 +1484,7 @@ mod tests {
 
     #[test]
     fn deletion_after_read_is_a_conflict_but_own_deletions_can_be_recreated() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         let file = dir.path().join("existing.txt");
         fs::write(&file, "original").unwrap();
         let mut tools = WorkspaceTools::new(dir.path()).unwrap();
@@ -1498,7 +1509,7 @@ mod tests {
 
     #[test]
     fn rejects_multiple_hard_links_without_reading_external_content() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         let root = dir.path().join("project");
         fs::create_dir(&root).unwrap();
         let external = dir.path().join("synthetic.txt");
@@ -1533,7 +1544,7 @@ mod tests {
 
     #[test]
     fn applied_state_requires_all_expected_file_contents() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         let mut tools = WorkspaceTools::new(dir.path()).unwrap();
         let changes = tools
             .plan(&json!({"tool":"write_file","path":"new.txt","content":"new"}))
@@ -1587,7 +1598,7 @@ mod tests {
             let component = short.file_name()?.to_str()?.to_owned();
             component_allowed(&component, true).then_some(component)
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         let protected_file = dir.path().join("secrets.json");
         let protected_dir = dir.path().join("credentials");
         fs::write(&protected_file, "synthetic audit fixture").unwrap();
@@ -1626,8 +1637,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rejects_symlink_files_and_parent_directories() {
-        let dir = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
+        let dir = project_dir();
+        let other = project_dir();
         std::os::unix::fs::symlink(other.path(), dir.path().join("link")).unwrap();
         let mut tools = WorkspaceTools::new(dir.path()).unwrap();
         assert!(tools
@@ -1638,8 +1649,8 @@ mod tests {
     #[test]
     fn rejects_windows_junctions_for_reads_writes_and_bound_roots() {
         use std::os::windows::process::CommandExt;
-        let dir = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let dir = project_dir();
+        let outside = project_dir();
         fs::write(outside.path().join("private.txt"), "outside").unwrap();
         let junction = dir.path().join("linked");
         let result = std::process::Command::new("cmd.exe")
@@ -1675,7 +1686,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn terminal_preserves_the_last_native_failure_code() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         for (script, expected) in [
             ("cmd.exe /d /c exit 13", 13),
             ("cmd.exe /d /c exit 13\nWrite-Output 'recovered'", 0),
@@ -1694,7 +1705,7 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_streams_and_bounds_output_and_reports_exit_status() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         let mut chunks = String::new();
         let script = if cfg!(windows) {
             "[Console]::Out.Write(('x' * 70000)); exit 7"
@@ -1716,7 +1727,7 @@ mod tests {
     }
     #[tokio::test]
     async fn terminal_cancellation_and_timeout_finish_promptly() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         let stop = CancellationToken::new();
         let token = stop.clone();
         tokio::spawn(async move {
@@ -1755,7 +1766,7 @@ mod tests {
 
     #[tokio::test]
     async fn pre_cancelled_terminal_never_runs_user_script() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         let stop = CancellationToken::new();
         stop.cancel();
         let result = command(
@@ -1772,7 +1783,7 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_gate_rejects_eof_bad_marker_and_cancellation_after_spawn() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         for mode in ["eof", "wrong", "cancel"] {
             let mut child = shell_command(sentinel_script())
                 .current_dir(dir.path())
@@ -1827,7 +1838,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_the_command_future_kills_its_descendant_tree() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_dir();
         let sentinel = dir.path().join("escaped.txt");
         let root = dir.path().to_path_buf();
         let script = child_script(&sentinel);

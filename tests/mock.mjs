@@ -1,8 +1,18 @@
 import http from "node:http";
+import { mockAgentTabs } from "./mock-agent-tabs.mjs";
 const server = http.createServer((req, res) => {
   // Local-only browser fixture. No external resources, form submissions or
   // real accounts are involved. The page exposes only synthetic test data.
-  if (req.method === "GET" && req.url === "/browser-check?case=review-only") {
+  if (req.method === "GET" && req.url === "/browser-redirect") {
+    res.writeHead(302, { Location: "/browser-check?case=manual#below" });
+    return res.end();
+  }
+  if (
+    req.method === "GET" &&
+    ["/browser-check?case=review-only", "/browser-check?case=manual"].includes(
+      req.url,
+    )
+  ) {
     res.writeHead(200, {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
@@ -137,8 +147,110 @@ const server = http.createServer((req, res) => {
   req.on("data", (t) => (bytes += t));
   req.on("end", () => {
     const data = JSON.parse(bytes);
+    if (data.model === "agent-tabs") return mockAgentTabs(data, res);
     const current = data.messages?.at(-1)?.content || "";
     const all = JSON.stringify(data.messages);
+    if (data.model === "project-screens") {
+      const system = data.messages[0].content;
+      const tools = system.includes("项目操作协议");
+      const request = data.messages.findLast((m) => Array.isArray(m.content));
+      const actions = data.messages.flatMap((m) => {
+        if (m.role !== "assistant") return [];
+        try {
+          const action = JSON.parse(m.content).action;
+          return action ? [action] : [];
+        } catch {
+          return [];
+        }
+      });
+      const read = {
+        action: "read_file",
+        title: "读取测试项目",
+        path: "demo.rs",
+      };
+      const finish = (message) => ({ action: "finish", message });
+      const inspected = "已核对标签页问题";
+      let reply;
+      if (!tools) {
+        reply = request ? "**当前执行状态： **已收到图片" : "准备就绪";
+      } else if (current === "中断恢复测试") {
+        reply = finish("已有项目任务");
+      } else if (!request && system.includes("只读检查")) {
+        reply = !actions.length
+          ? read
+          : current.includes("before") && finish(inspected);
+      } else if (
+        !request &&
+        system.includes("replace_text") &&
+        data.messages.some(
+          (m) =>
+            m.role === "user" &&
+            m.content ===
+              "上一轮代码任务：这个问题你解决一下，图片二这里太占位置了，请优化一下\n本次要求：继续",
+        )
+      ) {
+        reply = [
+          read,
+          current.includes("before") &&
+            finish(
+              "本轮为只读检查，尚未修改文件。需要进入可编辑模式后才能落实修复。",
+            ),
+          current.includes("项目目录已绑定") && {
+            action: "replace_text",
+            title: "继续修改测试文件",
+            path: "demo.rs",
+            old: "before",
+            new: "resumed",
+          },
+          read,
+          current.includes("resumed") && finish("已完成中断的修改并回读验证"),
+        ][actions.length];
+      } else if (
+        data.messages.some((m) => m.content === inspected) &&
+        request?.content.filter(
+          (p) =>
+            p.type === "image_url" &&
+            p.image_url.url.startsWith("data:image/png;base64,"),
+        ).length === 2 &&
+        system.includes("replace_text")
+      ) {
+        // First simulate a model that incorrectly believes images disable tools.
+        // Then require both the prior turn and each new observation to survive.
+        reply = [
+          finish(
+            "我只能看到你提供的截图，没有可访问的项目源码和文件操作工具。",
+          ),
+          typeof current === "string" &&
+            current.includes("项目目录已绑定") &&
+            read,
+          typeof current === "string" &&
+            current.includes("before") && {
+              action: "replace_text",
+              title: "修复测试项目",
+              path: "demo.rs",
+              old: "before",
+              new: "after",
+            },
+          read,
+          typeof current === "string" &&
+            current.includes("after") &&
+            finish("两图项目修复完成"),
+        ][actions.length];
+      }
+      if (!reply) {
+        res.writeHead(400);
+        return res.end();
+      }
+      const content = tools ? JSON.stringify(reply) : reply;
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      return res.end(
+        "data: " +
+          JSON.stringify({
+            choices: [{ delta: { content }, finish_reason: "stop" }],
+          }) +
+          "\n\ndata: [DONE]\n\n",
+      );
+    }
     const directTask = "你直接帮我干完，代码这些你直接操作";
     const agentMarkers = [
       directTask,
@@ -479,6 +591,12 @@ const server = http.createServer((req, res) => {
     });
     const delta = (content) =>
       "data: " + JSON.stringify({ choices: [{ delta: { content } }] }) + "\n\n";
+    if (typeof current === "string" && current.startsWith("聊天链接验证\n")) {
+      return res.end(
+        delta("[查看网页](http://127.0.0.1:42971/browser-redirect)") +
+          "data: [DONE]\n\n",
+      );
+    }
     if (current === "长会话滚动验证") {
       res.flushHeaders();
       for (let i = 1; i <= 5; i++) {

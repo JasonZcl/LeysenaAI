@@ -49,7 +49,9 @@ article .md > :last-child,
 article .md :is(blockquote, li) > :last-child {
   margin-bottom: 0;
 }
-article .md .textlink {
+.url.textlink {
+  max-width: 100%;
+  user-select: text;
   text-underline-offset: 3px;
   text-decoration-thickness: 1px;
 }

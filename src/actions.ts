@@ -1,5 +1,5 @@
 import type { ApprovalMode } from "./approval";
-import type { Draft } from "./core";
+import type { Draft, Msg } from "./core";
 import { detect } from "./intent.ts";
 
 export type CodeMode = "inspect" | "preview" | "apply" | "browser";
@@ -35,7 +35,7 @@ function fullAccessReadOnly(text: string) {
   )
     return true;
   if (
-    /(?:不要|(?<![特区分识])别|勿|无需|不必|不用|不准|不需要|没让你|禁止|不允许|不可以|先不|暂不|不能)[^，,。；;！!\n]{0,14}(?:改|写|动|执行|操作|处理|修|解决|保存|覆盖|应用|落盘|删除|运行)|(?:只|仅)(?:需|要|想|做|进行)?\s*(?:看|查|读|分析|排查|诊断|审查|审阅|检查|解释|回答|讨论|评估)|\b(?:do not|don['’]t|never|without)\b.{0,24}\b(?:edits?|changes?|writes?|touch|apply|save|modify|fix|alter|writing|editing|modifying)\b/i.test(
+    /(?:不要|(?<![特区分识])别|勿|无需|不必|不用|不准|不需要|没让你|禁止|不允许|不可以|先不|暂不|不能)[^，,。；;！!\n]{0,14}(?:改|写|动|执行|操作|处理|修|解决|保存|覆盖|应用|落盘|删除|运行)|(?:只|仅)(?:需|要|想|做|进行)?\s*(?:看|查|读|分析|排查|诊断|审查|审阅|检查|解释|描述|识别|回答|讨论|评估)|\b(?:do not|don['’]t|never|without)\b.{0,24}\b(?:edits?|changes?|writes?|touch|apply|save|modify|fix|alter|writing|editing|modifying)\b/i.test(
       request,
     )
   )
@@ -254,7 +254,9 @@ export function codeContinuation(
     return "apply";
   // A bare continuation keeps the previous scope; a new read-only request wins.
   if (followup(text))
-    return previous === "apply" || previous === "preview" || previous === "browser"
+    return previous === "apply" ||
+      previous === "preview" ||
+      previous === "browser"
       ? previous
       : "inspect";
   return "inspect";
@@ -339,11 +341,39 @@ export function wantsCode(text: string) {
 // A bound project can receive a task without a filename or a toolbar click.
 // Keep unrelated chat (including document templates) out of the project runner.
 function featureChange(text: string) {
+  const ui =
+    /功能|按钮|菜单|输入框|侧边?栏|工具栏|界面|页面|弹出?框|图标|样式|模块|导出|导入|选项卡|下拉框|导航栏|地址栏|标签页|标签栏|浏览器|对话框|\b(?:tabs?|toolbar|sidebar|address bar)\b/i;
   return (
-    /(?:加|新增|修改|改进|优化|完善|实现|移除|删除|调整|修复|重做|改造|简化|隐藏|去掉|换掉|改下|改一下|改成|换成|重构)/.test(
+    ui.test(text) &&
+    /加(?!载)|新增|修改|改进|优化|完善|实现|移除|删除|调整|修复|重做|改造|简化|隐藏|去掉|换掉|改下|改一下|改成|换成|重构|缩小|放大|太占|遮住|挡住|挤掉|显示不全|放不下|只(?:能)?(?:打开|显示|创建)了?(?:浏览器)?\s*[一1]个|\b(?:fix|change|improve|resize)\b/i.test(
       text,
-    ) &&
-    /(?:功能|按钮|菜单|输入框|侧边?栏|工具栏|界面|页面|弹出?框|图标|样式|模块|导出|导入|选项卡|下拉框|导航栏)/.test(
+    )
+  );
+}
+
+function issueFix(text: string) {
+  return /(?:解决|处理|修复|修好|搞定|修正|改掉|修一下).{0,16}(?:问题|故障|错误|缺陷|阶段|这[些个]|上[述面])|(?:问题|故障|错误|缺陷|这[些个]|上[述面]).{0,16}(?:解决|处理|修复|修好|搞定|修正|改掉|修一下)/.test(
+    text,
+  );
+}
+
+// An image can be evidence for a project task. Detect the requested action
+// before treating "图片" + "优化" as a request to edit the picture itself.
+function projectFeedback(body: string, ongoing: boolean) {
+  const text = browserDirective(body);
+  if (
+    /项目(?:里的?|中的?|的)?(?:代码|源码|文件|实现)/.test(text) ||
+    featureChange(text) ||
+    (issueFix(text) && /问题|故障|错误|缺陷/.test(text))
+  )
+    return true;
+  if (!ongoing) return false;
+  if (/压缩|裁剪|抠图|美化|润色|翻译|改写|总结|提炼/.test(text)) return false;
+  return (
+    /(?:占(?:用)?(?:太多|空间|位置|地方)|太占|挡住|遮住|挤在一起|显示不全|看不全|点不动|还是不行|没修好|没生效|没变化|又出现了)/.test(
+      text,
+    ) ||
+    /(?:按|照|参考|根据|对照)(?:这[张个些]|第)?(?:截?图|图片|图中)[^。！？\n]{0,28}(?:改一下|改成|调整|改好|优化|修正|改进)/.test(
       text,
     )
   );
@@ -351,13 +381,11 @@ function featureChange(text: string) {
 function wantsProjectWork(text: string) {
   return (
     featureChange(text) ||
+    issueFix(text) ||
     /(?:先|请|帮我)?(?:检查|分析|排查|定位)[^。！？?\n]{0,30}(?:然后|接着|再|并且?|之后|后)\s*(?:帮我|直接)?(?:修改|修复|解决|优化|修好)|\b(?:fix|improve|add|remove|update|implement)\b.{0,36}\b(?:buttons?|features?|menus?|UI|sidebar|export|import)\b/i.test(
       text,
     ) ||
     /(?:这个|当前|本|整个)?项目(?:里|中|的|有|还|需|能|代|编|$)|(?:处理|检查|运行|构建|启动|打包|测试|完善|优化|修复|分析|改进)(?:这个|本|当前|整个)?项目|运行测试|跑(?:一下)?测试|安装依赖|测试失败|报错|闪退|没反应|不起作用|有\s*bug|\b(?:bug|broken|failing tests?|run (?:the )?tests?|build (?:the )?project)\b/i.test(
-      text,
-    ) ||
-    /(?:解决|处理|修复|修好|搞定|修正|改掉|修一下).{0,16}(?:问题|故障|错误|缺陷|阶段|这[些个]|上[述面])|(?:问题|故障|错误|缺陷|这[些个]|上[述面]).{0,16}(?:解决|处理|修复|修好|搞定|修正|改掉|修一下)/.test(
       text,
     ) ||
     /(?:直接|帮我|继续|接着|快点|赶紧|开始|抓紧|请你)(?:帮我|把它|全部|都|直接|继续|先|再|做完|快点)*(?:干完|搞定|改好|修改|改|优化|完善|修复|实现|执行|写回|处理完|操作)(?:[吧啊了下！!。，,\s]*$|.{0,16}阶段)|(?:按钮|侧栏|菜单|界面|页面).{0,12}(?:换成|改成|卡住|没用|失效|不显示)|^\s*(?:npm|pnpm|yarn|bun|cargo|dotnet|pytest|make|cmake|mvn|gradle|pip|uv)\s+(?:run\s+)?(?:test|check|build|install|add|remove|restore|publish)\b/i.test(
@@ -369,12 +397,21 @@ function wantsProjectWork(text: string) {
 type CodeDraft = Pick<
   Draft,
   "body" | "tool" | "codeAgent" | "workflow" | "paths"
-> &
-  Partial<Pick<Draft, "files" | "images">>;
+> & {
+  files?: { length: number };
+  images?: { length: number };
+};
 
-function contentRequest(draft: CodeDraft) {
+function contentRequest(draft: CodeDraft, feedback: boolean) {
   const { body } = draft;
   if (detect(body, null) !== null) return true;
+  // A document or photo can mention a product feature without requesting
+  // work on the product. Respect an explicit non-project target.
+  const imageTask =
+    /(?:处理|优化|修改|美化|裁剪|压缩)(?:一下)?(?:这|那)?[一二两三四]?[个张]?(?:图片|照片|截图)(?:本身|的画质|的清晰度|的亮度|的颜色|[，。！!\s]*$)|(?:只|仅)(?:需|要)?(?:看|分析|解释|描述|识别)(?:一下)?(?:这张)?(?:图片|截图|照片)/;
+  const writingTask =
+    /(?:优化|润色|改写|翻译|总结)[^，。！？!\n]{0,32}(?:邮件|信件|文章|文案|合同|简历)(?:本身|[，。！!\s]*$)/;
+  if (imageTask.test(body) || writingTask.test(body)) return true;
   const hasAttachment = draft.files?.length || draft.images?.length;
   const content =
     /附件|图片|照片|截图|这份文件|这份资料|邮件|信件|文案|文章|材料|会议纪要|周报|摘要|表格|合同|简历/.test(
@@ -383,7 +420,7 @@ function contentRequest(draft: CodeDraft) {
   if (!hasAttachment && !content) return false;
   // A bug screenshot or specification can still be an implementation request.
   if (
-    featureChange(body) ||
+    feedback ||
     /修复|实现|重构|运行测试|开发|(?:改动?|优化|完善|调整|修改)(?:当前|这个)?(?:项目|代码|源码|组件)/.test(
       body,
     )
@@ -397,20 +434,32 @@ function contentRequest(draft: CodeDraft) {
 // Explicit interactive browsing is different from fetching a URL as text.
 // Do not infer instructions from URL paths, fragments or query parameters.
 export function wantsProjectBrowser(text: string) {
-  const request = text.replace(/https?:\/\/[^\s，。！？；、]+/gi, " URL ").trim();
+  const request = text
+    .replace(/https?:\/\/[^\s，。！？；、]+/gi, " URL ")
+    .trim();
   if (
     !request ||
     declinesWeb(request) ||
-    /(?:不要|不用|无需|禁止|不允许|不可以|不能|别|先不|暂不)\s*(?:再|去|直接|自动)?\s*(?:使用|调用|启动|打开|通过|用|在)?\s*(?:独立|内置|项目)?浏览器|\b(?:do not|don['’]t|never|without)\s+(?:(?:use|using|open|launch)\s+)?(?:the\s+|a\s+)?browser\b/i.test(request) ||
-    /(?:如何|怎么|怎样|为什么|是否支持|能否支持|教我|介绍一下)|^(?:what|why|how|explain)\b/i.test(request)
+    /(?:不要|不用|无需|禁止|不允许|不可以|不能|别|先不|暂不)\s*(?:再|去|直接|自动)?\s*(?:使用|调用|启动|打开|通过|用|在)?\s*(?:独立|内置|项目)?浏览器|\b(?:do not|don['’]t|never|without)\s+(?:(?:use|using|open|launch)\s+)?(?:the\s+|a\s+)?browser\b/i.test(
+      request,
+    ) ||
+    /(?:如何|怎么|怎样|为什么|是否支持|能否支持|教我|介绍一下)|^(?:what|why|how|explain)\b/i.test(
+      request,
+    )
   )
     return false;
   const browser =
-    /(?:使用|调用|通过|用|在|让|启动|打开)\s*(?:独立|内置|项目|你的|这个)?浏览器|浏览器(?:中|里)?\s*(?:打开|访问|查看|检查|测试|验证|点击|输入|填写|滚动|刷新|返回|预览)|\b(?:use|using|with|via|in|open|launch)\s+(?:(?:the|a|your|built-in|integrated|project)\s+)*browser\b/i.test(request);
+    /(?:使用|调用|通过|用|在|让|启动|打开)\s*(?:独立|内置|项目|你的|这个)?浏览器|浏览器(?:中|里)?\s*(?:打开|访问|查看|检查|测试|验证|点击|输入|填写|滚动|刷新|返回|预览)|\b(?:use|using|with|via|in|open|launch)\s+(?:(?:the|a|your|built-in|integrated|project)\s+)*browser\b/i.test(
+      request,
+    );
   const localPreview =
-    /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?=[/?#\s，。！？；、]|$)/i.test(text);
+    /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?=[/?#\s，。！？；、]|$)/i.test(
+      text,
+    );
   const operation =
-    /打开|访问|查看|检查|测试|验证|预览|点击|输入|填写|滚动|刷新|返回|前进|读取页面|网页快照|\b(?:open|visit|navigate|inspect|test|verify|preview|click|fill|scroll|reload|refresh|snapshot|go back)\b/i.test(request);
+    /打开|访问|查看|检查|测试|验证|预览|点击|输入|填写|滚动|刷新|返回|前进|读取页面|网页快照|\b(?:open|visit|navigate|inspect|test|verify|preview|click|fill|scroll|reload|refresh|snapshot|go back)\b/i.test(
+      request,
+    );
   return operation && (browser || localPreview);
 }
 
@@ -427,15 +476,19 @@ export function codeRoute(
   // intent classifier. A new selection never inherits project paths or mode.
   if (tool === "browser")
     return { agent: true, inherit: false, fixedMode: "browser" };
-  if (tool === "code") return { agent: codeAgent === true, inherit: false };
-  if (
-    !bound ||
-    tool ||
-    codeAgent === false ||
-    draft.workflow != null ||
-    contentRequest(draft)
-  )
-    return;
+  if (tool === "code")
+    return {
+      agent: codeAgent === true,
+      inherit:
+        codeAgent === true &&
+        bound &&
+        lastTool === "agent" &&
+        !draft.paths?.length &&
+        followup(body),
+    };
+  if (!bound || tool || codeAgent === false || draft.workflow != null) return;
+  const feedback = projectFeedback(body, lastTool === "agent");
+  if (contentRequest(draft, feedback)) return;
   // Only an existing project-agent context or the user's full-access
   // preference can select project execution automatically. Browser actions
   // still require a separate native approval for every individual operation.
@@ -446,7 +499,10 @@ export function codeRoute(
   )
     return { agent: true, inherit: lastTool === "agent" };
   if (wantsPage(body)) return;
-  if (continuesCodeTask(lastTool, tool, codeAgent, body))
+  if (
+    continuesCodeTask(lastTool, tool, codeAgent, body) ||
+    (lastTool === "agent" && !draft.paths?.length && feedback)
+  )
     return { agent: lastTool === "agent", inherit: true };
   const code = wantsCode(body);
   if (
@@ -462,6 +518,73 @@ export function codeRoute(
     return { agent: true, inherit };
   }
   if (code) return { agent: false, inherit: false };
+}
+
+// Earlier versions sometimes routed an implementation request with screenshots
+// to ordinary chat. Walk back only over consecutive, empty continuations. The
+// first substantive user request decides the scope, never the assistant's text.
+export function interruptedProjectTask(
+  draft: CodeDraft,
+  approval: ApprovalMode | undefined,
+  messages: readonly Msg[],
+) {
+  if (
+    approval !== "fullAccess" ||
+    !followup(draft.body) ||
+    draft.workflow != null ||
+    draft.codeAgent === false ||
+    (draft.tool && !(draft.tool === "code" && draft.codeAgent)) ||
+    draft.paths?.length ||
+    draft.files?.length ||
+    draft.images?.length
+  )
+    return;
+  for (let i = messages.length - 1; i >= 2; i -= 2) {
+    const reply = messages[i];
+    const request = messages[i - 1];
+    if (
+      reply.user !== 0 ||
+      request.user !== 1 ||
+      request.id + 1 !== reply.id ||
+      reply.state !== "done" ||
+      request.state !== "done" ||
+      reply.workflow != null ||
+      request.workflow != null ||
+      (reply.resumeKind !== "chat" && reply.resumeKind !== "inspection")
+    )
+      return;
+    if (
+      /^(?:继续|继续做|接着做|continue|proceed|go ahead)[。！!\s]*$/i.test(
+        request.body.trim(),
+      )
+    ) {
+      if (request.pictures || request.filenames !== "[]") return;
+      continue;
+    }
+    const anchor = messages[i - 2];
+    if (
+      reply.resumeKind !== "chat" ||
+      anchor.state !== "done" ||
+      (anchor.resumeKind !== "project" && anchor.resumeKind !== "inspection") ||
+      !(projectFeedback(request.body, true) || wantsCode(request.body)) ||
+      !(codeMode(request.body) === "apply" || issueFix(request.body))
+    )
+      return;
+    const original = {
+      body: request.body,
+      workflow: null,
+      images: { length: request.pictures },
+      files: { length: request.filenames === "[]" ? 0 : 1 },
+    };
+    const route = codeRoute(original, approval, true, "agent");
+    if (
+      route?.agent &&
+      !wantsProjectBrowser(request.body) &&
+      resolveCodeMode(request.body, approval, true) === "apply"
+    )
+      return { anchorId: anchor.id, request, mode: "apply" as const };
+    return;
+  }
 }
 
 // Keep credential file names out of local suggestions and remote selectors.

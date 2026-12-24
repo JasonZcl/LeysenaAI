@@ -1,11 +1,12 @@
 use crate::store::{err, Result};
-use tauri::{window::Color, Theme, WebviewWindow};
+use tauri::{window::Color, Theme, Webview};
 
-pub async fn apply(window: &WebviewWindow, dark: bool) -> Result<()> {
-    let target = window.clone();
+pub async fn apply(webview: &Webview, dark: bool) -> Result<()> {
+    let view = webview.clone();
     let (done, finished) = tokio::sync::oneshot::channel();
-    window
+    webview
         .run_on_main_thread(move || {
+            let target = view.window();
             // Keep native theme changes and caption overrides in the same UI turn.
             let result = (|| -> Result<()> {
                 target
@@ -13,14 +14,9 @@ pub async fn apply(window: &WebviewWindow, dark: bool) -> Result<()> {
                     .map_err(err)?;
                 // Match --bg in style.css, including the backing surface on resize.
                 let background = if dark { [25, 26, 39] } else { [252, 251, 254] };
-                target
-                    .set_background_color(Some(Color(
-                        background[0],
-                        background[1],
-                        background[2],
-                        255,
-                    )))
-                    .map_err(err)?;
+                let color = Some(Color(background[0], background[1], background[2], 255));
+                target.set_background_color(color).map_err(err)?;
+                view.set_background_color(color).map_err(err)?;
                 #[cfg(windows)]
                 {
                     let hwnd = target.hwnd().map_err(err)?;

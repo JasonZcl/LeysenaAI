@@ -127,7 +127,7 @@ export function WebsiteUsage({ expected }: { expected: string }) {
     try {
       switch (action) {
         case "external":
-          await api("openLink", { url });
+          await api("openExternalLink", { url });
           return;
         case "paste":
           show(undefined);
@@ -191,7 +191,7 @@ export function WebsiteUsage({ expected }: { expected: string }) {
         {action("close", "关闭并清空")}
       </div>
       <div className="bar">
-        {action("external", "用浏览器打开")}
+        {action("external", "用系统浏览器打开")}
         <button
           disabled={pending}
           onClick={() => {
