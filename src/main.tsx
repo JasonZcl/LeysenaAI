@@ -8,6 +8,8 @@ import {
 import { ProjectRun } from "./project-run";
 import { displayProjectPath } from "./project-progress";
 import { ChatStreams } from "./chat-stream";
+import { chatListComponents, useChatScroll } from "./chat-scroll";
+import { useChatSummary } from "./chat-summary";
 import { StreamingBody } from "./streaming-body";
 import { connectionEvent } from "./connection-events";
 import { connectionLabel } from "./providers";
@@ -36,10 +38,11 @@ import { confirm, ConfirmationHost, FeedbackToast } from "./dialogs";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
-import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
+import { Virtuoso } from "react-virtuoso";
 import {
   ArrowUp,
   BookOpen,
+  Braces,
   Check,
   ChevronDown,
   ChevronRight,
@@ -50,6 +53,7 @@ import {
   FolderClosed,
   House,
   ListChecks,
+  Mic,
   MessageSquare,
   MoreHorizontal,
   PanelLeft,
@@ -222,7 +226,7 @@ function App() {
     [sending, sendLock] = useState(false);
   const info = useCallback((s: string) => notice(s), []);
   const approval = useApprovalMode(info);
-  const [end, atEnd] = useState(true);
+  const { showLatest, jumpToLatest, scrollerRef, align } = useChatScroll();
   const [streams] = useState(() => new ChatStreams());
   const rev = useRef(0),
     visit = useRef(0),
@@ -231,8 +235,7 @@ function App() {
     idRef = useRef(""),
     drafts = useRef(new Map<string, Draft>());
   const focus = useRef<HTMLTextAreaElement>(null),
-    find = useRef<HTMLInputElement>(null),
-    list = useRef<VirtuosoHandle>(null);
+    find = useRef<HTMLInputElement>(null);
 
   const id = chat?.id || "",
     target = chat ? chat.folder : folder;
@@ -298,6 +301,21 @@ function App() {
   const paused = meta.paused.includes(id);
   const activeFolder = meta.folders.find((f) => f.id === target);
   const lastMessage = messages.at(-1);
+  const chatSummary = useChatSummary({
+    id,
+    project: activeFolder,
+    lastMid: lastMessage?.id,
+    runningMid: generating?.id,
+    paused,
+    onAddSource: () =>
+      focus.current
+        ?.closest(".composer")
+        ?.querySelector<HTMLInputElement>('input[type="file"]')
+        ?.click(),
+    onPreview: (preview) => {
+      if (idRef.current === id) show((previous) => previous ?? preview);
+    },
+  });
   const route = codeRoute(
     draft,
     approval,
@@ -601,7 +619,6 @@ function App() {
     loadMessages([]);
     setFirst(1000000);
     older(false);
-    atEnd(true);
     go(0);
     show(null);
     write(drafts.current.get(k || "new:" + f) || empty());
@@ -652,22 +669,10 @@ function App() {
     window.addEventListener("keydown", keys);
     return () => window.removeEventListener("keydown", keys);
   });
-  const followLatest = useCallback(() => {
-    list.current?.scrollToIndex({ index: "LAST", align: "end" });
-  }, []);
   useEffect(() => {
-    if (!end || page !== 0 || !id) return;
-    const frame = requestAnimationFrame(followLatest);
-    return () => cancelAnimationFrame(frame);
-  }, [
-    id,
-    page,
-    lastMessage?.id,
-    lastMessage?.body,
-    lastMessage?.state,
-    end,
-    followLatest,
-  ]);
+    // Replacing the most recent 40 rows can leave the item count unchanged.
+    if (page === 0 && id) align();
+  }, [id, page, lastMessage?.id, lastMessage?.state, align]);
   async function previous() {
     if (!messages.length || !hasOld || loadingHistory.current !== null) return;
     const version = visit.current;
@@ -850,8 +855,8 @@ function App() {
         switchTo(c, "", true);
         if (pending !== draft) write(pending);
       } else {
+        jumpToLatest();
         await reload(id);
-        if (stillHere()) followLatest();
       }
       refresh();
     } finally {
@@ -928,7 +933,6 @@ function App() {
           chatId={id}
           message={m}
           paused={paused}
-          follow={end && m.id === lastMessage?.id ? followLatest : undefined}
         />
       ) : (
         <div className="plain">{m.body}</div>
@@ -1579,21 +1583,37 @@ function App() {
             </>
           )}
           {page === 0 && activeFolder && (
-            <button onClick={() => show({ folder: activeFolder })}>
+            <button
+              className="chatProjectTitle"
+              title={activeFolder.name}
+              onClick={() => show({ folder: activeFolder })}
+            >
               <FolderClosed />
-              {activeFolder.name}
+              <span>{activeFolder.name}</span>
             </button>
           )}
           <strong>{page ? nav[page][0] : chat?.title || "工作台"}</strong>
           <div className="grow" />
           {page === 0 && activeFolder?.kind === "project" && (
-            <button title="代码工作区" onClick={() => show("code")}>
-              代码工作区
+            <button
+              className="chatHeaderAction"
+              title="代码工作区"
+              aria-label="代码工作区"
+              onClick={() => show("code")}
+            >
+              <Braces />
+              <span>代码工作区</span>
             </button>
           )}
           {page === 0 && (
-            <button title="实时语音" onClick={() => show("voice")}>
-              语音
+            <button
+              className="chatHeaderAction"
+              title="实时语音"
+              aria-label="实时语音"
+              onClick={() => show("voice")}
+            >
+              <Mic />
+              <span>语音</span>
             </button>
           )}
           {fold && (
@@ -1614,6 +1634,7 @@ function App() {
               <MoreHorizontal />
             </button>
           )}
+          {page === 0 && chatSummary.button}
           {page !== 0 && (
             <button onClick={() => go(0)}>
               <MessageSquare />
@@ -1626,36 +1647,19 @@ function App() {
             {!!id && (
               <div className="messages">
                 <Virtuoso
-                  ref={list}
+                  scrollerRef={scrollerRef}
+                  totalListHeightChanged={align}
                   key={id + ":" + String(messages.length > 0)}
                   data={messages}
                   firstItemIndex={first}
                   initialTopMostItemIndex={{ index: "LAST", align: "end" }}
                   computeItemKey={(_, m) => m.id}
-                  atBottomStateChange={atEnd}
-                  followOutput={(bottom) => (bottom ? "auto" : false)}
                   itemContent={(i, m) => row(m, i - first)}
-                  components={{
-                    Header: () =>
-                      hasOld ? (
-                        <button className="older" onClick={previous}>
-                          加载更早的消息
-                        </button>
-                      ) : (
-                        <div className="space" />
-                      ),
-                  }}
+                  context={{ hasOld, previous }}
+                  components={chatListComponents}
                 />
-                {!end && (
-                  <button
-                    className="latest"
-                    onClick={() =>
-                      list.current?.scrollToIndex({
-                        index: "LAST",
-                        align: "end",
-                      })
-                    }
-                  >
+                {showLatest && (
+                  <button className="latest" onClick={jumpToLatest}>
                     <ChevronDown />
                     回到最新
                   </button>
@@ -1687,6 +1691,7 @@ function App() {
           />
         )}
       </main>
+      {page === 0 && chatSummary.panel}
       {pop === "settings" ||
       pop === "preferences" ||
       pop === "usage" ||

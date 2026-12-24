@@ -5,6 +5,7 @@ mod agent;
 mod agent_protocol;
 mod appearance;
 mod capabilities;
+mod chat_summary;
 #[cfg(test)]
 mod checks;
 mod choices;
@@ -24,6 +25,7 @@ mod signin;
 mod snippets;
 mod stock;
 mod store;
+mod summary_git;
 mod usage_status;
 mod website;
 mod workspace_tools;
@@ -113,6 +115,14 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
     if text(&a, "op") == "connectionUsage" {
         return usage_status::read(&app, text(&a, "id")).await;
     }
+    #[cfg(feature = "smoke")]
+    if text(&a, "op") == "seedSummaryRepository" {
+        return summary_git::seed(&app.state::<Workspace>().path).await;
+    }
+    if matches!(text(&a, "op"), "summaryGit" | "summaryGitDiff") {
+        let file = (a["op"] == "summaryGitDiff").then(|| text(&a, "path"));
+        return summary_git::read(&app.state::<Workspace>().path, text(&a, "id"), file).await;
+    }
     if text(&a, "op") == "website" {
         return website::handle(&app, &a).await;
     }
@@ -158,7 +168,7 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
             #[cfg(feature="smoke")]
             "seedLong"=>{
               let tx=db.transaction().map_err(err)?;
-              tx.execute("INSERT INTO chats VALUES('long','性能测试长会话',?1,1,'','')",[store::now()]).map_err(err)?;
+              tx.execute("INSERT INTO chats VALUES('long','性能测试长会话',?1,1,'',?2)",rusqlite::params![store::now(),text(&a,"profile")]).map_err(err)?;
               let sample="项目会议记录。本周的工作包括整理资料、预览数据和测试对话流程。下周安排验证。\n".repeat(26);
               for i in 0..400{
                  let user=i%2==0;
@@ -181,6 +191,9 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
             }
             #[cfg(feature="smoke")]
             "testExit"=>{app.exit(0); Ok(V::Null)}
+            "summaryAttachments"=>chat_summary::attachments(&db,text(&a,"id")),
+            "summaryActivity"=>chat_summary::activity(&db,text(&a,"id")),
+            "summaryChatDiff"=>chat_summary::file_diff(&db,text(&a,"id"),text(&a,"path")),
             "agentStatus"|"agentApprove"|"agentUndo"|"agentUndoAll"=>agent::handle(&app,&ws,&db,&a),
             "bind"|"scan"|"source"|"discardReview"=>code::handle(&app,&db,&ws.reviews,&a),
             "applyFile"|"undoFile"=>{

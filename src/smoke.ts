@@ -2484,7 +2484,7 @@ export async function run() {
     if ((await readOnly()).files[0].text !== "before")
       throw Error("selected file follow-up could not be undone");
     milestones.push("selected-files-preview-to-direct-edit-and-undo");
-    const unattended = await api<{ mid: number }>("send", {
+    const unattended = await api<{ id: string; mid: number }>("send", {
       ...(await prepareProject("fullAccess", directTask, "apply", "auto")),
       folder: req.id,
       profile: p.id,
@@ -2509,6 +2509,12 @@ export async function run() {
       (await readOnly()).files[0].text !== "agent-fixed"
     )
       throw Error("unattended edit, test and repair loop incomplete");
+    if (!projectFolder.root || projectFolder.root !== codeRoot)
+      throw Error("summary fixture must use the temporary code project");
+    const { checkSummary } = await import("./summary-smoke");
+    await checkSummary(unattended, projectFolder, wait, set);
+    if ((await readOnly()).files[0].text !== "agent-fixed")
+      throw Error("viewing the summary changed the project");
     const [{ createElement }, { createRoot }, { ProjectRun }, { Message }] =
       await Promise.all([
         import("react"),
@@ -3296,7 +3302,7 @@ export async function run() {
     )
       throw Error("paused job reactivated");
     milestones.push("run-specific-cancel");
-    await api("seedLong");
+    await api("seedLong", { profile: p.id });
     await wait(() => !!button("性能测试长会话"), "seed-400");
     const t = performance.now();
     button("性能测试长会话")!.click();
@@ -3305,6 +3311,88 @@ export async function run() {
     await sleep(540);
     if (document.querySelectorAll("article").length > 14)
       throw Error("virtualization disabled");
+    const messagePanel = () =>
+      document.querySelector<HTMLElement>(
+        ".messages [data-virtuoso-scroller]",
+      )!;
+    const bottomDistance = () => {
+      const view = messagePanel();
+      return view.scrollHeight - view.clientHeight - view.scrollTop;
+    };
+    const checkBottom = (name: string) => {
+      const articles = messagePanel().querySelectorAll("article");
+      const last = articles[articles.length - 1];
+      const distance = bottomDistance();
+      const gap =
+        document.querySelector(".composeWrap")!.getBoundingClientRect().top -
+        last.getBoundingClientRect().bottom;
+      if (
+        Math.abs(distance) > 2 ||
+        gap < 15 ||
+        document.querySelector(".messages .latest")
+      )
+        throw Error(
+          name +
+            " distance=" +
+            distance +
+            " gap=" +
+            gap +
+            " latest=" +
+            !!document.querySelector(".messages .latest"),
+        );
+      milestones.push(name);
+    };
+    checkBottom("long-chat-initial-bottom");
+    const latestButton = () =>
+      document.querySelector<HTMLButtonElement>(".messages .latest");
+    for (let i = 1; i <= 2; i++) {
+      document.querySelector<HTMLButtonElement>(".chatSummaryTrigger")!.click();
+      await sleep(320);
+      checkBottom("long-chat-sidebar-" + i);
+    }
+    const prompt = document.querySelector<HTMLTextAreaElement>("#prompt")!;
+    set(prompt, "多行输入\n".repeat(10));
+    await sleep(240);
+    checkBottom("long-chat-composer-resized");
+    messagePanel().scrollTop -= 180;
+    await wait(() => !!latestButton(), "long-chat-browse-earlier");
+    await send("长会话滚动验证");
+    await wait(
+      () =>
+        messagePanel().querySelector(".bot .plain")?.textContent ===
+        "正在思考…",
+      "long-chat-pending",
+    );
+    await sleep(200);
+    checkBottom("long-chat-thinking-visible");
+    const streaming = () =>
+      messagePanel().querySelector(".bot .plain")?.textContent || "";
+    await wait(
+      () => streaming().includes("滚动测试第2段"),
+      "long-chat-growing",
+    );
+    await sleep(180);
+    checkBottom("long-chat-follows-stream");
+    messagePanel().scrollTop -= 160;
+    await wait(() => !!latestButton(), "long-chat-stream-detached");
+    await wait(
+      () => streaming().includes("滚动测试第4段"),
+      "long-chat-stream-continues",
+    );
+    if (!latestButton() || bottomDistance() < 150)
+      throw Error("stream pulled the reader away from older content");
+    latestButton()!.click();
+    await sleep(170);
+    checkBottom("long-chat-return-to-latest");
+    await wait(
+      () =>
+        !!messagePanel()
+          .querySelector(".md strong")
+          ?.textContent?.includes("滚动验证完成"),
+      "long-chat-finished",
+    );
+    await sleep(260);
+    checkBottom("long-chat-final-markdown");
     await report("long");
     await sleep(3000);
     const more = button("加载更早的消息");

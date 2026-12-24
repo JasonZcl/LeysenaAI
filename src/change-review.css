@@ -1,0 +1,388 @@
+.reviewNumbers {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+.reviewNumbers > span:first-child {
+  color: #097648;
+}
+.reviewNumbers > span:nth-child(2) {
+  color: #c33949;
+}
+:root[data-mode="dark"] .reviewNumbers > span:first-child {
+  color: #55db9d;
+}
+:root[data-mode="dark"] .reviewNumbers > span:nth-child(2) {
+  color: #ff8691;
+}
+.reviewNumbers small {
+  font-size: 10px;
+}
+.reviewPath {
+  display: flex;
+  align-items: baseline;
+  flex: 1;
+  white-space: nowrap;
+  min-width: 0;
+}
+.reviewPath > span,
+.reviewPath > strong {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.reviewPath > span {
+  color: var(--muted);
+  text-align: left;
+  flex-shrink: 8;
+}
+.reviewPath > strong {
+  font-weight: 550;
+}
+.reviewFileIcon {
+  color: var(--accent);
+}
+.reviewFileIcon:is([data-ext="tsx"], [data-ext="ts"], [data-ext="jsx"]) {
+  color: light-dark(#1676ad, #6dccfa);
+}
+.reviewFileIcon:is([data-ext="rs"], [data-ext="js"], [data-ext="mjs"]) {
+  color: light-dark(#a3591d, #ffbf80);
+}
+.chatHeaderAction > svg {
+  display: none;
+}
+.chatProjectTitle > span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 145px;
+}
+.changeReviewBackdrop {
+  display: none;
+}
+.changeReview {
+  --panel-line: color-mix(in srgb, var(--line) 80%, transparent);
+  --panel-surface: color-mix(in srgb, var(--paper) 60%, var(--bg));
+  --panel-min-chat: 388px;
+  --panel-side: 245px;
+  min-width: 0;
+  flex: none;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: clamp(
+    356px,
+    var(--review-width, min(41vw, 740px)),
+    calc(100% - var(--panel-side) - var(--panel-min-chat))
+  );
+  background: var(--bg);
+  border-left: 1px solid var(--line);
+  color: var(--text);
+  outline: none;
+  font-size: 13px;
+}
+.shell:not(:has(.side)) > .changeReview {
+  --panel-side: 0px;
+}
+.changeReview[data-large="true"] {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  z-index: 39;
+  border-left: 0;
+}
+.reviewResize {
+  cursor: col-resize;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -4px;
+  width: 7px;
+  z-index: 4;
+  touch-action: none;
+}
+.reviewResize:hover,
+.reviewResize:active,
+.reviewResize:focus-visible {
+  background: linear-gradient(
+    90deg,
+    transparent 2px,
+    var(--purple) 2px,
+    var(--purple) 4px,
+    transparent 4px
+  );
+}
+.changeReview svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.changeReview button {
+  padding: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  border-radius: 7px;
+}
+.changeReview button:not(:disabled):hover,
+.changeReview button[aria-pressed="true"] {
+  color: var(--text);
+  background: var(--shade);
+}
+.changeReview button:disabled {
+  opacity: 0.42;
+}
+.changeReview button:focus-visible {
+  outline-offset: -2px;
+}
+.reviewTop,
+.reviewScopes,
+.reviewTools,
+.reviewFileHead,
+.reviewTitle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: none;
+}
+.reviewTop {
+  height: 57px;
+  background: var(--panel-surface);
+  border-bottom: 1px solid var(--line);
+  padding: 0 11px 0 17px;
+}
+.reviewTitle {
+  font-size: 14px;
+  font-weight: 600;
+  gap: 8px;
+}
+.reviewTitle svg {
+  color: var(--accent);
+}
+.reviewScopes {
+  padding: 12px 15px 4px;
+  gap: 10px;
+  font-size: 12px;
+}
+.reviewScopes > div[role="group"] {
+  background: var(--shade);
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+}
+.reviewScopes button {
+  padding: 4px 10px;
+}
+.reviewScopes button[aria-pressed="true"],
+.reviewScopes button[aria-pressed="true"]:hover {
+  background: var(--paper);
+  font-weight: 550;
+  box-shadow: 0 1px 4px #0a0b1820;
+}
+:root[data-mode="dark"] .reviewScopes button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--shade) 80%, var(--muted));
+}
+.reviewFileCount,
+.reviewPage {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+  font-size: 12px;
+}
+.reviewPage {
+  font-size: 11px;
+}
+.reviewTools {
+  padding: 5px 11px 9px 16px;
+  gap: 2px;
+  border-bottom: 1px solid var(--panel-line);
+}
+.reviewTools button {
+  flex: none;
+}
+.reviewBranch {
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  gap: 7px;
+  min-width: 0;
+  align-items: center;
+}
+.reviewBranch > svg {
+  width: 14px;
+  height: 14px;
+}
+.reviewBranch > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.reviewBranch span:first-of-type {
+  color: var(--text);
+}
+.reviewFileHead {
+  min-height: 42px;
+  background: var(--panel-surface);
+  border-bottom: 1px solid var(--panel-line);
+  padding: 0 9px 0 6px;
+}
+.reviewFileHead .reviewCurrent,
+.reviewChoices button {
+  flex: 1;
+  gap: 8px;
+  text-align: left;
+  justify-content: flex-start;
+  font-size: 12.5px;
+  color: var(--text);
+  padding: 8px;
+}
+.reviewCurrent > svg:first-child {
+  color: var(--muted);
+  width: 14px;
+  height: 14px;
+}
+.reviewFileHead small,
+.reviewChoices small {
+  font-size: 11px;
+  color: var(--muted);
+}
+.reviewViewport,
+.reviewChoices {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.reviewContent .projectRunHint,
+.reviewCaption {
+  margin: 0;
+  padding: 10px 15px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.reviewContent .projectPatch {
+  min-height: 0;
+}
+.reviewChooser {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  padding: 10px 8px;
+}
+.reviewChooser label {
+  display: flex;
+  align-items: center;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--muted);
+  padding-left: 10px;
+  margin: 0 4px 8px;
+}
+.reviewChooser label:focus-within {
+  border-color: var(--accent);
+}
+.reviewChooser label input:not([hidden]):not([type="checkbox"]) {
+  background: transparent;
+  color: var(--text);
+  border: 0;
+  outline: 0 !important;
+  padding: 8px;
+}
+.reviewChoices button {
+  width: 100%;
+  padding: 9px 10px;
+}
+.reviewChoices button[aria-pressed="true"] {
+  background: var(--active);
+}
+.reviewNotice {
+  padding: 30px 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 11px;
+  font-size: 13px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.reviewNotice svg {
+  width: 24px;
+  height: 24px;
+}
+.reviewNotice button {
+  color: var(--accent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  button[aria-label="刷新更改"][aria-busy="true"] svg,
+  button[aria-label="刷新摘要"][aria-busy="true"] svg {
+    animation: review-refresh 1.4s linear infinite;
+  }
+}
+@keyframes review-refresh {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (min-width: 1030px) and (max-width: 1430px) {
+  .shell:has(> .changeReview[data-large="false"]) main .top {
+    padding-inline: 10px;
+    gap: 3px;
+  }
+  .shell:has(> .changeReview[data-large="false"]) .top > button {
+    padding-inline: 7px;
+    flex: none;
+  }
+  .shell:has(> .changeReview[data-large="false"]) .top .chatHeaderAction > svg {
+    display: block;
+  }
+  .shell:has(> .changeReview[data-large="false"])
+    .top
+    :is(.chatHeaderAction, .chatProjectTitle)
+    > span {
+    display: none;
+  }
+  .shell:has(> .changeReview[data-large="false"])
+    main
+    :is(.composeWrap:not(.newChat), article) {
+    width: min(790px, calc(100% - 32px));
+  }
+}
+@media (max-width: 1029px) {
+  .changeReviewBackdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: #06071248;
+    border-radius: 0;
+    z-index: 36;
+  }
+  button.changeReviewBackdrop:hover {
+    background: #06071248;
+  }
+  .changeReview {
+    position: fixed;
+    inset: 0 0 0 auto;
+    width: min(92vw, 615px);
+    z-index: 37;
+    box-shadow: -10px 0 40px #06072022;
+  }
+  .reviewResize {
+    display: none;
+  }
+}
+@media print {
+  .chatSummaryAnchor,
+  .changeReview,
+  .changeReviewBackdrop {
+    display: none;
+  }
+}

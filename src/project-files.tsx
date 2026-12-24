@@ -2,14 +2,17 @@ import { memo, useId, useState } from "react";
 import { ChevronRight, FileDiff, RotateCcw } from "lucide-react";
 import { structuredPatch } from "diff";
 import type { FileChange, ProjectChangeSummary } from "./project-changes";
+import { CodeReviewPatch } from "./code-highlight-diff";
 import "./project-files.css";
 
 // A diff may cover a very large generated file. Only build the view for
 // expanded files, and keep the original snapshots available on timeout.
 export const FileDiffBody = memo(function FileDiffBody({
   change,
+  review = false,
 }: {
   change: FileChange;
+  review?: boolean;
 }) {
   const { path, before, after } = change;
   const old = before ?? "",
@@ -49,6 +52,7 @@ export const FileDiffBody = memo(function FileDiffBody({
       </div>
     );
   }
+  if (review) return <CodeReviewPatch path={path} hunks={patch.hunks} />;
   return (
     <div
       className="projectPatch"

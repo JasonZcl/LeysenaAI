@@ -14,7 +14,7 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-const FILE_LIMIT: usize = 512 * 1024;
+pub(crate) const FILE_LIMIT: usize = 512 * 1024;
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const FILE_COUNT: usize = 5000;
 
@@ -262,7 +262,7 @@ fn component_allowed(part: &str, is_file: bool) -> bool {
         )
 }
 
-fn relative(name: &str, allow_root: bool) -> Result<&str> {
+pub(crate) fn relative(name: &str, allow_root: bool) -> Result<&str> {
     if allow_root && matches!(name, "" | ".") {
         return Ok("");
     }
@@ -277,7 +277,7 @@ fn relative(name: &str, allow_root: bool) -> Result<&str> {
     Ok(name)
 }
 
-fn resolve(root: &Path, name: &str, allow_root: bool) -> Result<PathBuf> {
+pub(crate) fn resolve(root: &Path, name: &str, allow_root: bool) -> Result<PathBuf> {
     if check_root(root)? != root {
         return Err("项目目录已变更".into());
     }
@@ -315,7 +315,7 @@ fn resolve(root: &Path, name: &str, allow_root: bool) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn contents(root: &Path, name: &str) -> Result<Option<String>> {
+pub(crate) fn contents(root: &Path, name: &str) -> Result<Option<String>> {
     let path = resolve(root, name, false)?;
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,

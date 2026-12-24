@@ -1,0 +1,137 @@
+.projectPatch.reviewPatch {
+  --plus: #096e44;
+  --minus: #b5263d;
+  --keyword: #ac2754;
+  --literal: #6d35b5;
+  --type: #096b62;
+  --call: #704809;
+  --string: #0c5a9b;
+  --comment: #536574;
+  --line-ink: #505969;
+  --tint: 9%;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  isolation: isolate;
+  padding: 0;
+  color: var(--text);
+  background: var(--bg);
+  text-align: left;
+  font:
+    12.5px/1.82 Consolas,
+    "SFMono-Regular",
+    Menlo,
+    monospace;
+  font-variant-ligatures: none;
+  font-variant-numeric: tabular-nums;
+  tab-size: 2;
+}
+:root[data-mode="dark"] .projectPatch.reviewPatch {
+  --plus: #56dc95;
+  --minus: #ff8892;
+  --keyword: #ff998c;
+  --literal: #d4afff;
+  --type: #7cddda;
+  --call: #ffdb83;
+  --string: #aad8ff;
+  --comment: #a0b3be;
+  --line-ink: #aab2c7;
+  --tint: 13%;
+}
+.reviewCodeSheet {
+  width: max-content;
+  min-width: 100%;
+}
+.reviewPatch .reviewCodeRow {
+  --status: var(--line-ink);
+  --stripe: transparent;
+  --row: var(--bg);
+  display: flex;
+  align-items: stretch;
+  background: var(--row);
+}
+.reviewPatch .reviewCodeRow[data-line="+"] {
+  --status: var(--plus);
+}
+.reviewPatch .reviewCodeRow[data-line="-"] {
+  --status: var(--minus);
+}
+.reviewPatch .reviewCodeRow:is([data-line="+"], [data-line="-"]) {
+  --stripe: var(--status);
+  --row: color-mix(in srgb, var(--status) var(--tint), var(--bg));
+}
+.reviewPatch .reviewCodeRow:hover {
+  background: color-mix(in srgb, var(--text) 5%, var(--row));
+}
+.reviewPatch .reviewCodeGutter {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  padding-left: 2px;
+  border-left: 3px solid var(--stripe);
+  border-right: 1px solid color-mix(in srgb, var(--status) 16%, var(--row));
+  background: color-mix(in srgb, var(--row) 58%, var(--bg));
+  color: var(--status);
+  user-select: none;
+}
+.reviewPatch .reviewCodeGutter > span {
+  width: calc(var(--gutter-digits) + 8px);
+  text-align: right;
+}
+.reviewPatch .reviewCodeGutter > b {
+  width: 2.3ch;
+  text-align: center;
+  font-weight: 600;
+}
+.reviewPatch .reviewCodeRow > code {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 14px 0 9px;
+  font: inherit;
+  white-space: pre;
+  color: inherit;
+  background: transparent;
+  border-radius: 0;
+}
+.reviewWrapLines .reviewCodeSheet {
+  width: 100%;
+}
+.reviewWrapLines .reviewCodeRow > code {
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
+}
+.reviewPatch .reviewCodeNote {
+  padding-block: 3px;
+  background: var(--shade);
+  color: var(--muted);
+  font:
+    12px/1.6 "Segoe UI",
+    "Microsoft YaHei UI",
+    sans-serif;
+  user-select: none;
+}
+.reviewCodeNote > span {
+  position: sticky;
+  left: 14px;
+}
+.reviewPatch [data-syntax="keyword"] {
+  color: var(--keyword);
+}
+.reviewPatch [data-syntax="literal"] {
+  color: var(--literal);
+}
+.reviewPatch [data-syntax="type"] {
+  color: var(--type);
+}
+.reviewPatch [data-syntax="call"] {
+  color: var(--call);
+}
+.reviewPatch [data-syntax="string"] {
+  color: var(--string);
+}
+.reviewPatch [data-syntax="comment"] {
+  color: var(--comment);
+}

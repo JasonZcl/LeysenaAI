@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import type { ChatStreams } from "./chat-stream";
 import type { Msg } from "./core";
 
@@ -7,13 +7,11 @@ export function StreamingBody({
   chatId,
   message,
   paused,
-  follow,
 }: {
   streams: ChatStreams;
   chatId: string;
   message: Msg;
   paused: boolean;
-  follow?: () => void;
 }) {
   const mid = message.id;
   const subscribe = useCallback(
@@ -22,12 +20,6 @@ export function StreamingBody({
   );
   const body = useSyncExternalStore(subscribe, () => streams.read(chatId, mid));
   const agent = message.tool === "agent";
-
-  useEffect(() => {
-    if (!follow || !body) return;
-    const frame = requestAnimationFrame(follow);
-    return () => cancelAnimationFrame(frame);
-  }, [body, follow]);
 
   return (
     <div className="plain">

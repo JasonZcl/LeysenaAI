@@ -657,16 +657,19 @@ pre {
 .user:focus-within .tools {
   opacity: 1;
 }
+.historyHeader {
+  padding-block: 8px;
+}
 .older,
 .latest {
-  margin: 8px auto;
+  margin: 0 auto;
   display: flex;
   color: var(--muted);
   font-size: 12px;
 }
 .latest {
   position: absolute;
-  bottom: 5px;
+  bottom: 13px;
   left: 50%;
   transform: translateX(-50%);
   background: var(--paper);

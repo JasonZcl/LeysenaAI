@@ -255,7 +255,10 @@ const server = http.createServer((req, res) => {
             action: "write_file",
             title: "新增测试模块 " + index,
             path: "agent-ui-" + index + ".ts",
-            content: "export const count = " + index + ";\n",
+            content:
+              index === 7
+                ? 'export const sample = "' + "abcd".repeat(120) + '";\n'
+                : "export const count = " + index + ";\n",
           };
         else if (index >= 10 && index < 30)
           action = {
@@ -358,6 +361,24 @@ const server = http.createServer((req, res) => {
     });
     const delta = (content) =>
       "data: " + JSON.stringify({ choices: [{ delta: { content } }] }) + "\n\n";
+    if (current === "长会话滚动验证") {
+      res.flushHeaders();
+      for (let i = 1; i <= 5; i++) {
+        setTimeout(
+          () => res.write(delta(("滚动测试第" + i + "段\n").repeat(8))),
+          600 + i * 500,
+        );
+      }
+      setTimeout(
+        () =>
+          res.end(
+            delta("\n**滚动验证完成**") +
+              'data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":9}}\n\ndata: [DONE]\n\n',
+          ),
+        3600,
+      );
+      return;
+    }
     res.write(
       delta(
         current.includes("校验写回确认")
