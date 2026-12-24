@@ -1,15 +1,19 @@
 import {
-  codeContinuation,
   continuesCodeTask,
   followup,
   inheritsProjectAgent,
+  resolveCodeMode,
   requireCodeContext,
   type CodeContext,
 } from "./actions";
 import { ProjectRun } from "./project-run";
+import { displayProjectPath } from "./project-progress";
 import { connectionEvent } from "./connection-events";
 import { connectionLabel } from "./providers";
 import { ModelOptions, type Selection } from "./ModelOptions";
+import { ApprovalMenu, useApprovalMode } from "./ApprovalMenu";
+import { peekModelCatalog } from "./model-catalog-cache";
+import { modelControls } from "./model-controls";
 import { AppSettings, type Appearance } from "./AppSettings";
 import { UsageQuick } from "./UsageQuick";
 import { StartupGate } from "./Startup";
@@ -206,6 +210,7 @@ function App() {
     localStorage.replyDetails === "true",
   );
   const [selections, setSelections] = useState<Record<string, Selection>>({});
+  const [savingApproval, setSavingApproval] = useState(false);
   const selectionPending = useRef(new Map<string, number>());
   const [pendingSelectionKeys, setPendingSelectionKeys] = useState<string[]>(
     [],
@@ -216,6 +221,8 @@ function App() {
   const [draft, write] = useState<Draft>(empty),
     [toast, notice] = useState(""),
     [sending, sendLock] = useState(false);
+  const info = useCallback((s: string) => notice(s), []);
+  const approval = useApprovalMode(info);
   const [end, atEnd] = useState(true);
   const stream = useRef(new Map<number, string>()),
     rev = useRef(0),
@@ -238,6 +245,7 @@ function App() {
     serviceTier: fixedSelection
       ? chat?.serviceTier || ""
       : baseProfile?.serviceTier || "",
+    gatewayOptions: fixedSelection && chat?.gatewayOptions === 1,
   };
   const profile = React.useMemo(
     () => (baseProfile ? { ...baseProfile, ...selection } : undefined),
@@ -246,13 +254,22 @@ function App() {
       selection.model,
       selection.reasoningEffort,
       selection.serviceTier,
+      selection.gatewayOptions,
     ],
   );
   const budget = useBudget(tick, profile);
   function selectTool(tool: string) {
     if (tool === "agent") {
-      write((draft) => ({ ...draft, tool: "code", codeAgent: true }));
-      return show("code");
+      if (!activeFolder?.root) return show("code");
+      write((draft) => ({
+        ...draft,
+        tool: "code",
+        codeAgent: true,
+        previousMode: undefined,
+        previousRequest: undefined,
+      }));
+      focus.current?.focus();
+      return;
     }
     if (tool === "settings") return show("control");
     if (tool === "voice") return show("voice");
@@ -267,7 +284,7 @@ function App() {
       tool,
       paths: undefined,
       codeAgent: tool ? undefined : false,
-      continuation: undefined,
+      previousMode: undefined,
       previousRequest: undefined,
     }));
     focus.current?.focus();
@@ -283,6 +300,14 @@ function App() {
     draft.codeAgent,
     true,
   );
+  const selectedFileContinuation =
+    lastMessage?.tool === "code" &&
+    continuesCodeTask(
+      lastMessage.tool,
+      draft.tool,
+      draft.codeAgent,
+      draft.body,
+    );
   const inheritanceKey = JSON.stringify([
     id,
     lastMessage?.id,
@@ -293,10 +318,11 @@ function App() {
   const [inheritance, setInheritance] = useState<{
     key: string;
     valid: boolean;
+    mode?: string;
   }>();
   useEffect(() => {
     if (
-      !inheritAgentRequested ||
+      (!inheritAgentRequested && !selectedFileContinuation) ||
       !activeFolder?.root ||
       !lastMessage ||
       lastMessage.state === "running"
@@ -306,7 +332,11 @@ function App() {
     void api<CodeContext[] | null>("codeContext", { id, mid: lastMessage.id })
       .then((context) => {
         if (alive)
-          setInheritance({ key: inheritanceKey, valid: !!context?.length });
+          setInheritance({
+            key: inheritanceKey,
+            valid: !!context?.length,
+            mode: context?.[0]?.mode,
+          });
       })
       .catch(() => {
         if (alive) setInheritance({ key: inheritanceKey, valid: false });
@@ -314,7 +344,7 @@ function App() {
     return () => {
       alive = false;
     };
-  }, [inheritanceKey, inheritAgentRequested]);
+  }, [inheritanceKey, inheritAgentRequested, selectedFileContinuation]);
   const inheritedProjectAgent =
     inheritAgentRequested &&
     !!activeFolder?.root &&
@@ -324,15 +354,24 @@ function App() {
     (draft.tool === "code" && draft.codeAgent === true) ||
     inheritedProjectAgent;
   const projectAgentSelected = projectAgentMode || inheritAgentRequested;
-  const selectedFileContinuation =
-    lastMessage?.tool === "code" &&
-    continuesCodeTask(
-      lastMessage.tool,
-      draft.tool,
-      draft.codeAgent,
-      draft.body,
-    );
   const codeTaskSelected = projectAgentSelected || selectedFileContinuation;
+  const showCodeScope =
+    projectAgentMode ||
+    draft.tool === "code" ||
+    (selectedFileContinuation &&
+      inheritance?.key === inheritanceKey &&
+      inheritance.valid);
+  const taskMode =
+    showCodeScope && !busy && draft.body.trim() && approval
+      ? resolveCodeMode(
+          draft.body,
+          approval,
+          projectAgentMode,
+          inheritedProjectAgent || selectedFileContinuation
+            ? inheritance?.mode
+            : undefined,
+        )
+      : undefined;
   const inheritanceInvalid =
     !activeFolder?.root ||
     (inheritance?.key === inheritanceKey && !inheritance.valid);
@@ -342,7 +381,6 @@ function App() {
     tick,
   );
   const refresh = useCallback(() => update((v) => v + 1), []);
-  const info = useCallback((s: string) => notice(s), []);
   function markSelectionPending(key: string, delta: number) {
     const count = (selectionPending.current.get(key) || 0) + delta;
     if (count > 0) selectionPending.current.set(key, count);
@@ -361,6 +399,7 @@ function App() {
                 fixedModel: value.model,
                 reasoningEffort: value.reasoningEffort,
                 serviceTier: value.serviceTier,
+                gatewayOptions: value.gatewayOptions ? 1 : null,
               }
             : previous,
         );
@@ -392,6 +431,7 @@ function App() {
               fixedModel: undefined,
               reasoningEffort: null,
               serviceTier: null,
+              gatewayOptions: null,
             }
           : previous,
       );
@@ -641,7 +681,13 @@ function App() {
     loadMessages((prev) => [...r, ...prev.filter((m) => m.id >= before)]);
   }
   async function send() {
-    if (sending || busy || selectionPending.current.has(selectionKey)) return;
+    if (
+      sending ||
+      busy ||
+      savingApproval ||
+      selectionPending.current.has(selectionKey)
+    )
+      return;
     const intent =
       !draft.tool || draft.tool === "search"
         ? scheduleIntent(draft.body, meta.jobs)
@@ -702,6 +748,16 @@ function App() {
       focus.current?.focus();
       return;
     }
+    if (selection.gatewayOptions) {
+      const choice = peekModelCatalog(
+        profile,
+        selection.model,
+      )?.value.models.find((item) => item.model === selection.model);
+      if (choice && modelControls(choice, selection).incompatible)
+        return info(
+          "网关可用参数已变化，请点击模型名恢复默认设置。草稿已保留。",
+        );
+    }
     sendLock(true);
     try {
       let nextDraft: Draft = draft;
@@ -722,14 +778,7 @@ function App() {
             previous.agent === true ||
             previous.agent === 1,
           previousRequest: followup(draft.body) ? previous.body : undefined,
-          continuation: !followup(draft.body)
-            ? undefined
-            : last.tool === "agent"
-              ? codeContinuation(draft.body, previous.mode)
-              : previous.mode === "inspect" &&
-                  /^继续[。！!\s]*$/.test(draft.body)
-                ? "inspect"
-                : "preview",
+          previousMode: previous.mode,
           paths: followup(draft.body) ? JSON.parse(previous.paths) : undefined,
         };
       }
@@ -998,6 +1047,11 @@ function App() {
           <div className="row">
             <button
               className="choice"
+              title={
+                projectAgentMode && activeFolder?.root
+                  ? displayProjectPath(activeFolder.root)
+                  : undefined
+              }
               onClick={() =>
                 draft.tool === "code" || codeTaskSelected
                   ? show("code")
@@ -1026,6 +1080,27 @@ function App() {
               <X />
               {codeTaskSelected && inheritanceInvalid && "普通对话"}
             </button>
+            {showCodeScope && profile && activeFolder?.root && !busy && (
+              <small
+                className="projectAudience"
+                title={profile.url}
+                data-task-mode={taskMode}
+              >
+                {taskMode === "inspect"
+                  ? "只读 · "
+                  : taskMode === "preview"
+                    ? "预览 · "
+                    : taskMode === "apply"
+                      ? approval === "fullAccess"
+                        ? "直接修改 · "
+                        : "可修改 · "
+                      : ""}
+                {projectAgentMode && taskMode === "apply"
+                  ? "源码及命令输出"
+                  : "源码"}
+                由 {profile.name} 处理
+              </small>
+            )}
           </div>
         )}
         {draft.workflow !== null && (
@@ -1129,6 +1204,14 @@ function App() {
               }}
             />
           </label>
+          <ApprovalMenu
+            mode={approval}
+            onSettings={() => show("control")}
+            onSaving={setSavingApproval}
+            saving={savingApproval}
+            onError={info}
+            running={busy}
+          />
           <button
             type="button"
             className="composeAction"
@@ -1157,7 +1240,10 @@ function App() {
             </select>
             <ChevronDown aria-hidden="true" />
           </label>
-          <ToolSelect value={draft.tool || ""} onChange={selectTool} />
+          <ToolSelect
+            value={projectAgentMode ? "agent" : draft.tool || ""}
+            onChange={selectTool}
+          />
           <div className="grow" />
           {meta.profiles.length ? (
             <label
@@ -1228,7 +1314,11 @@ function App() {
           <button
             id="send"
             title={busy ? "停止生成" : "发送 · Enter"}
-            disabled={sending || pendingSelectionKeys.includes(selectionKey)}
+            disabled={
+              sending ||
+              (!busy && savingApproval) ||
+              pendingSelectionKeys.includes(selectionKey)
+            }
             className="send"
             onClick={() =>
               busy ? api("stop", { id, mid: generating?.id }) : send()

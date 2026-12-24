@@ -13,7 +13,8 @@ use serde_json::{json, Value as V};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
+    time::Instant,
 };
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{oneshot, watch};
@@ -21,6 +22,72 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 pub struct Approvals(Mutex<HashMap<(i64, i64), oneshot::Sender<bool>>>);
+
+// Only count model output. Until a reply is complete and validated, its JSON
+// may contain unapproved commands or proposed file bodies.
+#[derive(Clone, Default)]
+pub(crate) struct Progress(Arc<Mutex<RequestProgress>>);
+
+#[derive(Default)]
+struct RequestProgress {
+    call: usize,
+    started: Option<Instant>,
+    elapsed_ms: u64,
+    chars: usize,
+    retry: bool,
+}
+
+impl Progress {
+    fn begin(&self, call: usize, retry: bool) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *state = RequestProgress {
+            call,
+            started: Some(Instant::now()),
+            retry,
+            ..Default::default()
+        };
+    }
+
+    fn receive(&self, chunk: &str) -> bool {
+        if chunk.is_empty() {
+            return false;
+        }
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let first = state.chars == 0;
+        state.chars += chunk.chars().count();
+        first
+    }
+
+    fn finish(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(started) = state.started.take() {
+            state.elapsed_ms = started.elapsed().as_millis() as u64;
+        }
+    }
+
+    fn snapshot(&self, paused: bool) -> V {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let phase = if state.started.is_none() {
+            "processing"
+        } else if state.chars != 0 {
+            "receiving"
+        } else if state.retry {
+            "retry"
+        } else {
+            "waiting"
+        };
+        let elapsed = state
+            .started
+            .map_or(state.elapsed_ms, |t| t.elapsed().as_millis() as u64);
+        json!({"phase":phase,"call":state.call,"elapsedMs":elapsed,
+            "receivedChars":state.chars,"retry":state.retry,"paused":paused})
+    }
+}
+
+fn same_request(progress: &V, known: Option<u64>) -> bool {
+    matches!(text(progress, "phase"), "waiting" | "retry" | "receiving")
+        && known.is_some_and(|n| n > 0 && progress["call"] == n)
+}
 
 pub struct Config {
     pub project: String,
@@ -78,12 +145,9 @@ pub fn prepare(db: &Connection, project: &str, a: &V) -> Result<Config> {
     }
     ensure_idle(db, &root)?;
     let approval = pref(db, "approval")?;
-    let approval = approval
-        .as_str()
-        .filter(|s| matches!(*s, "ask" | "assist" | "full"))
-        .unwrap_or("ask");
-    // The new scope is confirmed by the project's dedicated entry point. Never
-    // infer terminal permission from the old automatic-file-approval preference.
+    let approval = approval.as_str().unwrap_or("ask");
+    // Bind the task to the exact saved permission shown by the composer.
+    // The legacy "full" value permits file edits, never terminal commands.
     if a["agentApproval"].as_str().unwrap_or("ask") != approval {
         return Err("操作权限已变化，请重新发送项目任务".into());
     }
@@ -183,13 +247,23 @@ fn undo_step(db: &Connection, mid: i64, step: i64) -> Result<()> {
 
 pub fn handle(app: &AppHandle, ws: &Workspace, db: &Connection, a: &V) -> Result<V> {
     let mid = a["mid"].as_i64().ok_or("缺少项目任务")?;
-    let active = ws
+    let running = ws
         .active
         .lock()
         .map_err(err)?
         .values()
-        .any(|run| run.mid == mid);
+        .find(|run| run.mid == mid)
+        .map(|run| (run.progress.clone(), *run.pause.borrow()));
+    let active = running.is_some();
     if a["op"] == "agentStatus" {
+        let progress = running
+            .map(|(progress, paused)| progress.snapshot(paused))
+            .unwrap_or(V::Null);
+        // A model request cannot change file steps. Until the next tool starts,
+        // polling clients need only the counters, even for very large diffs.
+        if same_request(&progress, a["knownCall"].as_u64()) {
+            return Ok(json!({"active":true,"progress":progress,"unchanged":true}));
+        }
         let rows = list(
             db,
             "SELECT project,root,mode FROM agent_runs WHERE mid=?",
@@ -224,6 +298,7 @@ pub fn handle(app: &AppHandle, ws: &Workspace, db: &Connection, a: &V) -> Result
         }
         result["steps"] = steps;
         result["active"] = active.into();
+        result["progress"] = progress;
         return Ok(result);
     }
     bound(db, mid).map_err(|error| {
@@ -300,6 +375,7 @@ pub fn history(db: &Connection, chat: &str, project: &str, latest: V) -> Result<
 }
 
 pub struct Transport<'a> {
+    pub progress: &'a Progress,
     pub profile: &'a Profile,
     pub profile_id: &'a str,
     pub client: &'a Client,
@@ -335,12 +411,14 @@ fn accumulate(total: &mut Reply, next: &Reply, first: bool) {
 impl Transport<'_> {
     async fn ask(
         &self,
+        app: &AppHandle,
         ws: &Workspace,
         mid: i64,
         history: &[V],
         system: &str,
         total: &mut Reply,
         calls: &mut Calls,
+        retry: bool,
         stop: &CancellationToken,
     ) -> Result<String> {
         let mut member = calls.member
@@ -360,6 +438,13 @@ impl Transport<'_> {
                 return Err("此任务的模型连接已失效，请重新选择连接".into());
             }
             calls.count += 1;
+            self.progress.begin(calls.count, retry);
+            notify(app, mid);
+            let update = |chunk: &str| {
+                if self.progress.receive(chunk) {
+                    notify(app, mid);
+                }
+            };
             let mut reply = Reply::default();
             let request = async {
                 if self.profile.protocol == "acp" {
@@ -370,7 +455,7 @@ impl Transport<'_> {
                         history,
                         system,
                         &mut reply,
-                        |_| {},
+                        update,
                     )
                     .await
                 } else if member {
@@ -383,16 +468,18 @@ impl Transport<'_> {
                         history,
                         system,
                         &mut reply,
-                        |_| {},
+                        update,
                     )
                     .await
                 } else {
                     self.profile
-                        .request(self.client, history, system, &mut reply, |_| {})
+                        .request(self.client, history, system, &mut reply, update)
                         .await
                 }
             };
             let result = tokio::select! { biased; _=stop.cancelled()=>Err("已停止项目任务".into()), result=request=>result };
+            self.progress.finish();
+            notify(app, mid);
             let db = connect(&ws.path)?;
             crate::runner::ledger(
                 &db,
@@ -479,19 +566,26 @@ fn review_sensitive(change: &Change) -> bool {
             })
 }
 
-fn needs_approval(config: &Config, current: &V, tool: &str, changes: &[Change]) -> bool {
-    if tool == "run_command" {
-        return true;
-    }
-    if changes.is_empty() {
+fn needs_approval(
+    config: &Config,
+    current: &V,
+    tool: &str,
+    changes: &[Change],
+    denied: bool,
+) -> bool {
+    let command = tool == "run_command";
+    if !command && changes.is_empty() {
         return false;
     }
     // Neither relaxing preferences mid-task nor a previous auto-approval
     // may override the narrower of the two permissions.
-    config.mode != "apply"
+    denied
+        || config.mode != "apply"
         || [config.approval.as_str(), current.as_str().unwrap_or("ask")]
             .into_iter()
             .any(|policy| match policy {
+                "fullAccess" => false,
+                _ if command => true,
                 "full" => false,
                 "assist" => {
                     matches!(tool, "move_file" | "delete_file")
@@ -539,6 +633,15 @@ async fn boundary(stop: &CancellationToken, pause: &mut watch::Receiver<bool>) -
     }
 }
 
+fn update_step(db: &Connection, mid: i64, step: i64, state: &str, output: &V) -> Result<()> {
+    db.execute(
+        "UPDATE agent_steps SET state=?,output=? WHERE mid=? AND id=?",
+        params![state, output.to_string(), mid, step],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
 fn set_step(
     app: &AppHandle,
     ws: &Workspace,
@@ -547,12 +650,7 @@ fn set_step(
     state: &str,
     output: &V,
 ) -> Result<()> {
-    connect(&ws.path)?
-        .execute(
-            "UPDATE agent_steps SET state=?,output=? WHERE mid=? AND id=?",
-            params![state, output.to_string(), mid, step],
-        )
-        .map_err(err)?;
+    update_step(&connect(&ws.path)?, mid, step, state, output)?;
     notify(app, mid);
     Ok(())
 }
@@ -586,7 +684,7 @@ pub async fn run(
 ) -> Result<()> {
     let system = format!(
         "{system}\n{}\n本机运行环境：{}；终端为 {}，起始目录是项目根目录。命令必须适用于此环境，使用非交互参数。\n优先参考文件（按需要重新读取）：{}",
-        agent_protocol::instructions(&config.mode),
+        agent_protocol::instructions(&config.mode, config.approval == "fullAccess"),
         std::env::consts::OS,
         if cfg!(windows) { "Windows PowerShell" } else { "/bin/sh" },
         json!(config.paths)
@@ -606,7 +704,17 @@ pub async fn run(
                 trim_context(&mut context, &mut task_index, 220_000, usize::MAX);
             }
             let raw = transport
-                .ask(ws, mid, &context, &system, total, &mut calls, &stop)
+                .ask(
+                    app,
+                    ws,
+                    mid,
+                    &context,
+                    &system,
+                    total,
+                    &mut calls,
+                    invalid > 0,
+                    &stop,
+                )
                 .await?;
             let step = match agent_protocol::parse(&raw) {
                 Ok(step) => {
@@ -618,10 +726,15 @@ pub async fn run(
                     if invalid > 1 {
                         return Err(format!("模型连续返回无法执行的操作格式：{error}"));
                     }
-                    context.push(
-                        json!({"user":false,"body":raw.chars().take(12000).collect::<String>()}),
-                    );
-                    context.push(json!({"user":true,"body":format!("操作格式未通过校验，尚未执行。请按系统协议只返回一个完整JSON对象。错误：{error}")}));
+                    // Replaying a large malformed report wastes context and may
+                    // displace the evidence needed to generate a corrected one.
+                    let excerpt = if raw.len() <= 4096 {
+                        raw.as_str()
+                    } else {
+                        "上次回复未通过格式检查，已省略过长的无效回复。"
+                    };
+                    context.push(json!({"user":false,"body":excerpt}));
+                    context.push(json!({"user":true,"body":format!("操作格式未通过校验，尚未执行。错误：{error}。请按系统协议只返回一个完整 JSON 对象。若任务已完成，请用 finish 给出简明报告，避免重复已有步骤。")}));
                     continue;
                 }
             };
@@ -668,13 +781,40 @@ pub async fn run(
             notify(app, mid);
             let operation = async {
                 plan?;
-                boundary(&stop, &mut pause).await?;
-                let current = if mutation {
-                    pref(&connect(&ws.path)?, "approval")?
-                } else {
-                    V::Null
-                };
-                if (denied && mutation) || needs_approval(&config, &current, tool, &changes) {
+                let mut confirmed = false;
+                loop {
+                    boundary(&stop, &mut pause).await?;
+                    // Serialize the live policy check with the durable start
+                    // marker. Never hold a transaction across a user decision.
+                    {
+                        let mut db = connect(&ws.path)?;
+                        let tx = db
+                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                            .map_err(err)?;
+                        bound(&tx, mid)?;
+                        if *pause.borrow() || stop.is_cancelled() {
+                            continue;
+                        }
+                        if confirmed
+                            || !(mutation || tool == "run_command")
+                            || !needs_approval(
+                                &config,
+                                &pref(&tx, "approval")?,
+                                tool,
+                                &changes,
+                                denied,
+                            )
+                        {
+                            let marker = if mutation {
+                                json!({"applying":true})
+                            } else {
+                                V::Null
+                            };
+                            update_step(&tx, mid, step_id, "running", &marker)?;
+                            tx.commit().map_err(err)?;
+                            break;
+                        }
+                    }
                     if !approve(app, ws, mid, step_id, &stop).await? {
                         denied = true;
                         set_step(
@@ -690,15 +830,9 @@ pub async fn run(
                         );
                     }
                     set_step(app, ws, mid, step_id, "approved", &V::Null)?;
+                    confirmed = true;
                 }
-                boundary(&stop, &mut pause).await?;
-                bound(&connect(&ws.path)?, mid)?;
-                let marker = if mutation {
-                    json!({"applying":true})
-                } else {
-                    V::Null
-                };
-                set_step(app, ws, mid, step_id, "running", &marker)?;
+                notify(app, mid);
                 if stop.is_cancelled() {
                     return Err("已停止项目任务".into());
                 }
@@ -785,6 +919,7 @@ pub async fn run(
     let result = tokio::time::timeout(std::time::Duration::from_secs(1800), execute)
         .await
         .unwrap_or_else(|_| Err("本轮项目任务已达到 30 分钟上限，已停止执行".into()));
+    transport.progress.finish();
     ws.agents
         .0
         .lock()
@@ -798,6 +933,37 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn model_progress_tracks_characters_and_only_skips_unchanged_tool_steps() {
+        let progress = Progress::default();
+        let observer = progress.clone();
+        assert_eq!(observer.snapshot(false)["phase"], "processing");
+        progress.begin(1, false);
+        assert_eq!(observer.snapshot(false)["phase"], "waiting");
+        assert!(!progress.receive(""));
+        assert!(progress.receive("新😀"));
+        assert!(!progress.receive("进度"));
+        let snap = observer.snapshot(true);
+        assert_eq!(snap["call"], 1);
+        assert_eq!(snap["receivedChars"], 4);
+        assert_eq!(snap["phase"], "receiving");
+        assert_eq!(snap["paused"], true);
+        assert!(!snap.to_string().contains("进度"));
+        assert!(!same_request(&snap, None));
+        assert!(same_request(&snap, Some(1)));
+        progress.finish();
+        let done = observer.snapshot(false);
+        assert_eq!(done["phase"], "processing");
+        assert!(!same_request(&done, Some(1)));
+        progress.begin(2, true);
+        let retry = observer.snapshot(false);
+        assert_eq!(retry["phase"], "retry");
+        assert_eq!(retry["receivedChars"], 0);
+        assert!(!same_request(&retry, Some(1)));
+        assert!(same_request(&retry, Some(2)));
+        assert!(progress.receive("ok"));
+        assert_eq!(observer.snapshot(false)["retry"], true);
+    }
     #[test]
     fn assistant_mode_respects_sensitive_edits_and_the_stricter_preference() {
         let mut config = Config {
@@ -813,7 +979,13 @@ mod tests {
             after: Some("updated".into()),
         };
         let review = |config: &Config, current: &str, tool: &str, change: &Change| {
-            needs_approval(config, &json!(current), tool, std::slice::from_ref(change))
+            needs_approval(
+                config,
+                &json!(current),
+                tool,
+                std::slice::from_ref(change),
+                false,
+            )
         };
         assert!(!review(&config, "full", "write_file", &change));
         assert!(review(&config, "ask", "write_file", &change));
@@ -838,9 +1010,62 @@ mod tests {
         config.approval = "full".into();
         assert!(!review(&config, "full", "delete_file", &change));
         assert!(review(&config, "assist", "delete_file", &change));
-        assert!(needs_approval(&config, &json!("full"), "run_command", &[]));
+        assert!(needs_approval(
+            &config,
+            &json!("full"),
+            "run_command",
+            &[],
+            false
+        ));
         config.mode = "preview".into();
         assert!(review(&config, "full", "write_file", &change));
+    }
+
+    #[test]
+    fn only_explicit_full_access_at_both_boundaries_can_auto_run_a_command() {
+        let mut config = Config {
+            project: "p".into(),
+            root: PathBuf::new(),
+            mode: "apply".into(),
+            approval: "fullAccess".into(),
+            paths: vec![],
+        };
+        let changes = [Change {
+            path: "demo.rs".into(),
+            before: Some("original".into()),
+            after: None,
+        }];
+        let modes = ["ask", "assist", "full", "fullAccess", "invalid"];
+        for initial in modes {
+            config.approval = initial.into();
+            for current in modes {
+                let saved = json!(current);
+                assert_eq!(
+                    needs_approval(&config, &saved, "run_command", &[], false),
+                    initial != "fullAccess" || current != "fullAccess"
+                );
+                assert_eq!(
+                    needs_approval(&config, &saved, "delete_file", &changes, false),
+                    ![initial, current]
+                        .iter()
+                        .all(|v| matches!(*v, "full" | "fullAccess"))
+                );
+            }
+        }
+        config.approval = "fullAccess".into();
+        for mode in ["apply", "preview", "inspect"] {
+            config.mode = mode.into();
+            let current = json!("fullAccess");
+            for (tool, edits) in [("run_command", &[][..]), ("delete_file", &changes[..])] {
+                assert_eq!(
+                    needs_approval(&config, &current, tool, edits, false),
+                    mode != "apply"
+                );
+                assert!(needs_approval(&config, &current, tool, edits, true));
+                assert!(needs_approval(&config, &V::Null, tool, edits, false));
+            }
+            assert!(!needs_approval(&config, &current, "read_file", &[], true));
+        }
     }
 
     #[test]
@@ -877,6 +1102,41 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[tokio::test]
+    async fn project_permission_must_match_at_start_and_is_reread_after_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = project(&root);
+        let request = json!({"codeMode":"apply","agentProject":"p","agentRoot":root,"agentApproval":"fullAccess"});
+        for saved in ["ask", "assist", "full"] {
+            crate::store::save_pref(&db, "approval", &json!(saved)).unwrap();
+            assert!(prepare(&db, "p", &request).is_err());
+        }
+        crate::store::save_pref(&db, "approval", &json!("fullAccess")).unwrap();
+        let config = prepare(&db, "p", &request).unwrap();
+        let stop = CancellationToken::new();
+        let (pause, mut receiver) = watch::channel(true);
+        let resumed = async {
+            boundary(&stop, &mut receiver).await.unwrap();
+            needs_approval(
+                &config,
+                &pref(&db, "approval").unwrap(),
+                "run_command",
+                &[],
+                false,
+            )
+        };
+        tokio::pin!(resumed);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut resumed)
+                .await
+                .is_err()
+        );
+        crate::store::save_pref(&db, "approval", &json!("full")).unwrap();
+        pause.send_replace(false);
+        assert!(resumed.await);
     }
 
     #[test]

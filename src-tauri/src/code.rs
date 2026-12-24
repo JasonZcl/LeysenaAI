@@ -30,6 +30,7 @@ fn linked(m: &fs::Metadata) -> bool {
 fn allowed(path: &str) -> bool {
     let name = path.to_lowercase();
     if name.contains(['\\', ':', '\0'])
+        || crate::workspace_tools::protected_settings_path(&name, true)
         || name.split('/').any(|s| {
             s.is_empty()
                 || s.starts_with('.')
@@ -58,7 +59,6 @@ fn allowed(path: &str) -> bool {
         "secrets.",
         "credential",
         "password",
-        "appsettings.",
         "private_key",
         "token.json",
         "service-account",
@@ -341,6 +341,10 @@ mod tests {
             "App/Directory.Build.props",
             "App/Directory.Build.targets",
             "types/api.pyi",
+            "src/AppSettings.tsx",
+            "src/AppSettings.jsx",
+            "src/AppSettings.vue",
+            "src/AppSettings.svelte",
             "scripts/setup.cjs",
             "Dockerfile",
             "build-tools/Makefile",
@@ -357,6 +361,10 @@ mod tests {
             "packages/Package.csproj",
             "secrets/Dockerfile",
             "App/appsettings.json",
+            "App/AppSettings.Development.json",
+            "App/AppSettings.tsx.json",
+            "App/AppSettings.tsx/child.tsx",
+            "credentials/AppSettings.tsx",
             ".git/Makefile",
             "App/credentials.props",
         ] {

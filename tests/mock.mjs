@@ -97,6 +97,7 @@ const server = http.createServer((req, res) => {
       "项目代理完整验证",
       "项目代理只读验证",
       "项目代理拒绝验证",
+      "项目代理长报告验证",
     ];
     const agentMarker = agentMarkers.find((marker) =>
       data.messages?.some(
@@ -125,6 +126,11 @@ const server = http.createServer((req, res) => {
           }
         });
       if (
+        (agentMarker === "项目代理长报告验证" &&
+          ((actions.length === 1 &&
+            !current.includes("export const AppSettings")) ||
+            (actions.length === 2 &&
+              !current.includes("操作格式未通过校验")))) ||
         (agentMarker === "项目代理完整验证" &&
           ((actions.length === 4 && !current.includes('"exit_code":1')) ||
             (actions.length === 6 && !current.includes('"exit_code":0')))) ||
@@ -146,6 +152,18 @@ const server = http.createServer((req, res) => {
         timeout_secs: 10,
       };
       const scenarios = {
+        项目代理长报告验证: [
+          {
+            action: "read_file",
+            title: "读取设置组件",
+            path: "src/AppSettings.tsx",
+          },
+          { action: "finish", message: " " },
+          {
+            action: "finish",
+            message: "测试长报告。".repeat(3000) + "核对完毕。",
+          },
+        ],
         项目代理完整验证: [
           { action: "list_files", title: "查看项目文件" },
           { action: "read_file", title: "读取测试文件", path: "demo.rs" },
@@ -199,6 +217,20 @@ const server = http.createServer((req, res) => {
         JSON.stringify({ choices: [{ delta: { content: text } }] }) +
         "\n\n";
       res.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (agentMarker === "项目代理长报告验证" && actions.length === 2) {
+        // Leave enough time to observe the waiting and streaming phases.
+        return setTimeout(() => {
+          res.write(chunk(content.slice(0, split)));
+          setTimeout(
+            () =>
+              res.end(
+                chunk(content.slice(split)) +
+                  'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":15,"completion_tokens":9}}\n\ndata: [DONE]\n\n',
+              ),
+            1100,
+          );
+        }, 1100);
+      }
       res.write(chunk(content.slice(0, split)));
       return setTimeout(
         () =>
@@ -209,6 +241,14 @@ const server = http.createServer((req, res) => {
         15,
       );
     }
+    const gatewayDefaults = current === "网关默认参数验证";
+    const gatewayOverrides = current === "网关自选参数验证";
+    const expectedModel =
+      gatewayDefaults || gatewayOverrides
+        ? "gpt-6.3-astra"
+        : current === "通用选模验证"
+          ? "custom-chat-test"
+          : "offline-test";
     if (
       (current.includes("基于资料起草周报") &&
         (data.messages.length !== 2 || all.includes("本地验证"))) ||
@@ -230,10 +270,16 @@ const server = http.createServer((req, res) => {
       (data.messages?.at(-1)?.content === "核对项目上下文" &&
         (!data.messages[0].content.includes("这是项目指令") ||
           !data.messages[0].content.includes("模拟回复"))) ||
-      data.model !==
-        (current === "通用选模验证" ? "custom-chat-test" : "offline-test") ||
-      (current === "通用选模验证" &&
-        (data.reasoning_effort || data.reasoning || data.service_tier)) ||
+      data.model !== expectedModel ||
+      ((gatewayDefaults || current === "通用选模验证") &&
+        ("reasoning_effort" in data ||
+          "reasoning" in data ||
+          "service_tier" in data)) ||
+      (gatewayOverrides &&
+        (data.reasoning_effort !== "high" ||
+          data.service_tier !== "fast" ||
+          "reasoning" in data)) ||
+      "gatewayOptions" in data ||
       (current === "第二轮" && data.messages.length !== 4)
     ) {
       res.writeHead(400);

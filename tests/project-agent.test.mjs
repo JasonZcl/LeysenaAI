@@ -5,11 +5,108 @@ import {
   continuesCodeTask,
   codeMode,
   projectCodeMode,
+  resolveCodeMode,
   inheritsProjectAgent,
   requireCodeContext,
   projectCommandResult,
   projectStepOutput,
 } from "../src/actions.ts";
+
+test("full access treats project problem reports and goals as direct work", () => {
+  for (const body of [
+    "这个明显有bug",
+    "帮我解决这些问题",
+    "我觉得可以直接改",
+    "按钮点了没反应",
+    "把侧栏换成深色",
+    "检查并修复登录问题",
+    "分析问题并解决",
+    "The send button is broken",
+    "Review and fix the failing tests",
+  ]) {
+    assert.equal(resolveCodeMode(body, "fullAccess", true), "apply", body);
+  }
+  for (const policy of ["ask", "assist", "full"]) {
+    assert.equal(resolveCodeMode("这个明显有bug", policy, true), "inspect");
+    assert.equal(resolveCodeMode("帮我解决这些问题", policy, true), "inspect");
+    assert.equal(
+      resolveCodeMode("直接改", policy, false, "preview"),
+      "preview",
+    );
+  }
+});
+
+test("full access keeps questions, read-only requests and explicit previews scoped", () => {
+  for (const agent of [false, true]) {
+    for (const body of [
+      "只检查，不要修改",
+      "为什么会报错？",
+      "这个问题怎么解决",
+      "这个 bug 怎么办",
+      "请检查代码是否需要修改",
+      "帮我分析这次更新的内容",
+      "review this commit",
+      "请勿对这些文件做任何修改",
+      "谢谢",
+      "不要写回文件",
+      "只读",
+      "Please review without changing any files",
+      "",
+    ]) {
+      assert.equal(
+        resolveCodeMode(body, "fullAccess", agent, "apply"),
+        "inspect",
+        body,
+      );
+    }
+    for (const body of [
+      "先看差异",
+      "先预览修改",
+      "请等我确认再修改",
+      "先等我批准再修改",
+      "只出方案，修复这个函数",
+    ]) {
+      assert.equal(
+        resolveCodeMode(body, "fullAccess", agent, "apply"),
+        "preview",
+        body,
+      );
+    }
+  }
+});
+
+test("direct follow-ups reuse the prior file scope and override its earlier preview", () => {
+  for (const agent of [false, true]) {
+    for (const previous of ["inspect", "preview", "apply"]) {
+      for (const body of [
+        "我觉得可以直接改",
+        "可以直接改吧",
+        "按这个方案做",
+        "直接写回",
+      ]) {
+        assert.equal(
+          continuesCodeTask(agent ? "agent" : "code", "", undefined, body),
+          true,
+        );
+        assert.equal(
+          resolveCodeMode(body, "fullAccess", agent, previous),
+          "apply",
+          body,
+        );
+      }
+      assert.equal(
+        resolveCodeMode("继续", "fullAccess", agent, previous),
+        previous,
+      );
+    }
+  }
+  assert.equal(continuesCodeTask("code", "", false, "我觉得可以直接改"), false);
+  assert.equal(
+    continuesCodeTask("code", "search", undefined, "我觉得可以直接改"),
+    false,
+  );
+  assert.equal(resolveCodeMode("运行测试", "fullAccess", false), "inspect");
+});
 
 test("project continuation preserves read-only and preview scopes", () => {
   for (const previous of ["inspect", "preview", "apply"])

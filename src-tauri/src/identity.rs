@@ -20,9 +20,8 @@ fn context(system: &str, model: &str, provider: &str, connection: &str) -> Strin
     )
 }
 
-fn api_provider(url: &str) -> &'static str {
-    let parsed = reqwest::Url::parse(url).ok();
-    match parsed.as_ref().and_then(|url| url.host_str()) {
+pub(crate) fn api_host_provider(host: Option<&str>) -> Option<&'static str> {
+    Some(match host {
         Some("api.openai.com") => "OpenAI",
         Some("api.anthropic.com") => "Anthropic",
         Some("generativelanguage.googleapis.com") => "Google",
@@ -41,12 +40,14 @@ fn api_provider(url: &str) -> &'static str {
         Some("api.x.ai") => "xAI",
         Some("api.mistral.ai") => "Mistral AI",
         // Protocols, model names and localhost ports do not establish a vendor.
-        _ => "自定义 API 服务",
-    }
+        _ => return None,
+    })
 }
 
 pub fn api(profile: &Profile, system: &str) -> String {
-    let provider = api_provider(&profile.url);
+    let parsed = reqwest::Url::parse(&profile.url).ok();
+    let provider = api_host_provider(parsed.as_ref().and_then(|url| url.host_str()))
+        .unwrap_or("自定义 API 服务");
     let connection = if provider == "OpenRouter" && text(&profile.options, "access") == "openrouter"
     {
         "OpenRouter 账号授权 / API"

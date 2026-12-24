@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { confirm } from "./dialogs";
+import { displayProjectPath } from "./project-progress";
 import {
   api,
   when,
@@ -125,7 +126,7 @@ export function ProjectOptions({
             )}
           </div>
           <small className="path">
-            {f.root?.replace(/^\\\\\?\\/, "") || "尚未绑定本机代码目录"} ·
+            {f.root ? displayProjectPath(f.root) : "尚未绑定本机代码目录"} ·
             目录选择立即生效
           </small>
         </>

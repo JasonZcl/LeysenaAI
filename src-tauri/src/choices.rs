@@ -154,6 +154,28 @@ mod tests {
         );
     }
     #[test]
+    fn custom_responses_model_keeps_optional_controls_when_discovery_is_unavailable() {
+        let mut profile = profile();
+        profile.protocol = "responses".into();
+        profile.model = "gpt-6.3-astra".into();
+        for result in [
+            Err("private error".into()),
+            Ok(vec![json!({"id":"gpt-6.3-astra","name":"GPT-6.3 Astra"})]),
+        ] {
+            let catalog = api_choices(&profile, &profile.model, result);
+            let choice = &catalog["models"][0];
+            assert_eq!(choice["model"], profile.model);
+            assert_eq!(choice["supportedReasoningEfforts"], json!([]));
+            assert_eq!(choice["compatibility"]["serviceTiers"][0]["id"], "fast");
+            assert_eq!(
+                choice["compatibility"]["supportedReasoningEfforts"][4]["reasoningEffort"],
+                "max"
+            );
+            assert!(!catalog.to_string().contains("private error"));
+        }
+    }
+
+    #[test]
     fn successful_api_catalog_does_not_duplicate_requested_model() {
         let result = api_choices(
             &profile(),

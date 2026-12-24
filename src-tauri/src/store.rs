@@ -162,6 +162,12 @@ fn resume(db: &Connection, key: &str) -> Result<usize> {
     )
     .map_err(err)
 }
+const CHAT_FIELDS: &str = "c.*,json_extract(o.options,'$.model') fixedModel,
+    json_extract(o.options,'$.reasoningEffort') reasoningEffort,
+    json_extract(o.options,'$.serviceTier') serviceTier,
+    json_extract(o.options,'$.gatewayOptions') gatewayOptions,
+    (SELECT folder FROM groups WHERE chat=c.id) secondary";
+
 pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     let op = text(a, "op");
     let key = text(a, "id");
@@ -347,7 +353,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
    "jobs":list(db,"SELECT j.*,p.minutes,p.delivery,p.docs,p.tool,x.project,x.locked,b.model fixedModel,b.service,b.service_model FROM jobs j LEFT JOIN plans p ON p.id=j.id LEFT JOIN job_context x ON x.job=j.id LEFT JOIN bindings b ON b.job=j.id ORDER BY at",[])?,
   })),
   "chats"=>{
-   let cols="SELECT c.*,(SELECT json_extract(options,'$.model') FROM chat_options WHERE chat=c.id) fixedModel,(SELECT json_extract(options,'$.reasoningEffort') FROM chat_options WHERE chat=c.id) reasoningEffort,(SELECT json_extract(options,'$.serviceTier') FROM chat_options WHERE chat=c.id) serviceTier,(SELECT folder FROM groups WHERE chat=c.id) secondary,f.name AS folderName FROM chats c LEFT JOIN folders f ON f.id=c.folder";
+   let cols=format!("SELECT {CHAT_FIELDS},f.name AS folderName FROM chats c LEFT JOIN chat_options o ON o.chat=c.id LEFT JOIN folders f ON f.id=c.folder");
    let order="ORDER BY c.pinned DESC,c.updated DESC LIMIT 50 OFFSET ?";
    return if term.is_empty() && key.is_empty(){
     let scope=if a["personal"]==true {"WHERE coalesce(c.folder,'')='' AND NOT EXISTS(SELECT 1 FROM groups WHERE chat=c.id)"}else{""};
@@ -356,7 +362,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     list(db,&format!("{cols} WHERE (?1='' OR c.folder=?1 OR EXISTS(SELECT 1 FROM groups WHERE chat=c.id AND folder=?1)) AND (?2='' OR instr(lower(c.title),lower(?2)) OR instr(lower(f.name),lower(?2)) OR EXISTS(SELECT 1 FROM groups g JOIN folders gf ON gf.id=g.folder WHERE g.chat=c.id AND instr(lower(gf.name),lower(?2))) OR EXISTS(SELECT 1 FROM messages m WHERE m.chat=c.id AND instr(lower(m.body),lower(?2)))) {order}"),params![key,term,offset])
    }
   }
-  "chat"=>return list(db,"SELECT c.*,(SELECT json_extract(options,'$.model') FROM chat_options WHERE chat=c.id) fixedModel,(SELECT json_extract(options,'$.reasoningEffort') FROM chat_options WHERE chat=c.id) reasoningEffort,(SELECT json_extract(options,'$.serviceTier') FROM chat_options WHERE chat=c.id) serviceTier,(SELECT folder FROM groups WHERE chat=c.id) secondary FROM chats c WHERE id=?",[key]),
+  "chat"=>return list(db,&format!("SELECT {CHAT_FIELDS} FROM chats c LEFT JOIN chat_options o ON o.chat=c.id WHERE c.id=?"),[key]),
   "messages"=>{
    let before=a["before"].as_i64().unwrap_or(i64::MAX);
    return list(db,"SELECT * FROM (SELECT id,user,body,created,model,state,notice,workflow,coalesce((SELECT m.favorite FROM message_scope s JOIN messages m ON m.id=s.source WHERE s.mid=messages.id AND s.kind='delivery'),favorite) favorite,input,output,elapsed,
@@ -533,11 +539,26 @@ pub fn pref(db: &Connection, key: &str) -> Result<V> {
         .query_row("SELECT value FROM prefs WHERE name=?", [key], |r| r.get(0))
         .optional()
         .map_err(err)?;
-    Ok(raw
+    let value = raw
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(V::Null))
+        .unwrap_or(V::Null);
+    // Never interpret an unrecognized value from an older or damaged database
+    // as permission to skip approval. Missing preferences keep the ask default.
+    if key == "approval" && !valid_approval(&value) {
+        return Ok(V::Null);
+    }
+    Ok(value)
+}
+fn valid_approval(value: &V) -> bool {
+    matches!(
+        value.as_str(),
+        Some("ask" | "assist" | "full" | "fullAccess")
+    )
 }
 pub fn save_pref(db: &Connection, key: &str, value: &V) -> Result<()> {
+    if key == "approval" && !valid_approval(value) {
+        return Err("无效的操作权限".into());
+    }
     db.execute(
         "INSERT OR REPLACE INTO prefs VALUES(?,?)",
         params![key, value.to_string()],
@@ -545,6 +566,37 @@ pub fn save_pref(db: &Connection, key: &str, value: &V) -> Result<()> {
     .map_err(err)?;
     Ok(())
 }
+
+#[test]
+fn approval_accepts_only_known_modes_and_retains_legacy_file_access() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    assert_eq!(pref(&db, "approval").unwrap(), V::Null);
+    for value in ["ask", "assist", "fullAccess", "full"] {
+        save_pref(&db, "approval", &json!(value)).unwrap();
+        assert_eq!(pref(&db, "approval").unwrap(), value);
+    }
+    for value in [
+        V::Null,
+        json!(true),
+        json!("fullaccess"),
+        json!({"mode":"fullAccess"}),
+    ] {
+        assert!(query(
+            &mut db,
+            &json!({"op":"savePref","id":"approval","value":value})
+        )
+        .is_err());
+        assert_eq!(pref(&db, "approval").unwrap(), "full");
+    }
+    db.execute(
+        "UPDATE prefs SET value=? WHERE name='approval'",
+        [json!("unknown").to_string()],
+    )
+    .unwrap();
+    assert_eq!(pref(&db, "approval").unwrap(), V::Null);
+}
+
 fn ids(v: &V, limit: usize) -> Result<String> {
     let val = if v.is_string() {
         serde_json::from_str(text(&json!({"v":v}), "v")).map_err(err)?

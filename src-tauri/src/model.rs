@@ -43,7 +43,9 @@ pub fn valid_option(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 pub fn selection(a: &V) -> Result<V> {
-    let model = text(a, "model");
+    chat_selection(text(a, "model"), a)
+}
+pub fn chat_selection(model: &str, a: &V) -> Result<V> {
     if !valid_model(model) {
         return Err("请检查模型 ID".into());
     }
@@ -55,6 +57,13 @@ pub fn selection(a: &V) -> Result<V> {
             Some(V::String(value)) if valid_option(value) => out[key] = value.clone().into(),
             _ => return Err("模型思考强度或速度选项无效".into()),
         }
+    }
+    // Gateway parameters are opt-in per chat. Do not infer permission from
+    // an old profile, or carry it through a reset with no explicit options.
+    if a["gatewayOptions"] == true
+        && (out["reasoningEffort"].is_string() || out["serviceTier"].is_string())
+    {
+        out["gatewayOptions"] = true.into();
     }
     Ok(out)
 }
@@ -344,17 +353,15 @@ impl Profile {
                 return Err("模型 ID 无效".into());
             }
             if model != self.model {
-                for key in ["reasoningEffort", "serviceTier"] {
+                for key in ["reasoningEffort", "serviceTier", "gatewayOptions"] {
                     self.options[key] = V::Null;
                 }
             }
             self.model = model.to_string();
         }
         if selection.is_object() {
-            let selected = crate::model::selection(
-                &json!({"model":self.model,"serviceTier":selection["serviceTier"],"reasoningEffort":selection["reasoningEffort"]}),
-            )?;
-            for k in ["serviceTier", "reasoningEffort"] {
+            let selected = chat_selection(&self.model, selection)?;
+            for k in ["serviceTier", "reasoningEffort", "gatewayOptions"] {
                 self.options[k] = selected[k].clone();
             }
         }
@@ -784,6 +791,38 @@ mod tests {
         profile.select("another-model", &V::Null).unwrap();
         assert!(profile.options["reasoningEffort"].is_null());
         assert!(profile.options["serviceTier"].is_null());
+        assert_eq!(profile.options["requestStreamUsage"], true);
+    }
+    #[test]
+    fn gateway_options_are_scoped_to_explicit_chat_choices() {
+        let mut profile = Profile {
+            model: "gpt-6.3-astra".into(),
+            protocol: "responses".into(),
+            url: "https://proxy.example/v1".into(),
+            key: String::new(),
+            options: json!({"requestStreamUsage":true}),
+        };
+        let choice = json!({"model":profile.model,"gatewayOptions":true,"reasoningEffort":"high","serviceTier":"fast"});
+        assert!(options(&choice, true).get("gatewayOptions").is_none());
+        profile.select("", &selection(&choice).unwrap()).unwrap();
+        assert_eq!(
+            chat_selection(&profile.model, &profile.options).unwrap(),
+            choice
+        );
+        profile
+            .select(
+                "",
+                &json!({"gatewayOptions":true,"reasoningEffort":"","serviceTier":""}),
+            )
+            .unwrap();
+        assert!(profile.options["gatewayOptions"].is_null());
+        assert_eq!(
+            chat_selection(&profile.model, &profile.options).unwrap(),
+            json!({"model":profile.model})
+        );
+        profile.select("", &choice).unwrap();
+        profile.select("unknown", &V::Null).unwrap();
+        assert!(profile.options["gatewayOptions"].is_null());
         assert_eq!(profile.options["requestStreamUsage"], true);
     }
     #[test]

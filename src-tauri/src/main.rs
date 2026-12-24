@@ -149,6 +149,8 @@ async fn action(window: tauri::WebviewWindow, app: AppHandle, a: V) -> Result<V>
               let dir=ws.path.with_file_name("code");
               std::fs::create_dir(&dir).map_err(err)?;
               std::fs::write(dir.join("demo.rs"),"before").map_err(err)?;
+              std::fs::create_dir(dir.join("src")).map_err(err)?;
+              std::fs::write(dir.join("src/AppSettings.tsx"),"export const AppSettings = () => null;").map_err(err)?;
               let root=dir.canonicalize().map_err(err)?.to_string_lossy().into_owned();
               db.execute("UPDATE projects SET root=? WHERE id='test-project'",[&root]).map_err(err)?;
               Ok(root.into())

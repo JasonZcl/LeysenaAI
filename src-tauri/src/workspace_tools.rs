@@ -157,7 +157,23 @@ fn check_root(root: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn component_allowed(part: &str) -> bool {
+// Both project tools and the selected-file editor pass lowercase names here.
+// Only exact UI component filenames are exempt, never a parent directory,
+// environment-qualified configuration, backup, or compound extension.
+pub(crate) fn protected_settings_path(lower: &str, is_file: bool) -> bool {
+    if !lower.contains("appsettings.") {
+        return false;
+    }
+    let (parent, leaf) = lower.rsplit_once('/').unwrap_or(("", lower));
+    !is_file
+        || parent.contains("appsettings.")
+        || !matches!(
+            leaf,
+            "appsettings.tsx" | "appsettings.jsx" | "appsettings.vue" | "appsettings.svelte"
+        )
+}
+
+fn component_allowed(part: &str, is_file: bool) -> bool {
     let lower = part.to_lowercase();
     let base = lower.split('.').next().unwrap_or("");
     if part.is_empty()
@@ -193,6 +209,7 @@ fn component_allowed(part: &str) -> bool {
                 | "venv"
         )
         || lower.starts_with(".env")
+        || protected_settings_path(&lower, is_file)
         || [
             "credential",
             "private_key",
@@ -200,7 +217,6 @@ fn component_allowed(part: &str) -> bool {
             "service-account",
             "service_account",
             "secrets.",
-            "appsettings.",
             "password",
             "id_rsa",
             "id_ed25519",
@@ -250,7 +266,12 @@ fn relative(name: &str, allow_root: bool) -> Result<&str> {
     if allow_root && matches!(name, "" | ".") {
         return Ok("");
     }
-    if name.len() > 1024 || !name.split('/').all(component_allowed) {
+    if name.len() > 1024
+        || !name
+            .rsplit('/')
+            .enumerate()
+            .all(|(index, part)| component_allowed(part, index == 0))
+    {
         return Err("路径无效，或属于凭据、链接、依赖及构建目录".into());
     }
     Ok(name)
@@ -275,7 +296,13 @@ fn resolve(root: &Path, name: &str, allow_root: bool) -> Result<PathBuf> {
                     .strip_prefix(root)
                     .map_err(err)?
                     .components()
-                    .all(|part| part.as_os_str().to_str().is_some_and(component_allowed))
+                    .rev()
+                    .enumerate()
+                    .all(|(index, part)| {
+                        part.as_os_str().to_str().is_some_and(|name| {
+                            component_allowed(name, index == 0 && meta.is_file())
+                        })
+                    })
                 {
                     return Err("文件实际路径属于凭据、依赖或构建目录".into());
                 }
@@ -373,7 +400,7 @@ impl WorkspaceTools {
                 }
                 let entry = entry.map_err(err)?;
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !component_allowed(&name) {
+                if !component_allowed(&name, entry.file_type().map_err(err)?.is_file()) {
                     continue;
                 }
                 let path = if prefix.is_empty() {
@@ -1198,6 +1225,63 @@ mod tests {
         );
     }
     #[test]
+    fn settings_components_are_visible_without_exposing_configuration_or_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let visible = [
+            "src/AppSettings.jsx",
+            "src/AppSettings.svelte",
+            "src/AppSettings.tsx",
+            "src/AppSettings.vue",
+        ];
+        let hidden = [
+            "appsettings.json",
+            "src/AppSettings.Development.json",
+            "src/AppSettings.tsx.json",
+            "src/AppSettings.Production.tsx",
+            "config/AppSettings.tsx/Component.tsx",
+            "credentials/AppSettings.tsx",
+        ];
+        for name in visible.iter().chain(&hidden) {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "fixture marker").unwrap();
+        }
+        let mut tools = WorkspaceTools::new(root).unwrap();
+        let list = tools.query(&json!({"tool":"list_files"})).unwrap();
+        assert_eq!(list["files"], json!(visible));
+        let search = tools
+            .query(&json!({"tool":"search","query":"marker"}))
+            .unwrap();
+        let found: Vec<_> = search["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| text(item, "path"))
+            .collect();
+        assert_eq!(found, visible);
+        for path in visible {
+            let result = tools
+                .query(&json!({"tool":"read_file","path":path}))
+                .unwrap();
+            assert_eq!(result["content"], "fixture marker");
+        }
+        for path in hidden {
+            assert!(
+                tools
+                    .query(&json!({"tool":"read_file","path":path}))
+                    .is_err(),
+                "{path}"
+            );
+        }
+        assert!(tools
+            .query(&json!({"tool":"list_files","path":"config/AppSettings.tsx"}))
+            .is_err());
+        assert!(tools
+            .plan(&json!({"tool":"write_file","path":"new/AppSettings.tsx/demo.js","content":"x"}))
+            .is_err());
+    }
+    #[test]
     fn queries_are_bounded_and_search_does_not_grant_write() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("large.txt"), "needle 中文\n".repeat(20000)).unwrap();
@@ -1466,7 +1550,7 @@ mod tests {
             }
             let short = PathBuf::from(std::ffi::OsString::from_wide(&output[..count as usize]));
             let component = short.file_name()?.to_str()?.to_owned();
-            component_allowed(&component).then_some(component)
+            component_allowed(&component, true).then_some(component)
         }
         let dir = tempfile::tempdir().unwrap();
         let protected_file = dir.path().join("secrets.json");

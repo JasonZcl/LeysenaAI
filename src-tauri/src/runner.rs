@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 pub struct Generation {
     pub mid: i64,
+    pub progress: crate::agent::Progress,
     pub stop: CancellationToken,
     pub pause: watch::Sender<bool>,
 }
@@ -179,7 +180,7 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
     }
     if tool == "image" {
         // Chat controls apply to text generation, not the image service.
-        for key in ["reasoningEffort", "serviceTier"] {
+        for key in ["reasoningEffort", "serviceTier", "gatewayOptions"] {
             service_profile.options[key] = V::Null;
         }
     }
@@ -301,8 +302,7 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
         .map_err(err)?;
     }
     if (run.is_some() || a["selection"].is_object()) && !bound && !quotes {
-        let mut opts = model::options(&profile.options, false);
-        opts["model"] = profile.model.clone().into();
+        let opts = model::chat_selection(&profile.model, &profile.options)?;
         tx.execute(
             "INSERT OR REPLACE INTO chat_options VALUES(?,?)",
             params![key, opts.to_string()],
@@ -455,10 +455,12 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
     tx.commit().map_err(err)?;
     let stop = CancellationToken::new();
     let (pause, paused) = watch::channel(false);
+    let progress = crate::agent::Progress::default();
     active.insert(
         key.clone(),
         Generation {
             mid,
+            progress: progress.clone(),
             stop: stop.clone(),
             pause,
         },
@@ -496,6 +498,7 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
                     config,
                     mid,
                     crate::agent::Transport {
+                        progress: &progress,
                         profile: &profile,
                         profile_id: &profile_key,
                         client: &client,
@@ -713,6 +716,15 @@ pub(crate) fn next(at: i64, repeat: &str, current: i64) -> Option<i64> {
     }
     None
 }
+// Scheduled work has no project execution permission. Full access only
+// inherits the existing network behavior of the legacy automatic-file mode.
+fn scheduled_network_allowed(permission: &str, sensitive: bool) -> bool {
+    match permission {
+        "full" | "fullAccess" => true,
+        "assist" => !sensitive,
+        _ => false,
+    }
+}
 pub fn job(app: &AppHandle, db: &mut Connection, k: &str, manual: bool) -> Result<V> {
     static CLAIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _claim = CLAIM.lock().map_err(err)?;
@@ -810,12 +822,17 @@ pub fn job(app: &AppHandle, db: &mut Connection, k: &str, manual: bool) -> Resul
         Err("模型已更改，请编辑并重新保存计划".to_string())
     } else if !text(job, "delivery").is_empty() && !chat_exists(db, text(job, "delivery"))? {
         Err("结果接收会话已删除，请重新绑定".to_string())
-    } else if !manual && crate::stock::matches(text(job, "prompt")) && permission == "ask" {
+    } else if !manual
+        && crate::stock::matches(text(job, "prompt"))
+        && !scheduled_network_allowed(permission, false)
+    {
         Err("行情联网需要本次确认，请选择立即执行".into())
     } else if !manual
         && job["tool"] == "search"
-        && (permission == "ask"
-            || permission == "assist" && (!expected.is_empty() || job["service"] != job["profile"]))
+        && !scheduled_network_allowed(
+            permission,
+            !expected.is_empty() || job["service"] != job["profile"],
+        )
     {
         Err("联网操作需要本次批准，请选择立即执行".to_string())
     } else if docs.as_array().unwrap().len() != expected.len() {
@@ -924,6 +941,17 @@ mod tests {
             controlled(stop, pause.subscribe(), async { 42 }).await,
             None
         );
+    }
+    #[test]
+    fn scheduled_network_permissions_are_explicit() {
+        for sensitive in [false, true] {
+            for mode in ["ask", "unknown", ""] {
+                assert!(!scheduled_network_allowed(mode, sensitive));
+            }
+            assert_eq!(scheduled_network_allowed("assist", sensitive), !sensitive);
+            assert!(scheduled_network_allowed("full", sensitive));
+            assert!(scheduled_network_allowed("fullAccess", sensitive));
+        }
     }
     #[test]
     fn schedule_catches_up_once() {

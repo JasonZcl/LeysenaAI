@@ -1,7 +1,4 @@
-export type ModelChoice = {
-  model: string;
-  displayName: string;
-  description?: string;
+export type GenerationOptions = {
   defaultReasoningEffort?: string;
   supportedReasoningEfforts: {
     reasoningEffort: string;
@@ -9,6 +6,12 @@ export type ModelChoice = {
   }[];
   serviceTiers: { id: string; label: string; description?: string }[];
   defaultServiceTier?: string;
+};
+export type ModelChoice = GenerationOptions & {
+  model: string;
+  displayName: string;
+  description?: string;
+  compatibility?: GenerationOptions;
 };
 export type ModelCatalog = {
   models: ModelChoice[];

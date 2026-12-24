@@ -46,14 +46,33 @@
 .projectRunHeader > div {
   display: flex;
   flex: 1;
+  min-width: 0;
   flex-direction: column;
   gap: 2px;
 }
 .projectRunHeader small,
 .projectRunHeader > span,
+.projectRunProgress,
 .projectRunRoot {
   color: var(--muted);
   font-size: 12px;
+}
+.projectRunHeader > span {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.projectRunProgress {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  font-variant-numeric: tabular-nums;
+}
+.projectRunProgress span {
+  overflow-wrap: anywhere;
+}
+.projectRunHeader .projectRunWaitHint {
+  margin-top: 3px;
+  color: var(--text);
 }
 .projectRunRoot {
   padding: 0 15px 12px;
@@ -81,7 +100,20 @@
 }
 .projectRunStep > summary > span {
   flex: 1;
+  min-width: 0;
   overflow-wrap: anywhere;
+}
+.projectRunProblem {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin-top: 3px;
+  color: var(--danger);
+  font-size: 12px;
+}
+.projectRunStep[open] .projectRunProblem {
+  display: none;
 }
 .projectRunStep > summary > small {
   color: var(--muted);
@@ -144,17 +176,197 @@
   gap: 8px;
   padding-top: 9px;
 }
+.projectRunHeader > span:not(:empty),
+.projectRunStep > summary > small {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--shade);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.projectRunStep[data-state="running"] > summary > small,
+.projectRunStep[data-state="approved"] > summary > small,
+.projectRunStep[data-state="waiting"] > summary > small {
+  color: var(--accent);
+  background: var(--active);
+}
+.projectRunStep[data-state="error"] > summary > small,
+.projectRunStep[data-state="interrupted"] > summary > small {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+.projectRunStep > summary > svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+.projectRunStep[data-state="done"] > summary > svg,
+.projectRunStep[data-state="running"] > summary > svg {
+  color: var(--accent);
+}
+.projectRunStep[data-state="error"] > summary > svg {
+  color: var(--danger);
+}
+.projectRunStep > summary::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  margin: 0 3px;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: rotate(-45deg);
+}
+.projectRunStep[open] > summary::after {
+  transform: rotate(45deg);
+}
+.projectRunStepBody > small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.projectRunCommand,
 .projectRunDiff {
-  margin: 6px 0;
+  margin: 9px 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+}
+.projectRunCommandBar,
+.projectRunDiff > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  background: var(--shade);
+  font-size: 12px;
+}
+.projectRunCommandBar {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding-block: 5px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line);
+}
+.projectRunCommandBar .projectRunCopy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--paper);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.projectRunCopy > svg,
+.projectRunDiff > summary > svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+.projectRunCommandBar .projectRunCopy:hover:not(:disabled),
+.projectRunCommandBar .projectRunCopy[data-status="copied"] {
+  color: var(--accent);
+  background: var(--active);
+  border-color: var(--accent);
+}
+.projectRunCommandBar .projectRunCopy[data-status="failed"] {
+  color: var(--danger);
+}
+.projectRunCommand > .projectRunOutput,
+.projectRunDiff > .patch {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  color: var(--text);
 }
 .projectRunDiff > summary {
   cursor: pointer;
+  list-style: none;
   overflow-wrap: anywhere;
 }
-.projectRunDiff > summary > span {
+.projectRunDiff > summary::-webkit-details-marker {
+  display: none;
+}
+.projectRunDiff > summary:hover {
+  background: var(--active);
+}
+.projectRunDiff > summary > svg {
   color: var(--muted);
+  transform: rotate(-90deg);
+}
+.projectRunDiff[open] > summary {
+  border-bottom: 1px solid var(--line);
+}
+.projectRunDiff[open] > summary > svg {
+  transform: rotate(0);
+}
+.projectRunDiffPath {
+  min-width: 0;
+  flex: 1;
+  font-weight: 500;
+}
+.projectRunDiffKind,
+.projectRunDiffToggle {
+  flex-shrink: 0;
+  white-space: nowrap;
   font-size: 11px;
-  margin-left: 8px;
+}
+.projectRunDiffKind {
+  padding: 2px 6px;
+  border-radius: 5px;
+  color: var(--muted);
+  background: var(--paper);
+}
+.projectRunDiffKind[data-kind="add"],
+.projectRunDiffToggle {
+  color: var(--accent);
+}
+.projectRunDiffKind[data-kind="del"] {
+  color: var(--danger);
+}
+.projectRunDiff > .projectRunHint,
+.projectRunFullFiles {
+  padding: 8px 11px;
+}
+.projectRunFullFiles > small {
+  color: var(--muted);
+}
+.projectRunFullFiles summary {
+  cursor: pointer;
+  padding: 6px 0;
+}
+.projectRun summary:focus-visible,
+.projectRun button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.projectRunActions {
+  flex-wrap: wrap;
+}
+@media (max-width: 650px) {
+  .projectRunStep > summary,
+  .projectRunDiff > summary {
+    gap: 6px;
+    padding-inline: 9px;
+  }
+  .projectRunStepBody {
+    padding-inline: 9px;
+  }
+  .projectRunDiff > summary {
+    flex-wrap: wrap;
+  }
+  .projectRunDiffPath {
+    min-width: 6em;
+  }
 }
 .projectRunError {
   display: flex;

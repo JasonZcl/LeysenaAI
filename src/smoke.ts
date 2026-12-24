@@ -1,4 +1,6 @@
 import { api, type Meta, type Msg, type Chat, readFile } from "./core";
+import type { CodeMode } from "./actions";
+import type { ApprovalMode } from "./approval";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export async function run() {
   const previewModelOptions = await api<boolean>("testPreview");
@@ -121,6 +123,78 @@ export async function run() {
       () => !document.querySelector('[role="dialog"][aria-label="设置"]'),
       "settings-closed",
     );
+  };
+  const approvalTrigger = () =>
+    document.querySelector<HTMLButtonElement>(
+      '.approvalTrigger[aria-label="操作权限"]',
+    );
+  const approvalPopup = () =>
+    document.querySelector<HTMLElement>(".approvalPopover");
+  const approvalReady = (mode: ApprovalMode) =>
+    approvalTrigger()?.dataset.mode === mode && !approvalTrigger()!.disabled;
+  const openApproval = async (mode: ApprovalMode) => {
+    await wait(() => approvalReady(mode), "approval-trigger-" + mode);
+    approvalTrigger()!.click();
+    await wait(
+      () =>
+        !!approvalPopup() &&
+        approvalTrigger()?.getAttribute("aria-expanded") === "true",
+      "approval-popup-" + mode,
+    );
+    const menu = approvalPopup()!;
+    const box = menu.getBoundingClientRect();
+    const anchor = approvalTrigger()!.getBoundingClientRect();
+    const entries = [
+      ...menu.querySelectorAll<HTMLButtonElement>(
+        'button[role="menuitemradio"]',
+      ),
+    ];
+    if (
+      entries.map((entry) => entry.dataset.mode).join(",") !==
+        "ask,assist,fullAccess" ||
+      entries.some(
+        (entry) =>
+          entry.getAttribute("aria-checked") !==
+          String(entry.dataset.mode === mode),
+      ) ||
+      box.left < 0 ||
+      box.top < 0 ||
+      box.right > innerWidth ||
+      box.bottom > innerHeight ||
+      (box.top < anchor.bottom && box.bottom > anchor.top) ||
+      menu.scrollWidth > menu.clientWidth + 1 ||
+      confirmation()
+    )
+      throw Error("approval options, selection or popup geometry incorrect");
+    return menu;
+  };
+  const chooseApproval = async (
+    from: ApprovalMode,
+    to: Exclude<ApprovalMode, "full">,
+    decision: "cancel" | "accept" = "accept",
+  ) => {
+    const menu = await openApproval(from);
+    menu.querySelector<HTMLButtonElement>(`button[data-mode="${to}"]`)!.click();
+    if (to === "fullAccess" && from !== to) {
+      await wait(() => !!confirmation(), "approval-full-confirm-" + decision);
+      if (
+        !confirmation()!.textContent?.includes("终端命令") ||
+        !confirmation()!.textContent?.includes("网络") ||
+        approvalTrigger()!.dataset.mode !== from ||
+        (await api<string>("pref", { id: "approval" })) !== from
+      )
+        throw Error(
+          "full access missing disclosure or granted before approval",
+        );
+      confirmButton(decision).click();
+    }
+    const expected = decision === "cancel" ? from : to;
+    await wait(
+      () => !approvalPopup() && !confirmation() && approvalReady(expected),
+      "approval-menu-saved-" + expected,
+    );
+    if ((await api<string>("pref", { id: "approval" })) !== expected)
+      throw Error("approval preference and composer disagree");
   };
   try {
     const cleanChat = () =>
@@ -340,6 +414,7 @@ export async function run() {
     );
     if ((await api<string | null>("pref", { id: "approval" })) !== "assist")
       throw Error("explicit confirmation did not save permission");
+    await wait(() => approvalReady("assist"), "approval-settings-to-composer");
     changeSelect(approval, "ask");
     await wait(() => approval.value === "ask", "permission-reset-draft");
     saveTools().click();
@@ -388,6 +463,27 @@ export async function run() {
     )
       throw Error("data operations remained in model connection sidebar");
     await closeSettings();
+    await openApproval("ask");
+    escape();
+    await wait(
+      () => !approvalPopup() && document.activeElement === approvalTrigger(),
+      "approval-escape-restores-focus",
+    );
+    await chooseApproval("ask", "assist");
+    (await openApproval("assist"))
+      .querySelector<HTMLButtonElement>("header button")!
+      .click();
+    await wait(
+      () =>
+        !approvalPopup() &&
+        document.querySelector<HTMLSelectElement>(
+          ".controlEmbedded .panel > select",
+        )?.value === "assist",
+      "approval-composer-to-settings",
+    );
+    await closeSettings();
+    await chooseApproval("assist", "fullAccess", "cancel");
+    await chooseApproval("assist", "ask");
     const draftBox = document.querySelector<HTMLTextAreaElement>("#prompt")!;
     set(draftBox, "登录草稿");
     await sleep(80);
@@ -402,7 +498,6 @@ export async function run() {
     );
     centerButton("使用 ChatGPT 登录")!.click();
     await wait(() => !!button("取消登录"), "chatgpt-pending");
-    await sleep(130);
     button("取消登录")!.click();
     await wait(
       () => !button("取消登录") && !!centerButton("使用 ChatGPT 登录"),
@@ -567,28 +662,33 @@ export async function run() {
       document.querySelector<HTMLButtonElement>(
         '.modelQuickPopover button[aria-label="切换模型"]',
       );
+    const modelItems = () =>
+      Array.from(
+        document.querySelectorAll<HTMLButtonElement>(
+          '.modelQuickPopover button[data-model]:not([aria-label="切换模型"])',
+        ),
+      );
+    const currentQuickModel = () =>
+      modelSwitch()?.dataset.model ??
+      modelItems().find((item) => item.getAttribute("aria-pressed") === "true")
+        ?.dataset.model;
     const quickIdle = () =>
       !!quickPopover() &&
       quickPopover()!.dataset.saving !== "true" &&
       quickPopover()!.getAttribute("aria-busy") !== "true";
     const openModelList = async () => {
-      modelSwitch()!.click();
+      modelSwitch()?.click();
       await wait(
-        () =>
-          !!document.querySelector(
-            '.modelQuickPopover button[data-model]:not([aria-label="切换模型"])',
-          ),
+        () => quickIdle() && modelItems().length > 0,
         "quick-model-list",
       );
     };
     const selectOption = async (label: string, value: string) => {
       if (label === "模型") {
         await openModelList();
-        const item = [
-          ...document.querySelectorAll<HTMLButtonElement>(
-            '.modelQuickPopover button[data-model]:not([aria-label="切换模型"])',
-          ),
-        ].find((button) => button.dataset.model === value);
+        const item = modelItems().find(
+          (button) => button.dataset.model === value,
+        );
         if (!item) throw Error("model option missing: " + value);
         item.click();
       } else if (label === "思考强度") {
@@ -626,7 +726,8 @@ export async function run() {
         () =>
           quickIdle() &&
           (label === "模型"
-            ? modelSwitch()?.dataset.model === value
+            ? currentQuickModel() === value &&
+              generationButton().dataset.model === value
             : label === "思考强度"
               ? effortField()?.getAttribute("aria-valuetext") === value
               : speedField()?.dataset.value === value),
@@ -636,7 +737,7 @@ export async function run() {
     const openOptions = async () => {
       generationButton().click();
       await wait(
-        () => quickIdle() && !!modelSwitch(),
+        () => quickIdle() && (!!modelSwitch() || modelItems().length > 0),
         "chat-model-options-loaded",
       );
     };
@@ -917,6 +1018,14 @@ export async function run() {
       "acp-options-reply",
     );
     await wait(() => !generationButton().disabled, "acp-options-ready");
+    await wait(
+      () => usageButton().getAttribute("aria-busy") === "false",
+      "usage-client-prefetch-ready",
+    );
+    // switchTo schedules composer focus on the next frame after a new chat.
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => resolve()),
+    );
     usageButton().click();
     try {
       await wait(
@@ -1121,25 +1230,45 @@ export async function run() {
       await sleep(80);
       document.getElementById("send")!.click();
     }
-    await openOptions();
-    if (effortField() || speedField())
-      throw Error("unknown API exposed unsupported advanced options");
-    await openModelList();
-    set(
-      document.querySelector<HTMLInputElement>(
+    const manualModelField = () =>
+      quickPopover()?.querySelector<HTMLInputElement>(
         'input[aria-label="自定义模型 ID"]',
-      )!,
-      "custom-chat-test",
-    );
-    await sleep(80);
-    [...quickPopover()!.querySelectorAll<HTMLButtonElement>("button")]
-      .find((button) => button.textContent?.trim() === "使用")!
-      .click();
-    await wait(
-      () =>
-        quickIdle() && generationButton().dataset.model === "custom-chat-test",
-      "manual-api-model-ready",
-    );
+      );
+    const checkDirectModelList = () => {
+      if (
+        modelSwitch() ||
+        effortField() ||
+        speedField() ||
+        quickPopover()?.querySelector(
+          '[aria-label="返回模型设置"], .modelQuickCompatibility',
+        ) ||
+        !manualModelField() ||
+        !modelItems().length ||
+        currentQuickModel() !== generationButton().dataset.model
+      )
+        throw Error(
+          "unknown API must open directly to the editable model list",
+        );
+    };
+    const useManualModel = async (model: string) => {
+      const field = manualModelField()!;
+      set(field, model);
+      await sleep(80);
+      field
+        .form!.querySelector<HTMLButtonElement>('button[type="submit"]')!
+        .click();
+      await wait(
+        () =>
+          quickIdle() &&
+          generationButton().dataset.model === model &&
+          currentQuickModel() === model,
+        "manual-api-model-ready-" + model,
+      );
+    };
+    await openOptions();
+    checkDirectModelList();
+    await useManualModel("custom-chat-test");
+    checkDirectModelList();
     await closeOptions();
     await send("通用选模验证");
     await wait(
@@ -1159,9 +1288,86 @@ export async function run() {
         .model !== "offline-test"
     )
       throw Error("API chat options leaked into connection defaults");
+    const gatewayModel = "gpt-6.3-astra";
+    const gatewayDefault = () =>
+      effortField()?.value === "0" &&
+      effortField()?.getAttribute("aria-valuetext") === "Default" &&
+      speedField()?.dataset.value === "";
+    const gatewayReply = async (prompt: string) => {
+      const count = document.querySelectorAll(".bot .md").length;
+      await send(prompt);
+      await wait(() => {
+        const replies = document.querySelectorAll(".bot .md");
+        return (
+          replies.length === count + 1 &&
+          !!replies[count].textContent?.includes("模拟回复") &&
+          !generationButton().disabled
+        );
+      }, prompt);
+    };
+    await openOptions();
+    checkDirectModelList();
+    await useManualModel(gatewayModel);
+    const gatewayBounds = quickPopover()!.getBoundingClientRect();
+    const gatewayAnchor = generationButton().getBoundingClientRect();
+    if (
+      !gatewayDefault() ||
+      gatewayBounds.width > 320 ||
+      gatewayBounds.height > 155 ||
+      gatewayBounds.left < 0 ||
+      gatewayBounds.right > innerWidth ||
+      gatewayBounds.top < 0 ||
+      gatewayBounds.bottom > innerHeight ||
+      (gatewayBounds.bottom > gatewayAnchor.top &&
+        gatewayBounds.top < gatewayAnchor.bottom) ||
+      quickPopover()!.scrollWidth > quickPopover()!.clientWidth ||
+      JSON.parse(effortField()!.dataset.values || "[]")[0] !== "" ||
+      !quickPopover()
+        ?.querySelector(".modelQuickCompatibility")
+        ?.textContent?.trim()
+    )
+      throw Error(
+        "custom gateway must explain compatibility and start with no overrides",
+      );
+    await closeOptions();
+    await gatewayReply("网关默认参数验证");
+    await openOptions();
+    await selectOption("思考强度", "high");
+    await selectOption("生成速度", "fast");
+    if (!generationButton().textContent?.includes("Fast"))
+      throw Error("gateway speed is missing from the model summary");
+    await closeOptions();
+    await gatewayReply("网关自选参数验证");
+    const [gatewayChat] = await api<Chat[]>("chat", { id: customChat.id });
+    if (
+      gatewayChat.fixedModel !== gatewayModel ||
+      gatewayChat.reasoningEffort !== "high" ||
+      gatewayChat.serviceTier !== "fast" ||
+      gatewayChat.gatewayOptions !== 1
+    )
+      throw Error("explicit gateway options were not persisted");
+    await openOptions();
+    quickPopover()!
+      .querySelector<HTMLButtonElement>('[aria-label="恢复默认设置"]')!
+      .click();
+    await wait(() => quickIdle() && gatewayDefault(), "gateway-reset-defaults");
+    const [resetGateway] = await api<Chat[]>("chat", { id: customChat.id });
+    if (
+      resetGateway.fixedModel !== gatewayModel ||
+      resetGateway.reasoningEffort ||
+      resetGateway.serviceTier ||
+      resetGateway.gatewayOptions
+    )
+      throw Error("resetting gateway options left overrides in the chat");
+    await selectOption("模型", "offline-test");
+    checkDirectModelList();
+    await closeOptions();
+    milestones.push("gateway-model-options-opt-in");
     document.querySelector<HTMLButtonElement>("button.new")!.click();
     await wait(
-      () => generationButton().dataset.model === "offline-test",
+      () =>
+        generationButton().dataset.model === "offline-test" &&
+        !document.querySelector(".bot .md"),
       "api-new-chat-default",
     );
     milestones.push("api-manual-model-isolated");
@@ -1908,7 +2114,7 @@ export async function run() {
     const readOnly = () => api<Snapshot>("source", { ...req, readOnly: true });
     if ((await readOnly()).ticket) throw Error("read-only ticket");
     const snapshot = await api<Snapshot>("source", req);
-    const { registerReview } = await import("./tools");
+    const { registerReview, prepare } = await import("./tools");
     await api("savePref", { id: "approval", value: "full" });
     const auto = await api<{ mid: number }>("send", {
       id: c.id,
@@ -1998,12 +2204,148 @@ export async function run() {
     });
     const startAgent = (body: string, codeMode = "apply") =>
       api<{ id: string; mid: number }>("send", agentRequest(body, codeMode));
+    button("工作台")!.click();
+    const projectFolder = (await api<Meta>("overview")).folders.find(
+      (item) => item.id === req.id,
+    )!;
+    const prepareProject = async (
+      mode: ApprovalMode,
+      body: string,
+      expected: CodeMode,
+    ) => {
+      // Run through the same asynchronous preparation as the Send button.
+      // An obsolete start dialog would leave this promise waiting for a click.
+      const result = await Promise.race([
+        prepare(
+          { ...empty(), body, tool: "code", codeAgent: true },
+          p,
+          [p],
+          projectFolder,
+        ),
+        sleep(2500).then(() => null),
+      ]);
+      if (
+        !result ||
+        confirmation() ||
+        !result.payload.agent ||
+        result.payload.agentApproval !== mode ||
+        result.payload.agentRoot !== codeRoot ||
+        result.payload.codeMode !== expected
+      )
+        throw Error(
+          `project preparation: ${mode} / ${body} expected ${expected}, got ${result?.payload.codeMode ?? "blocked"}`,
+        );
+      return result.payload;
+    };
+    const explicitEdit = "项目代理完整验证 · 修复 demo.rs 并运行测试";
+    const bugReport = "这个明显有bug";
+    await prepareProject("ask", "项目代理只读验证", "inspect");
+    await prepareProject("ask", bugReport, "inspect");
+    await chooseApproval("ask", "assist");
+    await prepareProject("assist", explicitEdit, "apply");
+    await prepareProject("assist", bugReport, "inspect");
+    await chooseApproval("assist", "fullAccess");
+    // Re-selecting the active policy should never ask to authorize it again.
+    await chooseApproval("fullAccess", "fullAccess");
+    for (const body of [bugReport, "帮我解决这些问题", "我觉得可以直接改"])
+      await prepareProject("fullAccess", body, "apply");
+    for (const body of ["只检查，不要修改", "为什么会报错？"])
+      await prepareProject("fullAccess", body, "inspect");
+    await prepareProject("fullAccess", "先看差异", "preview");
+    milestones.push("agent-full-access-direct-edit-and-explicit-scopes");
+    const directFiles = await prepare(
+      {
+        ...empty(),
+        tool: "code",
+        codeAgent: false,
+        body: "我觉得可以直接改",
+        previousRequest: "校验写回确认",
+        previousMode: "preview",
+        paths: req.paths,
+      },
+      p,
+      [p],
+      projectFolder,
+    );
+    if (
+      !directFiles?.review?.ticket ||
+      directFiles.review.intent !== "apply" ||
+      directFiles.payload.codeMode !== "apply" ||
+      directFiles.payload.agent ||
+      confirmation()
+    )
+      throw Error(
+        "selected file follow-up did not switch from preview to direct editing",
+      );
+    const fileRun = await api<{ mid: number }>("send", {
+      ...directFiles.payload,
+      reviewId: directFiles.review.reviewId,
+      folder: req.id,
+      profile: p.id,
+    });
+    registerReview(fileRun.mid, directFiles.review, () => {});
+    await finished(fileRun.mid);
+    for (let i = 0; i < 40 && (await readOnly()).files[0].text !== "after"; i++)
+      await sleep(50);
+    if ((await readOnly()).files[0].text !== "after")
+      throw Error("selected file was not written after explicit follow-up");
+    await api("undoFile", {
+      ...action,
+      mid: fileRun.mid,
+      ticket: directFiles.review.ticket,
+    });
+    if ((await readOnly()).files[0].text !== "before")
+      throw Error("selected file follow-up could not be undone");
+    milestones.push("selected-files-preview-to-direct-edit-and-undo");
+    const unattended = await api<{ mid: number }>("send", {
+      ...(await prepareProject(
+        "fullAccess",
+        "项目代理完整验证 · 帮我解决这些问题",
+        "apply",
+      )),
+      folder: req.id,
+      profile: p.id,
+    });
+    const unattendedResult = await completeAgent(
+      unattended.mid,
+      async (step) => {
+        throw Error("full access asked to approve " + step.tool);
+      },
+    );
+    const unattendedEdits = unattendedResult.steps.filter(
+      (step) => step.changes.length,
+    );
+    const codes = unattendedResult.steps
+      .filter((step) => step.tool === "run_command")
+      .map((step) => step.output?.exit_code);
+    if (
+      codes.join(",") !== "1,0" ||
+      unattendedEdits.length !== 2 ||
+      !unattendedEdits.every((step) => step.canUndo) ||
+      (await readOnly()).files[0].text !== "agent-fixed"
+    )
+      throw Error("unattended edit, test and repair loop incomplete");
+    for (const step of unattendedEdits.reverse())
+      await api("agentUndo", { mid: unattended.mid, step: step.id });
+    if ((await readOnly()).files[0].text !== "before")
+      throw Error("full access edit history could not be restored");
+    milestones.push("agent-full-access-no-repeat-approval");
+    await chooseApproval("fullAccess", "ask");
+    // Retain the legacy automatic-file mode and the manual command cases below.
     await api("savePref", { id: "approval", value: "full" });
+    await prepareProject("full", explicitEdit, "apply");
+    await prepareProject("full", bugReport, "inspect");
+    await openApproval("full");
+    escape();
+    await wait(() => !approvalPopup(), "approval-legacy-not-upgraded");
+    await rejectedAgentAction("send", {
+      ...agentRequest("项目代理只读验证", "inspect"),
+      agentApproval: "fullAccess",
+    });
     await rejectedAgentAction("send", {
       ...agentRequest("项目代理只读验证", "inspect"),
       agentRoot: codeRoot + "-outdated",
     });
-    const fullAgent = await startAgent("项目代理完整验证");
     let checkedWrongApproval = false;
     let approvedCommands = 0;
     const [{ createElement }, { createRoot }, { ProjectRun }] =
@@ -2017,10 +2359,75 @@ export async function run() {
       "position:fixed;inset:16px 16px auto auto;width:600px;max-height:90vh;overflow:auto;z-index:9999;background:var(--surface,#242432);padding:16px";
     document.body.append(agentHost);
     const agentRoot = createRoot(agentHost);
+    let fullAgent: { id: string; mid: number };
     let completedAgent: AgentStatus;
     try {
+      const reportRun = await startAgent("项目代理长报告验证", "inspect");
       agentRoot.render(
-        createElement(ProjectRun, { mid: fullAgent.mid, state: "running" }),
+        createElement(ProjectRun, {
+          key: reportRun.mid,
+          mid: reportRun.mid,
+          state: "running",
+        }),
+      );
+      await wait(
+        () => !!agentHost.querySelector('[data-agent-phase="retry"]'),
+        "agent-model-retry",
+      );
+      const rootLabel = agentHost.querySelector<HTMLElement>(".projectRunRoot");
+      if (
+        !rootLabel?.textContent ||
+        rootLabel.textContent.startsWith("\\\\?\\") ||
+        rootLabel.title !== rootLabel.textContent ||
+        !codeRoot.endsWith(rootLabel.textContent)
+      ) {
+        throw Error("project path display mismatch");
+      }
+      await wait(
+        () =>
+          !!agentHost.querySelector('[data-agent-phase="receiving"]') &&
+          !!agentHost
+            .querySelector(".projectRunProgress")
+            ?.textContent?.includes("已接收"),
+        "agent-model-streaming",
+      );
+      const polling = await api<{
+        unchanged?: boolean;
+        steps?: unknown;
+        progress?: { receivedChars: number; retry: boolean };
+      }>("agentStatus", { mid: reportRun.mid, knownCall: 3 });
+      if (
+        !polling.unchanged ||
+        polling.steps !== undefined ||
+        !polling.progress?.retry ||
+        polling.progress.receivedChars < 1000 ||
+        agentHost.textContent?.includes("测试长报告")
+      ) {
+        throw Error(
+          "model progress included unverified output or repeated file snapshots",
+        );
+      }
+      const reportStatus = await completeAgent(reportRun.mid, async () => {
+        throw Error("unexpected report approval");
+      });
+      const [reportMessage] = await api<Msg[]>("result", {
+        mid: reportRun.mid,
+      });
+      if (
+        reportStatus.steps.length !== 1 ||
+        reportStatus.steps[0].state !== "done" ||
+        reportMessage?.body !== "测试长报告。".repeat(3000) + "核对完毕。"
+      ) {
+        throw Error("settings component or long report failed");
+      }
+      milestones.push("agent-long-chinese-report");
+      fullAgent = await startAgent("项目代理完整验证");
+      agentRoot.render(
+        createElement(ProjectRun, {
+          key: fullAgent.mid,
+          mid: fullAgent.mid,
+          state: "running",
+        }),
       );
       completedAgent = await completeAgent(fullAgent.mid, async (step) => {
         if (
@@ -2071,7 +2478,11 @@ export async function run() {
             ...agentHost.querySelectorAll(".projectRunOutput"),
           ].map((node) => node.textContent);
           if (
-            !content.includes("demo.rs") ||
+            !content.some(
+              (s) =>
+                s?.split("\n").includes("demo.rs") &&
+                s.split("\n").includes("src/AppSettings.tsx"),
+            ) ||
             !content.includes("before") ||
             !agentHost.textContent?.includes("输出会发送给模型")
           )

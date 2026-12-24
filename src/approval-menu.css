@@ -1,0 +1,133 @@
+.composeTools .approvalTrigger,
+.approvalPopover {
+  --access-accent: #ad440b;
+}
+:root[data-mode="dark"] .composeTools .approvalTrigger,
+:root[data-mode="dark"] .approvalPopover {
+  --access-accent: #ffab6b;
+}
+.composeTools .approvalTrigger {
+  flex: none;
+  min-height: 31px;
+  border-radius: 16px;
+  padding: 5px 9px;
+  gap: 5px;
+  font-size: 12px;
+}
+.approvalTrigger svg {
+  width: 16px;
+  height: 16px;
+}
+.composeTools .approvalTrigger span {
+  display: inline;
+}
+.composeTools .approvalTrigger[data-mode="assist"],
+.composeTools .approvalTrigger[data-mode="full"] {
+  color: var(--accent);
+  background: var(--active);
+}
+.composeTools .approvalTrigger[data-mode="fullAccess"] {
+  color: var(--access-accent);
+  background: color-mix(in srgb, var(--access-accent) 12%, transparent);
+}
+.composeTools .approvalTrigger:is(:hover, [aria-expanded="true"]) {
+  background: color-mix(in srgb, currentColor 16%, transparent);
+}
+.approvalPopover {
+  position: fixed;
+  z-index: 65;
+  padding: 7px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  border: 1px solid color-mix(in srgb, var(--line) 82%, var(--muted));
+  border-radius: 16px;
+  background: var(--paper);
+  color: var(--text);
+  box-shadow:
+    0 12px 32px #09081529,
+    0 2px 6px #09081512;
+}
+.approvalPopover header {
+  justify-content: space-between;
+  padding: 2px 5px 4px 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.approvalPopover header button {
+  padding: 4px 6px;
+  border-radius: 7px;
+  color: var(--accent);
+}
+.approvalPopover [role="menuitemradio"] {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  padding: 9px 10px;
+  white-space: normal;
+  text-align: left;
+  font-size: 13px;
+}
+.approvalPopover strong {
+  font-weight: 600;
+}
+.approvalPopover small {
+  display: block;
+  font-size: 12px;
+  margin-top: 2px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.approvalPopover [aria-checked="true"] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--active) 68%, transparent);
+}
+.approvalPopover [data-mode="fullAccess"] {
+  color: var(--access-accent);
+}
+.approvalPopover [data-mode="fullAccess"][aria-checked="true"] {
+  background: color-mix(in srgb, var(--access-accent) 11%, transparent);
+}
+.approvalPopover p {
+  margin: 5px 10px;
+  padding-top: 7px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+}
+.composer {
+  container-type: inline-size;
+}
+.composer .composeTools {
+  flex-wrap: wrap;
+}
+.composer .composeTools .composeSelectConnection {
+  max-width: min(148px, 21%);
+}
+@container (max-width: 760px) {
+  .composer .composeTools {
+    gap: 3px;
+  }
+  .composer .composeTools .composeSelectConnection {
+    max-width: 120px;
+  }
+  .composeTools .modelOptionsTrigger .modelOptionsName {
+    max-width: 130px;
+  }
+}
+@container (max-width: 695px) {
+  .composeTools .modelOptionsTrigger .modelOptionsSummary,
+  .composeTools .composeAction span {
+    display: none;
+  }
+  .composer .composeTools .composeSelectConnection {
+    max-width: 100px;
+  }
+}
+@container (max-width: 585px) {
+  .composeTools .approvalTrigger span {
+    display: none;
+  }
+  .composer .composeTools .composeSelectConnection {
+    max-width: 85px;
+  }
+}

@@ -4,15 +4,23 @@ import {
   Check,
   ChevronDown,
   Code2,
+  Copy,
   LoaderCircle,
+  Pause,
   RotateCcw,
   ShieldCheck,
   Terminal,
   X,
 } from "lucide-react";
 import { diffLines } from "diff";
-import { api } from "./core";
+import { api, copy } from "./core";
 import { projectCommandResult, projectStepOutput } from "./actions";
+import {
+  displayProjectPath,
+  projectStatus,
+  projectStepProblem,
+  type ProjectProgress,
+} from "./project-progress";
 import { confirm } from "./dialogs";
 import "./project-run.css";
 
@@ -33,7 +41,14 @@ type Run = {
   root: string;
   mode: string;
   active: boolean;
+  progress?: ProjectProgress | null;
+  unchanged?: false;
   steps: Step[];
+};
+type ProgressUpdate = {
+  active: true;
+  progress: ProjectProgress;
+  unchanged: true;
 };
 const states: Record<string, string> = {
   waiting: "等待批准",
@@ -73,6 +88,55 @@ function TextOutput({ value }: { value: unknown }) {
       )}
     </>
   ) : null;
+}
+function CommandPreview({ command }: { command: unknown }) {
+  const [status, setStatus] = useState<"idle" | "copying" | "copied" | "failed">("idle");
+  useEffect(() => {
+    if (status !== "copied" && status !== "failed") return;
+    const timer = window.setTimeout(() => setStatus("idle"), 2500);
+    return () => window.clearTimeout(timer);
+  }, [status]);
+
+  async function copyCommand() {
+    if (typeof command !== "string" || !command || status === "copying") return;
+    setStatus("copying");
+    try {
+      await copy(command);
+      setStatus("copied");
+    } catch {
+      setStatus("failed");
+    }
+  }
+
+  return (
+    <div className="projectRunCommand">
+      <div className="projectRunCommandBar">
+        <span>终端命令</span>
+        {typeof command === "string" && command.length > 0 && (
+          <button
+            type="button"
+            className="projectRunCopy"
+            data-status={status}
+            disabled={status === "copying"}
+            onClick={() => void copyCommand()}
+            title="复制完整命令到剪贴板"
+          >
+            {status === "copied" ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+            <span aria-live="polite">
+              {status === "copied"
+                ? "已复制"
+                : status === "failed"
+                  ? "复制失败，重试"
+                  : status === "copying"
+                    ? "复制中…"
+                    : "复制命令"}
+            </span>
+          </button>
+        )}
+      </div>
+      <TextOutput value={command} />
+    </div>
+  );
 }
 function CommandOutput({ value }: { value: unknown }) {
   const result = projectCommandResult(value);
@@ -154,6 +218,29 @@ function FileOutput({ step, value }: { step: Step; value: unknown }) {
   );
 }
 function FileDiff({ change }: { change: FileChange }) {
+  const [open, setOpen] = useState(false);
+  const kind = change.before == null ? "add" : change.after == null ? "del" : "edit";
+  return (
+    <details
+      className="projectRunDiff"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary>
+        <ChevronDown aria-hidden="true" />
+        <b className="projectRunDiffPath">{change.path}</b>
+        <span className="projectRunDiffKind" data-kind={kind}>
+          {kind === "add" ? "新增" : kind === "del" ? "删除" : "修改"}
+        </span>
+        <span className="projectRunDiffToggle">
+          {open ? "收起差异" : "展开差异"}
+        </span>
+      </summary>
+      {open && <FileDiffBody change={change} />}
+    </details>
+  );
+}
+
+function FileDiffBody({ change }: { change: FileChange }) {
   const before = change.before ?? "",
     after = change.after ?? "";
   const parts = useMemo(
@@ -163,43 +250,40 @@ function FileDiff({ change }: { change: FileChange }) {
         : undefined,
     [before, after],
   );
-  return (
-    <details className="projectRunDiff">
-      <summary>
-        {change.path}
-        <span>
-          {change.before == null
-            ? "新增"
-            : change.after == null
-              ? "删除"
-              : "修改"}
+  if (before === after) {
+    return (
+      <p className="projectRunHint">
+        {change.before == null
+          ? "新增空文件"
+          : change.after == null
+            ? "删除空文件"
+            : "文件内容没有变化"}
+      </p>
+    );
+  }
+  return parts ? (
+    <pre className="patch">
+      {parts.map((part, index) => (
+        <span
+          key={index}
+          className={part.added ? "add" : part.removed ? "del" : ""}
+        >
+          {part.value}
         </span>
-      </summary>
-      {parts ? (
-        <pre className="patch">
-          {parts.map((part, index) => (
-            <span
-              key={index}
-              className={part.added ? "add" : part.removed ? "del" : ""}
-            >
-              {part.value}
-            </span>
-          ))}
-        </pre>
-      ) : (
-        <div className="projectRunFullFiles">
-          <small>文件较大，按修改前后展示</small>
-          <details>
-            <summary>修改前</summary>
-            <TextOutput value={before || "（文件不存在或为空）"} />
-          </details>
-          <details>
-            <summary>修改后</summary>
-            <TextOutput value={after || "（文件不存在或为空）"} />
-          </details>
-        </div>
-      )}
-    </details>
+      ))}
+    </pre>
+  ) : (
+    <div className="projectRunFullFiles">
+      <small>文件较大或差异计算超时，按修改前后展示</small>
+      <details>
+        <summary>修改前</summary>
+        <TextOutput value={change.before == null ? "（文件不存在）" : before || "（空文件）"} />
+      </details>
+      <details>
+        <summary>修改后</summary>
+        <TextOutput value={change.after == null ? "（文件不存在）" : after || "（空文件）"} />
+      </details>
+    </div>
   );
 }
 
@@ -216,15 +300,33 @@ export function ProjectRun({ mid, state }: { mid: number; state: string }) {
       seq = 0,
       reading = 0;
     let unlisten: (() => void) | undefined;
+    // Keep the previous file previews local to this task while polling a call.
+    let previous: Run | undefined;
     const read = async () => {
       const request = ++seq;
       reading++;
       try {
-        const next = await api<Run | null>("agentStatus", { mid });
+        const next = await api<Run | ProgressUpdate | null>("agentStatus", {
+          mid,
+          knownCall: previous?.progress?.call,
+        });
         if (!alive || request !== seq) return;
         if (!next) throw Error("这条消息没有可用的项目操作记录。");
-        active = next.active;
-        setRun(next);
+        if (next.unchanged) {
+          if (!previous || previous.progress?.call !== next.progress.call) {
+            previous = undefined;
+            throw Error("项目进度已变化，请重新读取。");
+          }
+          previous = {
+            ...previous,
+            active: next.active,
+            progress: next.progress,
+          };
+        } else {
+          previous = next;
+        }
+        active = previous.active;
+        setRun(previous);
         setError("");
       } catch (reason) {
         if (alive && request === seq) setError(String(reason));
@@ -284,8 +386,12 @@ export function ProjectRun({ mid, state }: { mid: number; state: string }) {
     }
   }
   const steps = run?.steps || [];
-  const active = run?.active ?? state === "running";
-  const waiting = active && steps.some((step) => step.state === "waiting");
+  const active = state === "running" && (run?.active ?? true);
+  const last = steps.at(-1);
+  const waiting = active && last?.state === "waiting";
+  const progress = active ? run?.progress : null;
+  const status = active ? projectStatus(progress, last) : null;
+  const root = displayProjectPath(run?.root || "");
   const visible = expanded ? steps : steps.slice(-4);
   return (
     <section
@@ -296,6 +402,8 @@ export function ProjectRun({ mid, state }: { mid: number; state: string }) {
       <header className="projectRunHeader">
         {waiting ? (
           <ShieldCheck />
+        ) : progress?.paused ? (
+          <Pause />
         ) : active ? (
           <LoaderCircle className="projectRunSpinner" />
         ) : (
@@ -303,29 +411,34 @@ export function ProjectRun({ mid, state }: { mid: number; state: string }) {
         )}
         <div>
           <b>项目编程</b>
-          <small role="status">
-            {waiting
-              ? "有操作等待你批准"
-              : active
-                ? "正在处理项目任务"
-                : state === "stopped"
-                  ? "任务已停止"
-                  : state === "failed"
-                    ? "任务未完成"
-                    : "本轮操作记录"}
+          <small role="status" data-agent-phase={progress?.phase}>
+            {status?.label ??
+              (state === "stopped"
+                ? "任务已停止"
+                : state === "failed"
+                  ? "任务未完成"
+                  : "本轮操作记录")}
           </small>
+          {status?.metrics && (
+            <div className="projectRunProgress" aria-label="当前模型请求">
+              {status.metrics.map((metric) => (
+                <span key={metric}>{metric}</span>
+              ))}
+            </div>
+          )}
+          {status?.hint && (
+            <small className="projectRunWaitHint">{status.hint}</small>
+          )}
         </div>
         <span>{steps.length ? `${steps.length} 步` : ""}</span>
       </header>
-      {run?.root && (
-        <div className="projectRunRoot" title={run.root}>
-          {run.root}
+      {root && (
+        <div className="projectRunRoot" title={root}>
+          {root}
         </div>
       )}
-      {!steps.length && !error && (
-        <p className="projectRunEmpty">
-          {active ? "正在检查项目并准备下一步…" : "本轮没有执行项目操作。"}
-        </p>
+      {!active && !steps.length && !error && (
+        <p className="projectRunEmpty">本轮没有执行项目操作。</p>
       )}
       {steps.length > 4 && (
         <button
@@ -343,6 +456,8 @@ export function ProjectRun({ mid, state }: { mid: number; state: string }) {
           typeof step.input?.command === "string";
         const changes = step.changes || [];
         const output = projectStepOutput(step.output);
+        const problem =
+          step.state === "error" ? projectStepProblem(output) : "";
         return (
           <details
             className="projectRunStep"
@@ -363,7 +478,19 @@ export function ProjectRun({ mid, state }: { mid: number; state: string }) {
               ) : (
                 <Code2 />
               )}
-              <span>{step.title || step.tool}</span>
+              <span>
+                {step.title || step.tool}
+                {problem && (
+                  <span className="projectRunProblem">
+                    {!command &&
+                    typeof step.input?.path === "string" &&
+                    step.input.path
+                      ? displayProjectPath(step.input.path) + " · "
+                      : ""}
+                    {problem}
+                  </span>
+                )}
+              </span>
               <small>{states[step.state] || step.state}</small>
             </summary>
             <div className="projectRunStepBody">
@@ -375,7 +502,7 @@ export function ProjectRun({ mid, state }: { mid: number; state: string }) {
                       : "项目根目录"}{" "}
                     · 超时 {String(step.input?.timeout_secs ?? 120)} 秒
                   </small>
-                  <TextOutput value={step.input?.command} />
+                  <CommandPreview command={step.input?.command} />
                   {step.state === "waiting" && (
                     <p className="projectRunHint">
                       命令可访问本机账号有权访问的文件，输出会发送给模型。命令造成的改动无法一键撤销。

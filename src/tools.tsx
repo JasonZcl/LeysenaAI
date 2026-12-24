@@ -1,15 +1,16 @@
 import {
   automaticCandidate,
-  codeMode,
-  projectCodeMode,
+  resolveCodeMode,
   declinesWeb,
   wantsCode,
   wantsPage,
   type CodeMode,
 } from "./actions";
 import { track } from "./activity";
+import { approvalMode, automaticWrite, type ApprovalMode } from "./approval";
 import { useEffect, useState, useRef } from "react";
 import { confirm } from "./dialogs";
+import { displayProjectPath } from "./project-progress";
 import { diffLines } from "diff";
 import {
   api,
@@ -42,7 +43,7 @@ export type Review = {
   files: Attachment[];
   id: string;
   applied: Record<string, boolean>;
-  mode: string;
+  mode: ApprovalMode;
   intent: CodeMode;
 };
 const reviews = new Map<string, Review>();
@@ -103,7 +104,7 @@ export async function prepare(
     tool = "code";
   if (tool === "auto" && declinesWeb(d.body)) tool = "";
   const tools = (await pref<Tools>("tools")) || {};
-  const mode = (await pref<string>("approval")) || "ask";
+  const mode = approvalMode(await pref<string>("approval"));
   let secondary: { id: string; model: string } | undefined;
   if (
     tool === "auto" &&
@@ -115,6 +116,7 @@ export async function prepare(
       tools.search?.model)
   ) {
     if (
+      mode !== "fullAccess" &&
       !(await confirm(
         "允许将本轮要求交给 " +
           p.url +
@@ -152,21 +154,21 @@ export async function prepare(
     (tool === "image"
       ? initialImage(service, !!d.images.length)
       : service.model);
+  const intent =
+    tool === "code"
+      ? resolveCodeMode(d.body, mode, d.codeAgent === true, d.previousMode)
+      : undefined;
   const payload = {
     ...d,
     files: [...d.files],
     transient: [] as Attachment[],
-    codeMode:
-      tool === "code"
-        ? d.continuation ||
-          (d.codeAgent === true ? projectCodeMode(d.body) : codeMode(d.body))
-        : "",
+    codeMode: intent || "",
     agent: tool === "code" && d.codeAgent === true,
     agentProject:
       tool === "code" && d.codeAgent === true ? project?.id : undefined,
     agentRoot:
       tool === "code" && d.codeAgent === true ? project?.root : undefined,
-    agentApproval: ["ask", "assist", "full"].includes(mode) ? mode : "ask",
+    agentApproval: mode,
     secondary,
     tool,
     workflow:
@@ -177,33 +179,12 @@ export async function prepare(
     serviceModel,
   };
   let review: Review | undefined;
-  if (tool === "code") {
+  if (intent) {
     if (!project?.root)
       throw Error("请先进入项目对话并在项目设置中绑定代码目录");
-    if (payload.agent) {
-      const scope =
-        payload.codeMode === "inspect"
-          ? "本轮只读取、搜索和分析项目，不修改文件、不执行命令。"
-          : payload.codeMode === "preview"
-            ? "本轮先展示差异，逐项批准后才写入。不会运行终端命令。"
-            : payload.agentApproval === "ask"
-              ? "每次修改文件前都会在聊天中等待批准。"
-              : payload.agentApproval === "assist"
-                ? "可自动修改普通文件。删除、移动、清空文件，以及修改常见脚本、配置或含网址的文件，需要逐项批准。"
-                : "允许自动新增、修改、移动和删除项目文件。";
-      const sharing =
-        payload.codeMode === "apply"
-          ? "读取的源码和命令输出会发送到此连接。每条终端命令都需要你单独批准。"
-          : "读取的源码会发送到此连接。";
-      if (
-        !(await confirm(
-          `项目：${project.name}\n目录：${project.root}\n模型：${p.name} · ${p.model}\n连接：${p.url}\n\n${scope}\n${sharing}`,
-          { title: "开始项目编程", confirmLabel: "开始本轮任务" },
-        ))
-      )
-        return;
-      return { payload, review };
-    }
+    // Project tasks start immediately. The native agent gates each action
+    // against both this snapshot and the current permission.
+    if (payload.agent) return { payload, review };
     let paths = d.paths || [];
     if (!paths.length) {
       const names = (await api<string[]>("scan", { id: project.id })).filter(
@@ -215,11 +196,12 @@ export async function prepare(
         !paths.some((path) =>
           d.body.toLowerCase().includes(path.split("/").pop()!.toLowerCase()),
         ) &&
-        (await confirm(
-          "允许将候选文件相对路径和本轮要求发给 " +
-            p.url +
-            "，让模型辅助选文件？会产生一次额外调用。取消则使用本机推荐。",
-        ))
+        (mode === "fullAccess" ||
+          (await confirm(
+            "允许将候选文件相对路径和本轮要求发给 " +
+              p.url +
+              "，让模型辅助选文件？会产生一次额外调用。取消则使用本机推荐。",
+          )))
       ) {
         const candidates = Array.from(new Set([...paths, ...names])).slice(
           0,
@@ -237,6 +219,7 @@ export async function prepare(
     if (!paths.length)
       throw Error("未找到相关文件，请点代码工作区选择要分析的文件");
     if (
+      (mode !== "fullAccess" || !paths.every(automaticCandidate)) &&
       !(await confirm(
         "将以下文件作为本轮附件发送至 " +
           p.url +
@@ -263,7 +246,7 @@ export async function prepare(
       ...snap,
       id: project.id,
       applied: {},
-      intent: d.continuation || codeMode(d.body),
+      intent,
       mode:
         payload.codeMode === "apply" && paths.every(automaticCandidate)
           ? mode
@@ -292,6 +275,7 @@ export async function prepare(
       });
   } else if (tool) {
     if (
+      mode !== "fullAccess" &&
       (secondary ||
         (d.tool === "auto" && tool !== "auto") ||
         mode === "ask" ||
@@ -365,7 +349,7 @@ export function CodePicker({
         <p>新建项目并保存，在项目设置中绑定目录后，从项目发起对话。</p>
       ) : (
         <>
-          <small>{project.root}</small>
+          <small className="path">{displayProjectPath(project.root)}</small>
           <div
             className="codeModeChoices"
             role="group"
@@ -392,7 +376,7 @@ export function CodePicker({
           </div>
           {agent && (
             <p className="codeModeHint">
-              直接描述任务即可。下方文件可作为阅读起点，无需预先选齐。运行过程、修改差异和命令批准会显示在聊天中。
+              可直接描述任务，按需选择阅读起点。读取的源码和命令输出会发送给当前模型。文件改动和命令按输入框旁的权限设置执行。
             </p>
           )}
           {scanError && (
@@ -437,7 +421,7 @@ export function CodePicker({
               已选 {selected.length} / 4 ·{" "}
               {agent
                 ? "作为阅读起点，不限制后续查找"
-                : "只处理 UTF-8 源文件，发送前可核对"}
+                : "仅向当前模型发送所选 UTF-8 源文件"}
             </small>
             <div className="grow" />
             <button className="primary" onClick={() => done(selected, agent)}>
@@ -502,16 +486,15 @@ export async function finishReview(mid: number, refresh: () => void) {
     return;
   }
   if (review.intent !== "apply" || review.mode === "ask") return;
-  const current = await pref<string>("approval");
-  if (current !== "full" && current !== "assist") return;
   for (const c of edits) {
+    const current = approvalMode(await pref<string>("approval"));
     const risky =
       !c.content.trim() ||
       /(\.(sh|ps1|cmd|js|ts|py|toml|json|xml|yaml|yml|gradle|mjs|sql)|build\.rs)$/i.test(
         c.path,
       ) ||
       /https?:\/\//i.test(c.content);
-    if ((current === "full" && review.mode === "full") || !risky) {
+    if (automaticWrite(review.mode, current, risky)) {
       await writeChange(review, mid, c);
       refresh();
     }

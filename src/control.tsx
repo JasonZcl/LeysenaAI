@@ -1,6 +1,8 @@
 import { useState, useEffect, useMemo } from "react";
 import { WebsiteUsage, ApiLimits } from "./website";
 import { confirm } from "./dialogs";
+import { approvalMode, approvalChoices, type ApprovalMode } from "./approval";
+import { authorizeFullAccess } from "./ApprovalMenu";
 import { api, presets, type Profile } from "./core";
 import { type Shared, Modal } from "./views";
 import { toolLabels, type Tools } from "./tools";
@@ -362,7 +364,8 @@ export function Control({
     [id, pick] = useState(model || ps[0]?.id || "");
   const p = ps.find((x) => x.id === id);
   const [tools, routes] = useState<Tools>({}),
-    [approval, approve] = useState("ask"),
+    [approval, approve] = useState<ApprovalMode>("ask"),
+    [savedApproval, setSavedApproval] = useState<ApprovalMode>("ask"),
     [prices, fees] = useState<MapOf<Rate>>({}),
     [currency, convert] = useState<Currency>(blank),
     [budgets, limit] = useState<MapOf<Budget>>({}),
@@ -443,7 +446,8 @@ export function Control({
       get<MapOf<Balance>>("services"),
     ]).then(([t, a, r, c, b, n, m, s]) => {
       if (t) routes(t);
-      if (a) approve(a);
+      approve(approvalMode(a));
+      setSavedApproval(approvalMode(a));
       if (r) fees(r);
       if (c) convert(c);
       if (b)
@@ -594,28 +598,53 @@ export function Control({
               ))}
               <h3>操作权限</h3>
               <select
+                aria-label="默认操作权限"
                 value={approval}
-                onChange={(e) => approve(e.target.value)}
+                onChange={(e) => approve(approvalMode(e.target.value))}
               >
-                <option value="ask">请求批准 · 按次确认</option>
-                <option value="assist">帮我批准 · 敏感操作先询问</option>
-                <option value="full">自动修改 · 允许写回项目普通文件</option>
+                {approvalChoices.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.label}
+                  </option>
+                ))}
+                {savedApproval === "full" && (
+                  <option value="full">自动修改（旧版）</option>
+                )}
               </select>
               <small>
-                选定文件模式只处理本轮文件。项目编程会按需读取源码。“帮我批准”在删除、移动、清空文件或修改脚本、配置等敏感内容前会询问。“自动修改”允许直接写入和删除。终端命令始终逐条批准，命令产生的改动无法一键撤销。
+                {approval === "ask"
+                  ? "项目编程直接开始，改动文件、运行命令或使用联网工具前询问。"
+                  : approval === "assist"
+                    ? "自动处理普通文件。删除、移动、清空文件，修改脚本和配置，或执行终端命令前询问。"
+                    : approval === "fullAccess"
+                      ? "在项目编程里直接描述故障或需求即可修改文件、运行命令和联网。命令可访问项目外的文件，造成的改动无法一键撤销。"
+                      : "沿用旧版自动修改，允许自动写入和删除项目文件，终端命令仍需逐条批准。"}
+                权限适用于所有项目和连接，可在输入框旁切换。只读和预览任务仍保留限制。
               </small>
               <div className="bar">
                 {button(async () => {
+                  const changed = approval !== savedApproval;
                   if (
-                    approval !== "ask" &&
+                    changed &&
+                    approval === "fullAccess" &&
+                    !(await authorizeFullAccess())
+                  )
+                    return;
+                  if (
+                    changed &&
+                    approval === "assist" &&
+                    savedApproval === "ask" &&
                     !(await confirm(
-                      "允许自动执行部分工具并修改项目普通文件？项目编程中的终端命令仍需逐条批准。",
+                      "允许自动执行部分工具并修改项目普通文件？敏感改动和终端命令仍会先询问。",
                       { title: "更改操作权限", confirmLabel: "允许并保存" },
                     ))
                   )
                     return;
                   await save("tools", tools);
-                  await save("approval", approval);
+                  if (changed) {
+                    await save("approval", approval);
+                    setSavedApproval(approval);
+                  }
                   saved();
                 })}
               </div>

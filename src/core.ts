@@ -9,6 +9,16 @@ export const api = async <T = void>(op: string, params: object = {}) => {
     result,
   );
   if (change) connectionEvent("connection-config-changed", change);
+  if (
+    op === "savePref" &&
+    "id" in params &&
+    params.id === "approval" &&
+    "value" in params
+  ) {
+    window.dispatchEvent(
+      new CustomEvent("approval-changed", { detail: params.value }),
+    );
+  }
   if (op === "resetQuota" || op === "testModel") {
     const { id, localProfile } = params as {
       id?: string;
@@ -56,6 +66,7 @@ export type Chat = {
   fixedModel?: string;
   reasoningEffort?: string | null;
   serviceTier?: string | null;
+  gatewayOptions?: number | null;
 };
 export type Job = {
   id: string;
@@ -129,7 +140,7 @@ export type Draft = {
   codeAgent?: boolean;
   paths?: string[];
   previousRequest?: string;
-  continuation?: "preview" | "inspect" | "apply";
+  previousMode?: string;
   body: string;
   files: Attachment[];
   images: Picture[];

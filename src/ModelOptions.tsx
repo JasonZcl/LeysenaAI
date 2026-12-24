@@ -1,13 +1,19 @@
 import {
   useEffect,
-  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
   type CSSProperties,
 } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, Check, ChevronDown, RefreshCw, Zap } from "lucide-react";
+import {
+  ArrowLeft,
+  Check,
+  ChevronDown,
+  RefreshCw,
+  RotateCcw,
+  Zap,
+} from "lucide-react";
 import { api, type Profile } from "./core";
 import {
   modelCatalogConnection,
@@ -18,13 +24,15 @@ import {
   type ModelChoice,
   type ModelCatalog as Catalog,
 } from "./model-catalog-cache";
+import {
+  editGeneration,
+  modelControls,
+  type Selection,
+} from "./model-controls";
+import { useComposerPopover } from "./use-composer-popover";
 import "./model-options.css";
 
-export type Selection = {
-  model: string;
-  reasoningEffort: string;
-  serviceTier: string;
-};
+export type { Selection } from "./model-controls";
 type Props = {
   profile: Profile;
   value: Selection;
@@ -51,7 +59,10 @@ function QuickModelOptions({
   pending,
   disabled,
 }: Props) {
-  const [open, setOpen] = useState(false);
+  const { open, setOpen, trigger, panel, position } = useComposerPopover(
+    296,
+    "right",
+  );
   const [view, setView] = useState<"controls" | "models" | "speed">("controls");
   const initial = peekModelCatalog(profile, value.model)?.value;
   const [catalog, setCatalog] = useState<Catalog>(initial || { models: [] });
@@ -67,17 +78,12 @@ function QuickModelOptions({
   const [error, setError] = useState("");
   const [search, setSearch] = useState(""),
     [manualId, setManualId] = useState("");
-  const [position, setPosition] = useState<CSSProperties>({
-    visibility: "hidden",
-  });
-  const trigger = useRef<HTMLButtonElement>(null),
-    panel = useRef<HTMLDivElement>(null);
   const mounted = useRef(true),
     request = useRef(0),
     working = useRef(false);
   const queued = useRef<{
     next: Selection;
-    model: ModelChoice;
+    model?: ModelChoice;
     commit: Props["onChange"];
   } | null>(null);
   const change = useRef(onChange);
@@ -96,7 +102,12 @@ function QuickModelOptions({
       draftRef.current = value;
       setDraft(value);
     }
-  }, [value.model, value.reasoningEffort, value.serviceTier]);
+  }, [
+    value.model,
+    value.reasoningEffort,
+    value.serviceTier,
+    value.gatewayOptions,
+  ]);
 
   async function reload(model = draftRef.current.model, force = false) {
     const sequence = ++request.current;
@@ -157,7 +168,7 @@ function QuickModelOptions({
   }, []);
 
   // Coalesce fast slider changes, but serialize persistence so the last value wins.
-  async function apply(next: Selection, model: ModelChoice): Promise<boolean> {
+  async function apply(next: Selection, model?: ModelChoice): Promise<boolean> {
     draftRef.current = next;
     setDraft(next);
     queued.current = { next, model, commit: change.current };
@@ -189,89 +200,9 @@ function QuickModelOptions({
     }
   }
 
-  function close(restoreFocus = false) {
-    setOpen(false);
-    if (restoreFocus) trigger.current?.focus();
-  }
-  useEffect(() => {
-    if (!open) return;
-    const outside = (event: Event) => {
-      const target = event.target as Node;
-      if (
-        !panel.current?.contains(target) &&
-        !trigger.current?.contains(target)
-      )
-        close();
-    };
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        close(true);
-      }
-    };
-    document.addEventListener("pointerdown", outside, true);
-    document.addEventListener("focusin", outside);
-    document.addEventListener("keydown", escape, true);
-    return () => {
-      document.removeEventListener("pointerdown", outside, true);
-      document.removeEventListener("focusin", outside);
-      document.removeEventListener("keydown", escape, true);
-    };
-  }, [open]);
   useEffect(() => {
     if (disabled) setOpen(false);
   }, [disabled]);
-  useLayoutEffect(() => {
-    if (!open || !panel.current || !trigger.current) return;
-    const place = () => {
-      if (!panel.current || !trigger.current) return;
-      const anchor = trigger.current.getBoundingClientRect();
-      const width = Math.min(296, window.innerWidth - 16);
-      const height = panel.current.offsetHeight;
-      const left = Math.max(
-        8,
-        Math.min(anchor.right - width, window.innerWidth - width - 8),
-      );
-      const top = Math.max(
-        8,
-        Math.min(
-          anchor.top >= height + 16
-            ? anchor.top - height - 8
-            : anchor.bottom + 8,
-          window.innerHeight - height - 8,
-        ),
-      );
-      setPosition((previous) =>
-        previous.left === left &&
-        previous.top === top &&
-        previous.width === width
-          ? previous
-          : { left, top, width },
-      );
-    };
-    place();
-    const observer = new ResizeObserver(place);
-    observer.observe(panel.current);
-    observer.observe(trigger.current);
-    window.addEventListener("resize", place);
-    window.addEventListener("scroll", place, true);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("resize", place);
-      window.removeEventListener("scroll", place, true);
-    };
-  }, [open]);
-  useEffect(() => {
-    if (open && !loading && !panel.current?.contains(document.activeElement))
-      panel.current
-        ?.querySelector<HTMLElement>(
-          view === "models"
-            ? ".modelQuickSearch, .modelQuickOption"
-            : "button:not(:disabled)",
-        )
-        ?.focus();
-  }, [open, view, loading]);
 
   const selected =
     activeModel?.model === draft.model
@@ -279,50 +210,61 @@ function QuickModelOptions({
       : catalog.models.find((model) => model.model === draft.model);
   const label =
     selected?.displayName || draft.model || profile.model || "选择模型";
-  const efforts = selected?.supportedReasoningEfforts || [];
-  const knownDefault = efforts.some(
-    (option) => option.reasoningEffort === selected?.defaultReasoningEffort,
-  );
-  const effortValues = [
-    ...(!knownDefault && efforts.length ? [""] : []),
-    ...efforts.map((option) => option.reasoningEffort),
-  ];
-  const effortValue =
-    draft.reasoningEffort ||
-    (knownDefault ? selected?.defaultReasoningEffort : "") ||
-    "";
-  const effortLabel = effortValue || "Default";
-  const effortIndex = Math.max(0, effortValues.indexOf(effortValue));
-  const defaultTier = selected?.defaultServiceTier || "default";
-  const speeds = [
-    { value: "", label: "Default", description: "使用默认速度" },
-    ...(selected?.serviceTiers || [])
-      .filter((tier) => tier.id !== defaultTier)
-      .map((tier) => ({
-        value: tier.id,
-        label: tier.label || tier.id,
-        description: tier.description || "",
-      })),
-  ];
-  const speedValue = draft.serviceTier === defaultTier ? "" : draft.serviceTier;
-  const speed =
-    speeds.find((option) => option.value === speedValue) || speeds[0];
-  const summary = [
-    selected?.serviceTiers.length ? speed.label : "",
-    efforts.length ? effortLabel : "",
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const {
+    efforts,
+    effortValues,
+    effortValue,
+    effortLabel,
+    effortIndex,
+    speeds,
+    speedValue,
+    speed,
+    summary,
+    hasEffort,
+    hasSpeed,
+    customized,
+    incompatible,
+  } = modelControls(selected, draft);
   const waitingForPrevious = pending && !working.current;
   const hasCapabilities =
     !!catalog.models.length &&
     (!catalog.refreshOnModelChange || catalogModel === draft.model);
   const blocked =
     (loading && !hasCapabilities) || disabled || waitingForPrevious;
+  const hasControls = (hasEffort || hasSpeed) && !incompatible;
+  const currentView = !hasControls
+    ? "models"
+    : view === "speed" && !hasSpeed
+      ? "controls"
+      : view;
+  const canSearch = catalog.models.length > 8;
+  const query = canSearch ? search.trim().toLowerCase() : "";
+  const visibleModels = query
+    ? catalog.models.filter((model) =>
+        `${model.model} ${model.displayName}`.toLowerCase().includes(query),
+      )
+    : catalog.models;
+
+  useEffect(() => {
+    if (
+      open &&
+      !loading &&
+      !saving &&
+      !panel.current?.contains(document.activeElement)
+    )
+      panel.current
+        ?.querySelector<HTMLElement>(
+          currentView === "models"
+            ? ".modelQuickSearch, .modelQuickOption:not(:disabled)"
+            : "button:not(:disabled)",
+        )
+        ?.focus();
+  }, [open, currentView, loading, saving]);
 
   async function chooseModel(model: ModelChoice) {
     if (blocked || working.current) return;
     setView("controls");
+    setSearch("");
     if (model.model === draftRef.current.model) return;
     const next = { model: model.model, reasoningEffort: "", serviceTier: "" };
     if (
@@ -334,7 +276,10 @@ function QuickModelOptions({
   }
   function chooseSpeed(value: string) {
     if (!selected || blocked) return;
-    void apply({ ...draftRef.current, serviceTier: value }, selected);
+    void apply(
+      editGeneration(draftRef.current, selected, { serviceTier: value }),
+      selected,
+    );
     setView("controls");
   }
   async function useManual() {
@@ -346,6 +291,7 @@ function QuickModelOptions({
       const choice = result?.models.find((model) => model.model === modelId);
       if (choice && mounted.current) {
         setView("controls");
+        setSearch("");
         await apply(
           { model: choice.model, reasoningEffort: "", serviceTier: "" },
           choice,
@@ -366,6 +312,21 @@ function QuickModelOptions({
       onClick={() => void reload(draftRef.current.model, true)}
     >
       <RefreshCw className={loading ? "modelOptionsSpinning" : ""} />
+    </button>
+  );
+  const resetOptions = (
+    <button
+      type="button"
+      aria-label="恢复默认设置"
+      disabled={blocked || saving}
+      onClick={() =>
+        void apply(
+          { model: draft.model, reasoningEffort: "", serviceTier: "" },
+          selected,
+        )
+      }
+    >
+      恢复默认
     </button>
   );
 
@@ -402,22 +363,32 @@ function QuickModelOptions({
             aria-busy={loading}
             data-saving={saving}
           >
-            {view !== "controls" ? (
+            {currentView !== "controls" ? (
               <div className="modelQuickListView">
                 <header className="modelQuickListHeader">
-                  <button
-                    type="button"
-                    aria-label="返回模型设置"
-                    onClick={() => setView("controls")}
-                  >
-                    <ArrowLeft />
-                  </button>
-                  <span>{view === "models" ? "选择模型" : "生成速度"}</span>
+                  {hasControls && (
+                    <button
+                      type="button"
+                      aria-label="返回模型设置"
+                      onClick={() => setView("controls")}
+                    >
+                      <ArrowLeft />
+                    </button>
+                  )}
+                  <span>
+                    {currentView === "models" ? "选择模型" : "生成速度"}
+                  </span>
                   {refresh}
                 </header>
-                {view === "models" ? (
+                {currentView === "models" ? (
                   <>
-                    {catalog.models.length > 8 && (
+                    {!loading && incompatible && (
+                      <div className="modelQuickConflict" role="status">
+                        <span>已保存的参数与当前模型不匹配</span>
+                        {resetOptions}
+                      </div>
+                    )}
+                    {canSearch && (
                       <input
                         className="modelQuickSearch"
                         aria-label="搜索模型"
@@ -426,28 +397,27 @@ function QuickModelOptions({
                         onChange={(event) => setSearch(event.target.value)}
                       />
                     )}
+                    {query && !visibleModels.length && (
+                      <div className="modelQuickStatus" role="status">
+                        没有匹配的模型
+                      </div>
+                    )}
                     <div className="modelQuickList">
-                      {catalog.models
-                        .filter((model) =>
-                          `${model.model} ${model.displayName}`
-                            .toLowerCase()
-                            .includes(search.toLowerCase()),
-                        )
-                        .map((model) => (
-                          <button
-                            key={model.model}
-                            type="button"
-                            className="modelQuickOption"
-                            data-model={model.model}
-                            aria-pressed={draft.model === model.model}
-                            disabled={blocked || saving}
-                            title={model.description}
-                            onClick={() => void chooseModel(model)}
-                          >
-                            <span>{model.displayName || model.model}</span>
-                            {draft.model === model.model && <Check />}
-                          </button>
-                        ))}
+                      {visibleModels.map((model) => (
+                        <button
+                          key={model.model}
+                          type="button"
+                          className="modelQuickOption"
+                          data-model={model.model}
+                          aria-pressed={draft.model === model.model}
+                          disabled={blocked || saving}
+                          title={model.description}
+                          onClick={() => void chooseModel(model)}
+                        >
+                          <span>{model.displayName || model.model}</span>
+                          {draft.model === model.model && <Check />}
+                        </button>
+                      ))}
                     </div>
                     {catalog.manualModel && (
                       <form
@@ -472,9 +442,16 @@ function QuickModelOptions({
                         </button>
                       </form>
                     )}
-                    {catalog.notice && (
+                    {catalog.notice ? (
                       <p className="modelQuickNotice">{catalog.notice}</p>
-                    )}
+                    ) : !hasControls &&
+                      !loading &&
+                      !incompatible &&
+                      selected ? (
+                      <p className="modelQuickNotice">
+                        当前模型使用服务商默认参数
+                      </p>
+                    ) : null}
                   </>
                 ) : (
                   <div className="modelQuickList">
@@ -499,7 +476,7 @@ function QuickModelOptions({
             ) : (
               <>
                 <header className="modelQuickHeader">
-                  {!!selected?.serviceTiers.length && (
+                  {hasSpeed && (
                     <button
                       type="button"
                       className="modelQuickSpeed"
@@ -509,8 +486,17 @@ function QuickModelOptions({
                         speeds.map((option) => option.value),
                       )}
                       data-active={!!speedValue}
-                      title={`${speed.label} · 点击切换速度`}
-                      disabled={blocked || speeds.length < 2}
+                      aria-pressed={
+                        speeds.length === 2 ? !!speedValue : undefined
+                      }
+                      title={
+                        speeds.length === 2
+                          ? speedValue
+                            ? `${speed.label} · 点击恢复默认速度`
+                            : `切换至 ${speeds[1].label} · ${speeds[1].description || "可能增加费用"}`
+                          : `${speed.label} · 点击切换速度`
+                      }
+                      disabled={blocked}
                       onClick={() =>
                         speeds.length === 2
                           ? chooseSpeed(
@@ -533,13 +519,35 @@ function QuickModelOptions({
                     onClick={() => setView("models")}
                   >
                     <span className="modelQuickName">{label}</span>
-                    {!!efforts.length && (
+                    {hasEffort && (
                       <span className="modelQuickEffort">{effortLabel}</span>
                     )}
                     <ChevronDown />
                   </button>
+                  {!selected?.compatibility &&
+                    !!draft.reasoningEffort &&
+                    hasEffort && (
+                      <button
+                        type="button"
+                        className="modelQuickReset"
+                        aria-label="恢复默认思考强度"
+                        title="恢复默认思考强度"
+                        disabled={blocked}
+                        onClick={() =>
+                          selected &&
+                          void apply(
+                            editGeneration(draftRef.current, selected, {
+                              reasoningEffort: "",
+                            }),
+                            selected,
+                          )
+                        }
+                      >
+                        <RotateCcw />
+                      </button>
+                    )}
                 </header>
-                {!!efforts.length && (
+                {hasEffort && (
                   <div className="modelQuickReasoning">
                     <input
                       type="range"
@@ -556,7 +564,7 @@ function QuickModelOptions({
                           (effort) => effort.reasoningEffort === effortValue,
                         )?.description || effortLabel
                       }
-                      disabled={blocked || effortValues.length < 2}
+                      disabled={blocked}
                       style={
                         {
                           "--progress": `${effortValues.length > 1 ? (effortIndex / (effortValues.length - 1)) * 100 : 0}%`,
@@ -565,11 +573,10 @@ function QuickModelOptions({
                       onChange={(event) =>
                         selected &&
                         void apply(
-                          {
-                            ...draftRef.current,
+                          editGeneration(draftRef.current, selected, {
                             reasoningEffort:
                               effortValues[Number(event.target.value)],
-                          },
+                          }),
                           selected,
                         )
                       }
@@ -581,25 +588,16 @@ function QuickModelOptions({
                     </div>
                   </div>
                 )}
-                <div className="modelQuickFooter">
-                  {!!draft.reasoningEffort && !!efforts.length && (
-                    <button
-                      type="button"
-                      aria-label="恢复默认思考强度"
-                      disabled={blocked}
-                      onClick={() =>
-                        selected &&
-                        void apply(
-                          { ...draftRef.current, reasoningEffort: "" },
-                          selected,
-                        )
-                      }
-                    >
-                      Default
-                    </button>
-                  )}
-                  {refresh}
-                </div>
+                {selected?.compatibility && (
+                  <div className="modelQuickFooter modelQuickCompatibility">
+                    <span title="由网关决定是否支持，默认不发送额外参数">
+                      {hasSpeed
+                        ? "兼容参数 · Fast 可能额外计费"
+                        : "兼容参数 · 由网关决定是否支持"}
+                    </span>
+                    {customized && resetOptions}
+                  </div>
+                )}
               </>
             )}
             {loading && (
