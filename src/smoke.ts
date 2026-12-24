@@ -2771,6 +2771,18 @@ export async function run() {
         )
           throw Error("unexpected agent approval request");
         if (!checkedWrongApproval) {
+          const recent = await api<AgentStatus & { fromSeq?: number }>(
+            "agentStatus",
+            { mid: fullAgent.mid, fromSeq: step.seq },
+          );
+          if (
+            recent.fromSeq !== step.seq ||
+            recent.steps.length !== 1 ||
+            recent.steps[0].id !== step.id ||
+            recent.steps[0].state !== "waiting"
+          )
+            throw Error("incremental project status lost the pending step");
+          milestones.push("agent-refresh-only-latest-step");
           await rejectedAgentAction(
             "send",
             agentRequest("项目代理只读验证", "inspect"),
@@ -2938,6 +2950,48 @@ export async function run() {
     if ((await readOnly()).files[0].text !== "before")
       throw Error("agent reverse undo failed");
     milestones.push("agent-loop-approval-repair-and-undo");
+
+    // One read, 49 writes and a final answer must all fit in one turn.
+    const longAgent = await startAgent("项目代理连续写入验证");
+    const longRun = await completeAgent(longAgent.mid, async () => {
+      throw Error("unexpected approval during long project task");
+    });
+    const longMessage = (
+      await api<Msg[]>("messages", { id: longAgent.id })
+    ).find((message) => message.id === longAgent.mid);
+    const longEdits = longRun.steps.filter(
+      (step) => step.tool === "write_file",
+    );
+    if (
+      longRun.steps.length !== 50 ||
+      longRun.steps[0].tool !== "read_file" ||
+      longRun.steps.some((step) => step.state !== "done") ||
+      longEdits.length !== 49 ||
+      !longEdits.every((step) => step.canUndo) ||
+      longMessage?.body !== "本轮已写入 49 个版本。" ||
+      longMessage.input !== 15 * 51 ||
+      longMessage.output !== 9 * 51 ||
+      (await readOnly()).files[0].text !== "49"
+    )
+      throw Error("long project task lost steps, usage or final result");
+    milestones.push("agent-51-calls-single-turn");
+    const finalStatus = await api<AgentStatus>("agentStatus", {
+      mid: longAgent.mid,
+      fromSeq: longEdits.at(-1)!.seq,
+    });
+    if (
+      finalStatus.steps.length !== longRun.steps.length ||
+      !finalStatus.steps.at(1)?.canUndo
+    )
+      throw Error("final project status did not refresh all undo receipts");
+    milestones.push("agent-refresh-all-on-finish");
+    await api("agentUndoAll", {
+      mid: longAgent.mid,
+      steps: longEdits.map((step) => step.id),
+    });
+    if ((await readOnly()).files[0].text !== "before")
+      throw Error("long project task undo failed");
+    milestones.push("agent-undo-49-writes");
 
     const inspectAgent = await startAgent("项目代理只读验证", "inspect");
     const inspected = await completeAgent(inspectAgent.mid, async () => {

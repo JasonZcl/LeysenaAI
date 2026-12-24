@@ -33,6 +33,61 @@ async fn controlled<T>(
     }
 }
 
+const DELTA_INTERVAL: Duration = Duration::from_millis(45);
+
+// The provider callback is synchronous. Poll the flush timer alongside the
+// request so a quiet connection cannot strand an already received chunk.
+#[derive(Default)]
+struct DeltaBuffer {
+    text: std::sync::Mutex<String>,
+    ready: tokio::sync::Notify,
+}
+
+impl DeltaBuffer {
+    fn push(&self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut text = self.text.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = text.is_empty();
+        text.push_str(chunk);
+        if was_empty {
+            self.ready.notify_one();
+        }
+    }
+
+    async fn drive<T>(
+        &self,
+        request: impl std::future::Future<Output = T>,
+        mut emit: impl FnMut(&str),
+    ) -> T {
+        tokio::pin!(request);
+        let mut next_flush = tokio::time::Instant::now();
+        loop {
+            let completed = tokio::select! {
+                biased;
+                result = &mut request => Some(result),
+                _ = async {
+                    self.ready.notified().await;
+                    if tokio::time::Instant::now() < next_flush {
+                        tokio::time::sleep_until(next_flush).await;
+                    }
+                } => None,
+            };
+            // Release the lock before IPC. Completion, failure and cancellation
+            // all drain the remaining text before the final changed event.
+            let text = std::mem::take(&mut *self.text.lock().unwrap_or_else(|e| e.into_inner()));
+            if !text.is_empty() {
+                emit(&text);
+                next_flush = tokio::time::Instant::now() + DELTA_INTERVAL;
+            }
+            if let Some(result) = completed {
+                return result;
+            }
+        }
+    }
+}
+
 fn attachments(v: &V, k: &str) -> Result<Vec<V>> {
     match v.get(k) {
         None | Some(V::Null) => Ok(vec![]),
@@ -514,20 +569,12 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
         let ws = app.state::<Workspace>();
         let start = Instant::now();
         let mut reply = model::Reply::default();
-        let mut buffer = String::new();
-        let mut last = None;
+        let deltas = DeltaBuffer::default();
         let mut auxiliary = model::Reply::default();
         let mut used_member = false;
         let mut calculation = model::Reply::default();
         let mut computed = false;
-        let mut callback = |chunk: &str| {
-            buffer.push_str(chunk);
-            if last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(45)) {
-                let _ = app.emit_to("main", "delta", json!({"id":key,"mid":mid,"chunk":buffer}));
-                buffer.clear();
-                last = Some(Instant::now());
-            }
-        };
+        let mut callback = |chunk: &str| deltas.push(chunk);
         let agent_stop = stop.clone();
         let agent_pause = paused.clone();
         let request = async {
@@ -669,7 +716,15 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
                 Some(result)
             }
         } else {
-            controlled(stop, paused, request).await
+            deltas
+                .drive(controlled(stop, paused, request), |chunk| {
+                    let _ = app.emit_to(
+                        "main",
+                        "delta",
+                        json!({"id":key,"mid":mid,"chunk":chunk}),
+                    );
+                })
+                .await
         };
         let result = match completion {
             None => ("stopped", "已停止生成".to_owned()),
@@ -1005,6 +1060,87 @@ mod tests {
         db.execute("UPDATE projects SET root='different'", [])
             .unwrap();
         assert_eq!(context("provider", "p", "c").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn deltas_flush_during_network_silence_and_drain_on_completion() {
+        let deltas = DeltaBuffer::default();
+        let delivered = tokio::sync::Notify::new();
+        let mut batches = Vec::new();
+        let mut times = Vec::new();
+        let request = async {
+            deltas.push("第一段");
+            delivered.notified().await;
+            deltas.push("第二");
+            deltas.push("");
+            deltas.push("段✅");
+            // No further provider data arrives until the timer flushes.
+            delivered.notified().await;
+            deltas.push("最后一段");
+            42
+        };
+        let run = deltas.drive(request, |chunk| {
+            times.push(tokio::time::Instant::now());
+            batches.push(chunk.to_owned());
+            delivered.notify_one();
+        });
+        let result = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("buffered text must not wait for another provider chunk");
+        assert_eq!(result, 42);
+        assert_eq!(batches, ["第一段", "第二段✅", "最后一段"]);
+        assert!(times[1].duration_since(times[0]) >= DELTA_INTERVAL);
+    }
+
+    #[tokio::test]
+    async fn deltas_preserve_partial_text_on_provider_failure() {
+        let deltas = DeltaBuffer::default();
+        let mut batches = Vec::new();
+        let result = deltas
+            .drive(
+                async {
+                    deltas.push("已收到");
+                    deltas.push("的部分正文");
+                    Err::<(), _>("连接中断")
+                },
+                |chunk| batches.push(chunk.to_owned()),
+            )
+            .await;
+        assert_eq!(result, Err("连接中断"));
+        assert_eq!(batches, ["已收到的部分正文"]);
+    }
+
+    #[tokio::test]
+    async fn deltas_drain_once_when_generation_is_cancelled() {
+        let deltas = DeltaBuffer::default();
+        let delivered = tokio::sync::Notify::new();
+        let stop = CancellationToken::new();
+        let (_pause, receiver) = watch::channel(false);
+        let mut batches = Vec::new();
+        let request = async {
+            deltas.push("开始");
+            delivered.notified().await;
+            deltas.push("停止前收到的正文");
+            stop.cancel();
+            std::future::pending::<()>().await
+        };
+        let run = deltas.drive(controlled(stop.clone(), receiver, request), |chunk| {
+            batches.push(chunk.to_owned());
+            delivered.notify_one();
+        });
+        let result = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("cancellation must not leave a pending stream");
+        assert_eq!(result, None);
+        assert_eq!(batches, ["开始", "停止前收到的正文"]);
+    }
+
+    #[tokio::test]
+    async fn empty_streams_do_not_emit_delta_events() {
+        let deltas = DeltaBuffer::default();
+        deltas
+            .drive(async { deltas.push("") }, |_| panic!("empty delta"))
+            .await;
     }
 
     #[tokio::test]

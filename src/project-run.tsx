@@ -46,6 +46,7 @@ type Run = {
   active: boolean;
   progress?: ProjectProgress | null;
   unchanged?: false;
+  fromSeq?: number;
   steps: Step[];
 };
 type ProgressUpdate = {
@@ -329,6 +330,7 @@ export function ProjectRun({
         const next = await api<Run | ProgressUpdate | null>("agentStatus", {
           mid,
           knownCall: previous?.progress?.call,
+          fromSeq: previous?.active ? previous.steps.at(-1)?.seq : undefined,
         });
         if (!alive || request !== seq) return;
         if (!next) throw Error("这条消息没有可用的项目操作记录。");
@@ -341,6 +343,21 @@ export function ProjectRun({
             ...previous,
             active: next.active,
             progress: next.progress,
+          };
+        } else if (next.fromSeq) {
+          const last = previous?.steps.at(-1);
+          if (
+            !previous ||
+            !last ||
+            last.seq !== next.fromSeq ||
+            next.steps[0]?.id !== last.id
+          ) {
+            previous = undefined;
+            throw Error("执行记录已变化，请重新读取。");
+          }
+          previous = {
+            ...next,
+            steps: previous.steps.slice(0, -1).concat(next.steps),
           };
         } else {
           previous = next;
@@ -418,10 +435,15 @@ export function ProjectRun({
     () => (run && !active ? summarizeProjectChanges(run.steps) : null),
     [run, active],
   );
-  const canUndo =
-    !!summary?.stepIds.length &&
-    !summary.files.some((file) => file.patches?.length) &&
-    summary.stepIds.every((id) => steps.some((s) => s.id === id && s.canUndo));
+  const canUndo = useMemo(() => {
+    if (
+      !summary?.stepIds.length ||
+      summary.files.some((f) => f.patches?.length)
+    )
+      return false;
+    const undoable = new Set(steps.filter((s) => s.canUndo).map((s) => s.id));
+    return summary.stepIds.every((id) => undoable.has(id));
+  }, [summary, steps]);
   const failures = steps.filter(
     (step) => step.state === "error" || step.state === "interrupted",
   ).length;
@@ -462,7 +484,7 @@ export function ProjectRun({
     }
   }
 
-  function stepView(step: Step, pinned = false) {
+  function stepView(step: Step, position: number, pinned = false) {
     const open = pinned || isOpen(step);
     const toggle = pinned
       ? undefined
@@ -491,7 +513,7 @@ export function ProjectRun({
           aria-expanded={open}
           disabled={!toggle}
         >
-          <span className="stepSeq">{steps.indexOf(step) + 1}</span>
+          <span className="stepSeq">{position}</span>
           {step.state === "error" ? (
             <AlertCircle />
           ) : command ? (
@@ -679,12 +701,16 @@ export function ProjectRun({
               tabIndex={expanded ? 0 : undefined}
               aria-label={expanded ? "全部执行步骤" : "最近一步"}
             >
-              {visible.map((step) => stepView(step))}
+              {visible.map((step, index) =>
+                stepView(step, expanded ? index + 1 : steps.length),
+              )}
             </div>
           )}
         </div>
         {waiting && last && (
-          <div className="projectApproval">{stepView(last, true)}</div>
+          <div className="projectApproval">
+            {stepView(last, steps.length, true)}
+          </div>
         )}
         {needsRecovery && !expanded && (
           <button

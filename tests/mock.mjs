@@ -100,6 +100,7 @@ const server = http.createServer((req, res) => {
       "项目代理只读验证",
       "项目代理拒绝验证",
       "项目代理长报告验证",
+      "项目代理连续写入验证",
     ];
     const matchedTask = agentMarkers.find((marker) =>
       data.messages?.some(
@@ -223,8 +224,27 @@ const server = http.createServer((req, res) => {
         res.writeHead(400);
         return res.end();
       }
-      let action = scenarios[agentMarker][actions.length];
-      if (direct) {
+      let action = scenarios[agentMarker]?.[actions.length];
+      if (agentMarker === "项目代理连续写入验证") {
+        // Use the latest write as a cursor even if older context was trimmed.
+        const previous = actions.at(-1);
+        const count = Number(previous?.content ?? 0);
+        if (!previous)
+          action = {
+            action: "read_file",
+            title: "读取测试文件",
+            path: "demo.rs",
+          };
+        else if (count < 49)
+          action = {
+            action: "write_file",
+            title: "写入测试版本 " + (count + 1),
+            path: "demo.rs",
+            content: String(count + 1),
+          };
+        else if (count === 49)
+          action = { action: "finish", message: "本轮已写入 49 个版本。" };
+      } else if (direct) {
         const index = actions.length;
         if (!index)
           action = { action: "finish", message: "当前会话只有只读分析能力。" };
