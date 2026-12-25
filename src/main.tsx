@@ -863,14 +863,14 @@ function App() {
       focus.current?.focus();
       return;
     }
-    if (selection.gatewayOptions) {
+    if (selection.reasoningEffort || selection.serviceTier) {
       const choice = peekModelCatalog(
         profile,
         selection.model,
       )?.value.models.find((item) => item.model === selection.model);
       if (choice && modelControls(choice, selection).incompatible)
         return info(
-          "网关可用参数已变化，请点击模型名恢复默认设置。草稿已保留。",
+          "模型可用参数已变化，请点击模型名重新选择或恢复默认设置。草稿已保留。",
         );
     }
     sendLock(true);

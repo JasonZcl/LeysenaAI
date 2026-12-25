@@ -248,6 +248,7 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
             }
         }
     }
+    crate::capabilities::catalog::bind(db, profile_id, &mut profile)?;
     let tool = if quotes { "quotes" } else { text(a, "tool") }.to_string();
     let remote = matches!(tool.as_str(), "search" | "compute" | "auto" | "image");
     let service = if remote && !text(a, "service").is_empty() {
@@ -270,6 +271,9 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
     if remote && !text(a, "serviceModel").is_empty() {
         service_profile.select(text(a, "serviceModel"), &V::Null)?;
     }
+    if service != profile_id {
+        crate::capabilities::catalog::bind(db, &service, &mut service_profile)?;
+    }
     if tool == "image" {
         // Chat controls apply to text generation, not the image service.
         for key in ["reasoningEffort", "serviceTier", "gatewayOptions"] {
@@ -283,6 +287,7 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
             model::load(db, &keys, &second_id)?
         };
         p.select(text(&a["secondary"], "model"), &V::Null)?;
+        crate::capabilities::catalog::bind(db, &second_id, &mut p)?;
         let c = crate::network::http(&ws, db, &p.url)?;
         Some((p, c))
     } else {

@@ -785,6 +785,130 @@ pre {
 .taskbody span {
   color: var(--muted);
 }
+.task .taskPinButton {
+  flex: none;
+  padding: 7px;
+  color: var(--muted);
+}
+.task .taskPinButton:hover,
+.task .taskPinButton[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--active);
+}
+.task .taskPinButton[aria-pressed="true"] svg {
+  transform: rotate(30deg);
+}
+.dialog.taskCleanupDialog {
+  width: min(510px, 94vw);
+}
+.taskCleanupContent {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.taskCleanupToggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  cursor: pointer;
+}
+.taskCleanupToggle input[type="checkbox"] {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  margin: 3px 0 0;
+  cursor: pointer;
+}
+.taskCleanupToggle small,
+.taskCleanupStatus small {
+  margin-top: 3px;
+}
+.taskCleanupRules {
+  display: grid;
+  gap: 10px;
+  padding: 12px 15px 15px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+}
+.taskCleanupHeading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.taskCleanupHeading button {
+  color: var(--accent);
+  font-size: 12px;
+  padding: 5px 7px;
+}
+.taskCleanupRule {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 96px auto;
+  gap: 9px;
+  align-items: center;
+  font-size: 13px;
+}
+.taskCleanupRule input[type="number"] {
+  padding: 7px 9px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.taskCleanupRule input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+.taskCleanupRule > span:last-child {
+  color: var(--muted);
+}
+.taskCleanupError {
+  color: var(--danger);
+}
+.taskCleanupNotice {
+  background: var(--shade);
+  border-radius: 12px;
+  padding: 12px 15px;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.taskCleanupNotice p {
+  color: var(--muted);
+  margin-top: 4px;
+}
+.taskCleanupStatus {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.taskCleanupStatus b {
+  color: var(--accent);
+}
+.taskCleanupActions {
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 17px;
+  padding: 15px 0 0;
+}
+.taskCleanupActions > button:first-child {
+  color: var(--danger);
+  border: 1px solid var(--line);
+}
+.taskCleanupActions > button:first-child:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 9%, var(--paper));
+}
+@media (max-width: 520px) {
+  .dialog.taskCleanupDialog {
+    padding: 16px;
+  }
+  .taskCleanupRule {
+    grid-template-columns: minmax(0, 1fr) 80px auto;
+  }
+  .taskCleanupActions {
+    gap: 5px;
+  }
+  .taskCleanupActions button {
+    padding: 8px;
+  }
+}
 .badge,
 .status,
 .empty > svg {

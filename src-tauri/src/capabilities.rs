@@ -1,7 +1,6 @@
-//! Conservative, protocol-specific generation controls. Unrecognized models and
-//! endpoints keep the provider defaults unless explicitly configured for a
-//! known model on a compatible gateway. Checked against the public
-//! provider documentation on 2026-12-23; do not infer capabilities from a brand.
+//! A provider's explicit effort list takes precedence over the built-in
+//! fallback. The selected protocol still determines how the value is sent.
+pub(crate) mod catalog;
 use crate::{
     model::Profile,
     store::{text, Result},
@@ -19,6 +18,8 @@ enum Provider {
     Ark,
     Silicon,
     Router,
+    // Compatible APIs with no built-in ladder. Only explicit levels apply.
+    CatalogOnly,
     Unknown,
 }
 
@@ -43,6 +44,17 @@ fn provider(p: &Profile) -> Provider {
             Provider::Silicon
         }
         ("https://openrouter.ai/api/v1", "chat" | "responses") => Provider::Router,
+        ("https://api.x.ai/v1", "chat" | "responses")
+        | (
+            "https://api.moonshot.cn/v1"
+            | "https://api.moonshot.ai/v1"
+            | "https://tokenhub.tencentmaas.com/v1"
+            | "https://api.hunyuan.cloud.tencent.com/v1"
+            | "https://api.minimax.cn/v1"
+            | "https://api.minimax.io/v1"
+            | "https://api.mistral.ai/v1",
+            "chat",
+        ) => Provider::CatalogOnly,
         _ => Provider::Unknown,
     }
 }
@@ -126,19 +138,22 @@ fn gateway_rules(p: &Profile, model: &str) -> Rules {
     if r.efforts.is_empty() && !r.fast {
         return r;
     }
-    let Ok(base) = crate::model::valid_url(&p.url) else {
-        return Rules::default();
-    };
-    let Ok(url) = reqwest::Url::parse(&base) else {
-        return Rules::default();
-    };
-    let host = url.host_str().map(|s| s.trim_end_matches('.'));
-    if crate::identity::api_host_provider(host).is_some()
-        || host.is_some_and(|h| h.ends_with(".openrouter.ai") || h.ends_with(".openai.com"))
-    {
+    if !gateway_endpoint(p) {
         return Rules::default();
     }
     r
+}
+
+fn gateway_endpoint(p: &Profile) -> bool {
+    let Ok(base) = crate::model::valid_url(&p.url) else {
+        return false;
+    };
+    let Ok(url) = reqwest::Url::parse(&base) else {
+        return false;
+    };
+    let host = url.host_str().map(|s| s.trim_end_matches('.'));
+    crate::identity::api_host_provider(host).is_none()
+        && !host.is_some_and(|h| h.ends_with(".openrouter.ai") || h.ends_with(".openai.com"))
 }
 
 fn rules(p: &Profile, model: &str) -> Rules {
@@ -341,7 +356,7 @@ fn rules(p: &Profile, model: &str) -> Rules {
                 return Rules::efforts(TOGGLE, None);
             }
         }
-        Provider::Router | Provider::Unknown => (),
+        Provider::Router | Provider::CatalogOnly | Provider::Unknown => (),
     }
     Rules::default()
 }
@@ -356,7 +371,8 @@ fn effort_description(id: &str) -> &'static str {
         "medium" => "平衡思考深度与等待时间。",
         "high" => "更充分地思考，适合复杂任务。",
         "xhigh" => "投入更多思考，可能增加等待时间与用量。",
-        "max" => "最高思考档位，可能显著增加等待时间与用量。",
+        "max" => "深入思考，可能显著增加等待时间与用量。",
+        "ultra" => "适合需要深入推理的复杂任务，等待时间与用量可能更高。",
         _ => "使用服务商提供的思考设置。",
     }
 }
@@ -376,80 +392,235 @@ fn fast_tier() -> V {
     json!({"id":"fast","label":"Fast","description":"请求更快处理，按服务商 Fast 价格计费；实际速度取决于服务可用性。"})
 }
 
-// Catalog metadata may exclude fields or levels, but it cannot enable a model,
-// change its protocol mapping, or imply that an explicit default must be sent.
-fn gateway_compatibility(p: &Profile, model: &str, metadata: &V) -> Option<V> {
-    let r = gateway_rules(p, model);
-    if r.efforts.is_empty() && !r.fast {
-        return None;
-    }
-    let mut efforts = r.efforts.to_vec();
-    let mut fast = r.fast;
-    if let Some(params) = metadata["supported_parameters"].as_array() {
-        let reasoning = if p.protocol == "responses" {
-            params
-                .iter()
-                .any(|v| v == "reasoning" || v == "reasoning.effort")
-        } else {
-            params.iter().any(|v| v == "reasoning_effort")
-        };
-        if !reasoning {
-            efforts.clear();
-        }
-        fast &= params.iter().any(|v| v == "service_tier");
-    }
-    if metadata["reasoning"] == false || metadata["thinking"] == false {
-        efforts.clear();
-    }
-    for levels in [
-        &metadata["supported_reasoning_efforts"],
-        &metadata["effort"]["supported_levels"],
-    ] {
-        if let Some(levels) = levels.as_array() {
-            efforts.retain(|id| levels.iter().any(|v| v.as_str() == Some(*id)));
-        }
-    }
-    if let Some(tiers) = metadata["supported_service_tiers"].as_array() {
-        fast &= tiers.iter().any(|tier| tier == "fast");
-    }
-    if efforts.is_empty() && !fast {
-        return None;
-    }
-    Some(json!({
-        "supportedReasoningEfforts": effort_choices(&efforts),
-        "serviceTiers": if fast { vec![fast_tier()] } else { vec![] }
-    }))
+#[derive(Default)]
+struct Controls<'a> {
+    efforts: Vec<&'a str>,
+    default: Option<&'a str>,
+    fast: bool,
+    declared: bool,
 }
 
-/// A ModelChoice for the frontend; metadata is the original model catalog row.
-pub fn describe(profile: &Profile, model_id: &str, metadata: &V) -> V {
-    let r = rules(profile, model_id);
-    let mut efforts = r.efforts.to_vec();
-    let provider = provider(profile);
-    if provider == Provider::Router {
-        // supported_parameters only proves a reasoning control exists; it does
-        // not describe this model's effort ladder. Let OpenRouter select its
-        // defaults instead of fabricating low/medium/high support.
-        let supported = metadata["supported_parameters"].as_array();
-        if supported.is_some_and(|items| items.iter().any(|v| v == "reasoning")) {
-            efforts = TOGGLE.to_vec();
+impl From<Rules> for Controls<'_> {
+    fn from(r: Rules) -> Self {
+        Self {
+            efforts: r.efforts.to_vec(),
+            default: r.default,
+            fast: r.fast,
+            declared: false,
         }
-    } else if provider == Provider::Claude && metadata["capabilities"]["effort"].is_object() {
-        let caps = &metadata["capabilities"]["effort"];
-        efforts.retain(|id| caps[*id]["supported"] == true);
-        if caps["supported"] == false
-            || metadata["capabilities"]["thinking"]["types"]["adaptive"]["supported"] == false
-        {
-            efforts.clear();
-        }
-    } else if provider == Provider::DeepSeek {
-        if let Some(levels) = metadata["effort"]["supported_levels"].as_array() {
-            efforts
-                .retain(|id| *id == "disabled" || levels.iter().any(|v| v.as_str() == Some(*id)));
-        }
-    } else if provider == Provider::Gemini && metadata["thinking"] == false {
-        efforts.clear();
     }
+}
+
+fn level_id(item: &V) -> Option<&str> {
+    if item["supported"] == false || item["enabled"] == false {
+        return None;
+    }
+    item.as_str()
+        .or_else(|| {
+            [
+                "reasoningEffort",
+                "reasoning_effort",
+                "id",
+                "value",
+                "level",
+            ]
+            .iter()
+            .find_map(|key| item[*key].as_str())
+        })
+        .filter(|id| crate::model::valid_option(id))
+}
+
+// Some catalogs expose the same information in multiple forms. Intersect
+// conflicting declarations, preserve the provider's order and respect [].
+fn declared_levels<'a>(metadata: &'a V, protocol: &str) -> Option<Vec<&'a str>> {
+    let caps = &metadata["capabilities"];
+    let mut result: Option<Vec<&str>> = None;
+    let mut intersect = |levels: Vec<&'a str>| {
+        if let Some(current) = result.as_mut() {
+            current.retain(|level| levels.contains(level));
+        } else {
+            result = Some(levels);
+        }
+    };
+    for field in [
+        &metadata["supported_reasoning_efforts"],
+        &metadata["supportedReasoningEfforts"],
+        &metadata["reasoning_efforts"],
+        &metadata["effort"]["supported_levels"],
+        &metadata["reasoning"]["supported_efforts"],
+        &metadata["reasoning"]["supported_levels"],
+        &metadata["reasoning_effort"]["enum"],
+        &metadata["reasoning"]["effort"]["enum"],
+        &caps["supported_reasoning_efforts"],
+        &caps["reasoning"]["supported_efforts"],
+        &caps["effort"]["supported_levels"],
+        &metadata["supportedThinkingLevels"],
+    ] {
+        if let Some(items) = field.as_array() {
+            let mut levels = Vec::new();
+            for id in items.iter().filter_map(level_id) {
+                if !levels.contains(&id) {
+                    levels.push(id);
+                    if levels.len() == 32 {
+                        break;
+                    }
+                }
+            }
+            intersect(levels);
+        }
+    }
+    if protocol == "claude" {
+        if let Some(flags) = caps["effort"].as_object() {
+            let mut levels = Vec::new();
+            for (key, item) in flags {
+                if item["supported"].is_boolean()
+                    && crate::model::valid_option(key)
+                    && item["supported"] == true
+                {
+                    levels.push(key.as_str());
+                }
+            }
+            if !levels.is_empty() || flags.values().any(|item| item["supported"].is_boolean()) {
+                let order = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+                levels.sort_by_key(|id| {
+                    order
+                        .iter()
+                        .position(|key| key == id)
+                        .unwrap_or(order.len())
+                });
+                levels.truncate(32);
+                intersect(levels);
+            }
+        }
+    }
+    result
+}
+
+fn resolve<'a>(p: &Profile, model: &str, metadata: &'a V) -> Controls<'a> {
+    let vendor = provider(p);
+    let mut out: Controls = if vendor == Provider::Unknown {
+        gateway_rules(p, model).into()
+    } else {
+        rules(p, model).into()
+    };
+    if metadata.is_null() {
+        return out;
+    }
+    let protocol = p.protocol.as_str();
+    let params = metadata["supported_parameters"]
+        .as_array()
+        .or_else(|| metadata["supportedParameters"].as_array());
+    let accepts = |fields: &[&str]| {
+        params.is_none_or(|items| {
+            items
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| fields.contains(&s)))
+        })
+    };
+    let allowed = match vendor {
+        Provider::Router => accepts(&["reasoning", "reasoning.effort"]),
+        Provider::Qwen => accepts(&["enable_thinking", "reasoning_effort"]),
+        Provider::Glm | Provider::Ark => accepts(&["thinking", "reasoning_effort"]),
+        Provider::Silicon => accepts(&["enable_thinking", "reasoning_effort"]),
+        Provider::DeepSeek if protocol == "chat" => accepts(&["thinking", "reasoning_effort"]),
+        _ => match protocol {
+            "responses" => accepts(&["reasoning", "reasoning.effort"]),
+            "chat" => accepts(&["reasoning_effort"]),
+            "claude" => accepts(&["thinking", "output_config", "output_config.effort"]),
+            "gemini" => accepts(&["thinkingConfig", "thinkingLevel", "generationConfig"]),
+            _ => false,
+        },
+    };
+    if vendor == Provider::Router && params.is_some() && accepts(&["reasoning"]) {
+        out.efforts = TOGGLE.to_vec();
+    }
+    let caps = &metadata["capabilities"];
+    if !allowed
+        || metadata["reasoning"] == false
+        || metadata["thinking"] == false
+        || metadata["reasoning"]["supported"] == false
+        || metadata["effort"]["supported"] == false
+        || caps["effort"]["supported"] == false
+        || caps["reasoning"] == false
+        || caps["thinking"]["types"]["adaptive"]["supported"] == false
+    {
+        out.efforts.clear();
+    } else if let Some(mut declared) = declared_levels(metadata, protocol) {
+        out.declared = true;
+        // A toggle-only API cannot encode an arbitrary effort in a boolean.
+        if vendor == Provider::Qwen && (params.is_none() || !accepts(&["reasoning_effort"])) {
+            declared.retain(|id| TOGGLE.contains(id));
+        }
+        if vendor == Provider::Unknown && !gateway_endpoint(p) {
+            declared.clear();
+        }
+        if matches!(
+            vendor,
+            Provider::DeepSeek | Provider::Glm | Provider::Ark | Provider::Silicon
+        ) && protocol == "chat"
+            && !accepts(&["reasoning_effort"])
+        {
+            declared.retain(|id| TOGGLE.contains(id));
+        }
+        out.efforts = declared;
+    }
+    let default = [
+        &metadata["default_reasoning_effort"],
+        &metadata["defaultReasoningEffort"],
+        &metadata["effort"]["default"],
+        &metadata["reasoning"]["default_effort"],
+    ]
+    .into_iter()
+    .find_map(V::as_str)
+    .or(out.default);
+    out.default = default.filter(|id| out.efforts.contains(id));
+    out.fast &= accepts(&["service_tier"]);
+    if let Some(tiers) = metadata["supported_service_tiers"].as_array() {
+        out.fast &= tiers.iter().any(|tier| level_id(tier) == Some("fast"));
+    }
+    out
+}
+
+fn render(choice: &mut V, gateway: bool, controls: &Controls<'_>) {
+    choice["supportedReasoningEfforts"] = json!([]);
+    choice["serviceTiers"] = json!([]);
+    for key in ["compatibility", "defaultReasoningEffort"] {
+        choice.as_object_mut().unwrap().remove(key);
+    }
+    if gateway && controls.efforts.is_empty() && !controls.fast {
+        return;
+    }
+    let target = if gateway {
+        &mut choice["compatibility"]
+    } else {
+        choice
+    };
+    target["supportedReasoningEfforts"] = json!(effort_choices(&controls.efforts));
+    target["serviceTiers"] = json!([]);
+    if gateway && !controls.efforts.is_empty() {
+        target["effortSource"] = if controls.declared {
+            "catalog"
+        } else {
+            "fallback"
+        }
+        .into();
+    }
+    if !gateway {
+        if let Some(default) = controls.default {
+            target["defaultReasoningEffort"] = default.into();
+        }
+    }
+    if controls.fast {
+        target["serviceTiers"] = if gateway {
+            json!([fast_tier()])
+        } else {
+            json!([{"id":"default","label":"Standard","description":"使用标准处理速度。"},fast_tier()])
+        };
+    }
+}
+
+pub fn describe(profile: &Profile, model_id: &str, metadata: &V) -> V {
+    let controls = resolve(profile, model_id, metadata);
     let display_name = ["displayName", "display_name", "name"]
         .iter()
         .map(|key| text(metadata, key))
@@ -457,41 +628,33 @@ pub fn describe(profile: &Profile, model_id: &str, metadata: &V) -> V {
         .unwrap_or(model_id);
     let description = if !text(metadata, "description").is_empty() {
         text(metadata, "description")
-    } else if efforts.is_empty() {
+    } else if controls.efforts.is_empty() && !controls.fast {
         "使用服务商默认生成设置。"
     } else {
         "可调整此模型支持的生成设置。"
     };
-    let mut out = json!({
-        "model": model_id, "displayName": display_name, "description": description,
-        "supportedReasoningEfforts": effort_choices(&efforts),
-        "serviceTiers": []
-    });
-    if let Some(default) = r.default.filter(|id| efforts.contains(id)) {
-        out["defaultReasoningEffort"] = default.into();
-    }
-    if r.fast {
-        out["serviceTiers"] = json!([
-            {"id":"default","label":"Standard","description":"使用标准处理速度。"},
-            fast_tier()
-        ]);
-    }
-    if provider == Provider::Unknown {
-        if let Some(compatibility) = gateway_compatibility(profile, model_id, metadata) {
-            out["compatibility"] = compatibility;
-        }
-    }
-    out
+    let mut choice = json!({"model":model_id,"displayName":display_name,"description":description});
+    render(
+        &mut choice,
+        provider(profile) == Provider::Unknown,
+        &controls,
+    );
+    choice
 }
 
-fn request_rules(p: &Profile) -> Rules {
-    match provider(p) {
-        Provider::Router => Rules::efforts(TOGGLE, None),
-        Provider::Unknown if p.options["gatewayOptions"] == true => gateway_rules(p, &p.model),
-        _ => rules(p, &p.model),
+fn request_rules(p: &Profile) -> Controls<'_> {
+    if provider(p) == Provider::Unknown && p.options["gatewayOptions"] != true {
+        return Controls::default();
     }
+    if let Some(controls) = catalog::bound(p) {
+        return controls;
+    }
+    if provider(p) == Provider::Router {
+        return Rules::efforts(TOGGLE, None).into();
+    }
+    resolve(p, &p.model, &V::Null)
 }
-fn supported_tier(p: &Profile, r: &Rules, tier: &str) -> bool {
+fn supported_tier(p: &Profile, r: &Controls<'_>, tier: &str) -> bool {
     r.fast
         && (tier == "fast"
             || (provider(p) == Provider::OpenAi && matches!(tier, "default" | "priority" | "auto")))
@@ -516,7 +679,7 @@ pub fn validate(p: &Profile) -> Result<()> {
             }
             _ => {
                 return Err(format!(
-                    "当前模型或接口不支持已保存的{label}，请在模型与生成设置中重新选择或恢复默认"
+                    "当前模型目录不支持已保存的{label}，请点击模型名刷新目录，重新选择或恢复默认"
                 ))
             }
         }
@@ -537,18 +700,20 @@ pub(crate) fn apply(p: &Profile, body: &mut V) {
         return;
     }
     match provider(p) {
-        Provider::OpenAi | Provider::Unknown => {
+        Provider::OpenAi | Provider::CatalogOnly | Provider::Unknown
+            if matches!(p.protocol.as_str(), "responses" | "chat") =>
+        {
             if p.protocol == "responses" {
                 body["reasoning"] = json!({"effort":effort});
             } else {
                 body["reasoning_effort"] = effort.into();
             }
         }
-        Provider::Claude => {
+        Provider::Claude | Provider::Unknown if p.protocol == "claude" => {
             body["thinking"] = json!({"type":"adaptive"});
             body["output_config"] = json!({"effort":effort});
         }
-        Provider::Gemini => {
+        Provider::Gemini | Provider::Unknown if p.protocol == "gemini" => {
             body["generationConfig"]["thinkingConfig"] = if matches!(effort, "auto" | "disabled") {
                 json!({"thinkingBudget":if effort == "disabled" {0} else {-1}})
             } else {
@@ -568,7 +733,11 @@ pub(crate) fn apply(p: &Profile, body: &mut V) {
             }
         }
         Provider::Qwen => {
-            body["enable_thinking"] = (effort == "enabled").into();
+            if TOGGLE.contains(&effort) {
+                body["enable_thinking"] = (effort == "enabled").into();
+            } else {
+                body["reasoning_effort"] = effort.into();
+            }
         }
         Provider::Silicon => {
             body["enable_thinking"] = (effort != "disabled").into();
@@ -584,8 +753,13 @@ pub(crate) fn apply(p: &Profile, body: &mut V) {
             }
         }
         Provider::Router => {
-            body["reasoning"] = json!({"enabled":effort == "enabled"});
+            body["reasoning"] = if TOGGLE.contains(&effort) {
+                json!({"enabled":effort == "enabled"})
+            } else {
+                json!({"effort":effort})
+            };
         }
+        _ => (),
     }
 }
 
@@ -894,18 +1068,18 @@ mod tests {
         assert!(validate(&native).is_ok());
     }
     #[test]
-    fn gateway_catalog_can_only_narrow_protocol_options() {
+    fn gateway_declared_levels_override_fallback_but_respect_protocol_and_tier() {
         let mut p = profile("https://gateway.example/v1", "chat", "gpt-6.3-astra", "");
         let metadata = json!({
             "supported_parameters":["reasoning_effort","service_tier"],
-            "supported_reasoning_efforts":["high","max","invented"],
+            "supported_reasoning_efforts":["high","max","ultra","ultra","invalid option",null],
             "supported_service_tiers":["default","invented"]
         });
         let choice = describe(&p, &p.model, &metadata);
         let compat = &choice["compatibility"];
         assert_eq!(
             compat["supportedReasoningEfforts"],
-            json!(effort_choices(&["high"]))
+            json!(effort_choices(&["high", "max", "ultra"]))
         );
         assert_eq!(compat["serviceTiers"], json!([]));
         let no_options = json!({"supported_parameters":["temperature"]});
@@ -963,7 +1137,7 @@ mod tests {
         assert!(validate(&off).is_err());
     }
     #[test]
-    fn metadata_can_narrow_but_never_invent_capabilities() {
+    fn explicit_claude_flags_work_even_for_new_models() {
         let p = profile(
             "https://api.anthropic.com/v1",
             "claude",
@@ -979,7 +1153,62 @@ mod tests {
         assert!(choice.get("defaultReasoningEffort").is_none());
         assert_eq!(
             describe(&p, "unknown-new-model", &metadata)["supportedReasoningEfforts"],
+            json!(effort_choices(&["low"]))
+        );
+        assert_eq!(
+            describe(
+                &p,
+                "unknown-new-model",
+                &json!({"capabilities":{"effort":{"supported":true}}})
+            )["supportedReasoningEfforts"],
             json!([])
         );
+    }
+
+    #[test]
+    fn advertised_levels_are_validated_and_never_inferred_from_a_name() {
+        let p = profile("https://gateway.example/v1", "responses", "future.1", "");
+        let metadata = json!({
+            "supportedReasoningEfforts":[{"reasoningEffort":"max"},{"reasoningEffort":"ultra"},
+                {"id":"extended_v2"},{"id":"ultra"},{"id":"not allowed"},{"value":"lite","supported":false}],
+            "effort":{"supported_levels":["ultra","extended_v2","lite"]}
+        });
+        assert_eq!(
+            resolve(&p, &p.model, &metadata).efforts,
+            ["ultra", "extended_v2"]
+        );
+        for row in [
+            json!({"supportedReasoningEfforts":[]}),
+            json!({"supported_parameters":["reasoning"]}),
+            json!({"thinking":false,"supported_reasoning_efforts":["ultra"]}),
+            json!({"supported_parameters":["reasoning_effort"],"supported_reasoning_efforts":["ultra"]}),
+            json!({"supported_reasoning_efforts":[false,"","bad id",{"id":"bad/value"}]}),
+        ] {
+            assert!(describe(&p, &p.model, &row).get("compatibility").is_none());
+        }
+        let qwen = profile(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "chat",
+            "qwen-plus",
+            "",
+        );
+        assert!(resolve(&qwen, &qwen.model, &metadata).efforts.is_empty());
+        let official = profile(
+            "https://api.openai.com/v1",
+            "responses",
+            "gpt-6.3-astra",
+            "",
+        );
+        let choice = describe(
+            &official,
+            &official.model,
+            &json!({"supportedReasoningEfforts":["max","ultra"],"defaultReasoningEffort":"ultra"}),
+        );
+        assert_eq!(choice["defaultReasoningEffort"], "ultra");
+        assert_eq!(
+            choice["supportedReasoningEfforts"],
+            json!(effort_choices(&["max", "ultra"]))
+        );
+        assert!(payload(&official).get("reasoning").is_none());
     }
 }

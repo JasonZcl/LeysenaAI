@@ -1444,20 +1444,31 @@ export async function run() {
       effortField()?.getAttribute("aria-valuetext") === "Default" &&
       speedField()?.dataset.value === "";
     const gatewayReply = async (prompt: string) => {
-      const count = document.querySelectorAll(".bot .md").length;
       await send(prompt);
-      await wait(() => {
+      // Older replies leave the virtualized viewport as the chat grows.
+      await wait(async () => {
+        const rows = await api<Msg[]>("messages", { id: customChat.id });
+        const reply = rows.at(-1);
+        if (rows.at(-2)?.body !== prompt || !reply) return false;
+        if (reply.state === "error") throw Error(prompt + " " + reply.body);
         const replies = document.querySelectorAll(".bot .md");
         return (
-          replies.length === count + 1 &&
-          !!replies[count].textContent?.includes("模拟回复") &&
+          reply.state === "done" &&
+          reply.model === gatewayModel &&
+          reply.body.includes("模拟回复") &&
+          !!replies[replies.length - 1]?.textContent?.includes("模拟回复") &&
           !generationButton().disabled
         );
       }, prompt);
     };
     await openOptions();
     checkDirectModelList();
-    await useManualModel(gatewayModel);
+    await selectOption("模型", gatewayModel);
+    if (
+      effortField()?.dataset.values !==
+      JSON.stringify(["", "high", "max", "ultra"])
+    )
+      throw Error("gateway slider did not use the advertised effort list");
     const gatewayBounds = quickPopover()!.getBoundingClientRect();
     const gatewayAnchor = generationButton().getBoundingClientRect();
     if (
@@ -1471,7 +1482,6 @@ export async function run() {
       (gatewayBounds.bottom > gatewayAnchor.top &&
         gatewayBounds.top < gatewayAnchor.bottom) ||
       quickPopover()!.scrollWidth > quickPopover()!.clientWidth ||
-      JSON.parse(effortField()!.dataset.values || "[]")[0] !== "" ||
       !quickPopover()
         ?.querySelector(".modelQuickCompatibility")
         ?.textContent?.trim()
@@ -1482,16 +1492,16 @@ export async function run() {
     await closeOptions();
     await gatewayReply("网关默认参数验证");
     await openOptions();
-    await selectOption("思考强度", "high");
+    await selectOption("思考强度", "ultra");
     await selectOption("生成速度", "fast");
-    if (!generationButton().textContent?.includes("Fast"))
-      throw Error("gateway speed is missing from the model summary");
+    if (!generationButton().textContent?.includes("Fast · ultra"))
+      throw Error("gateway speed or effort missing from the model summary");
     await closeOptions();
     await gatewayReply("网关自选参数验证");
     const [gatewayChat] = await api<Chat[]>("chat", { id: customChat.id });
     if (
       gatewayChat.fixedModel !== gatewayModel ||
-      gatewayChat.reasoningEffort !== "high" ||
+      gatewayChat.reasoningEffort !== "ultra" ||
       gatewayChat.serviceTier !== "fast" ||
       gatewayChat.gatewayOptions !== 1
     )
@@ -1509,6 +1519,9 @@ export async function run() {
       resetGateway.gatewayOptions
     )
       throw Error("resetting gateway options left overrides in the chat");
+    await closeOptions();
+    await gatewayReply("网关恢复默认验证");
+    await openOptions();
     await selectOption("模型", "offline-test");
     checkDirectModelList();
     await closeOptions();

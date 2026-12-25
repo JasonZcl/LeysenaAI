@@ -26,13 +26,21 @@ export function modelControls(
 ) {
   const options = selected?.compatibility ?? selected;
   const efforts = options?.supportedReasoningEfforts || [];
-  const defaultEffort = options?.defaultReasoningEffort || "";
-  const knownDefault = efforts.some(
-    (option) => option.reasoningEffort === defaultEffort,
-  );
+  // Keep the provider's order and exact request IDs, including new levels.
+  const levels = [
+    ...new Set(efforts.map((option) => option.reasoningEffort).filter(Boolean)),
+  ];
+  // Even if a gateway advertises a default level, omitting the parameter is a
+  // separate choice. Keep that position available when there is only one level.
+  const defaultEffort = selected?.compatibility
+    ? ""
+    : options?.defaultReasoningEffort || "";
+  const knownDefault = levels.includes(defaultEffort);
+  const explicitOnlyLevel =
+    levels.length === 1 && levels[0] === draft.reasoningEffort;
   const effortValues = [
-    ...(!knownDefault && efforts.length ? [""] : []),
-    ...efforts.map((option) => option.reasoningEffort),
+    ...((!knownDefault || explicitOnlyLevel) && levels.length ? [""] : []),
+    ...levels,
   ];
   const defaultTier = options?.defaultServiceTier || "default";
   const speeds = [
@@ -54,9 +62,9 @@ export function modelControls(
       (!!draft.serviceTier &&
         draft.serviceTier !== options?.defaultServiceTier &&
         !options?.serviceTiers.some((tier) => tier.id === draft.serviceTier)));
-  const effortValue =
-    (!incompatible && draft.reasoningEffort) ||
-    (knownDefault ? defaultEffort : "");
+  const effortValue = incompatible
+    ? ""
+    : draft.reasoningEffort || (knownDefault ? defaultEffort : "");
   const speedValue =
     incompatible || draft.serviceTier === defaultTier ? "" : draft.serviceTier;
   const speed =

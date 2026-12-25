@@ -86,6 +86,55 @@ test("manual refresh preserves the visible snapshot and coalesces concurrent ref
   assert.equal(peekModelCatalog(p, "a").value, updated);
 });
 
+test("refreshing one model updates the effort list for other cached models", async () => {
+  const p = profile("shared-levels");
+  const original = catalog();
+  const withUltra = catalog();
+  withUltra.models[0].supportedReasoningEfforts = [{ reasoningEffort: "ultra" }];
+  await readModelCatalog(p, "a", async () => original);
+  await readModelCatalog(p, "b", async () => withUltra, true);
+  assert.equal(peekModelCatalog(p, "a").value, withUltra);
+  const withoutUltra = catalog();
+  const pending = deferred();
+  const refreshing = readModelCatalog(p, "a", () => pending.promise, true);
+  assert.equal(peekModelCatalog(p, "a").value, withUltra);
+  assert.equal(peekModelCatalog(p, "a").updating, true);
+  pending.resolve(withoutUltra);
+  await refreshing;
+  assert.equal(peekModelCatalog(p, "b").value, withoutUltra);
+  assert.equal(
+    await readModelCatalog(p, "a", () => assert.fail("unexpected fetch")),
+    withoutUltra,
+  );
+});
+
+test("an older concurrent read cannot restore stale effort choices", async () => {
+  const p = profile("racing-catalogs");
+  const pending = deferred();
+  const earlyRead = readModelCatalog(p, "a", () => pending.promise);
+  const fresh = catalog();
+  await readModelCatalog(p, "b", async () => fresh, true);
+  pending.resolve(catalog({ notice: "stale catalog" }));
+  assert.equal(await earlyRead, fresh);
+  assert.equal(peekModelCatalog(p, "a").value, fresh);
+  assert.equal(peekModelCatalog(p, "b").value, fresh);
+});
+
+test("switching models mid-refresh joins the read unless the new catalog omits that model", async () => {
+  const p = profile("shared-refresh");
+  await readModelCatalog(p, "b", async () => catalog());
+  for (const includeA of [true, false]) {
+    const pending = deferred();
+    const refresh = readModelCatalog(p, "b", () => pending.promise, true);
+    const manual = catalog({ models: [choice("a")] });
+    const switchToA = readModelCatalog(p, "a", async () => manual);
+    const next = includeA ? catalog() : catalog({ models: [choice("b")] });
+    pending.resolve(next);
+    await refresh;
+    assert.equal(await switchToA, includeA ? next : manual);
+  }
+});
+
 test("rebound connections discard old results without overwriting the new account catalog", async () => {
   const p = profile("rebound");
   const old = deferred();

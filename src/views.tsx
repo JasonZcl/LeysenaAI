@@ -1,5 +1,6 @@
 import { scheduleDraft } from "./timing";
 import { Activity, track } from "./activity";
+import { TaskCleanupButton, TaskPinButton } from "./TaskCleanup";
 import { Catalog } from "./control";
 import { AccountLogin } from "./AccountLogin";
 import {
@@ -1426,9 +1427,12 @@ export function Tasks({
             <button onClick={() => manageFolders(true)}>管理文件夹</button>
           </>
         ) : (
-          <button className="primary" onClick={start}>
-            新建任务
-          </button>
+          <>
+            <button className="primary" onClick={start}>
+              新建任务
+            </button>
+            <TaskCleanupButton refresh={refresh} info={info} />
+          </>
         )}
         <div className="grow" />
         {!artifacts && (q || id || kind) && (
@@ -1597,7 +1601,10 @@ export function Tasks({
               ? "已暂停"
               : labels[t.state]}
           </span>
-          {!artifacts && t.state === "running" && (
+          {!artifacts && (
+            <TaskPinButton task={t} refresh={refresh} info={info} />
+          )}
+          {!artifacts && !!t.chat && t.state === "running" && (
             <>
               <button
                 onClick={() =>

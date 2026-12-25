@@ -70,7 +70,14 @@ const server = http.createServer((req, res) => {
     res.end(
       JSON.stringify({
         data: req.url.endsWith("models")
-          ? [{ id: "offline-test" }, { id: "offline-image" }]
+          ? [
+              { id: "offline-test" },
+              { id: "offline-image" },
+              {
+                id: "gpt-6.3-astra",
+                supported_reasoning_efforts: ["high", "max", "ultra"],
+              },
+            ]
           : { balance: 21.5 },
       }),
     );
@@ -537,7 +544,8 @@ const server = http.createServer((req, res) => {
         15,
       );
     }
-    const gatewayDefaults = current === "网关默认参数验证";
+    const gatewayDefaults =
+      current === "网关默认参数验证" || current === "网关恢复默认验证";
     const gatewayOverrides = current === "网关自选参数验证";
     const expectedModel =
       gatewayDefaults || gatewayOverrides
@@ -572,7 +580,7 @@ const server = http.createServer((req, res) => {
           "reasoning" in data ||
           "service_tier" in data)) ||
       (gatewayOverrides &&
-        (data.reasoning_effort !== "high" ||
+        (data.reasoning_effort !== "ultra" ||
           data.service_tier !== "fast" ||
           "reasoning" in data)) ||
       "gatewayOptions" in data ||

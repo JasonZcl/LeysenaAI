@@ -1,12 +1,13 @@
 //! Read-only model catalogs for chat settings. Credentials remain native and all
 //! API discovery uses the connection's stored endpoint and network configuration.
+use crate::capabilities::catalog;
 use crate::store::{err, text, Result};
 use crate::{acp, capabilities, model, network, openrouter, signin, store, Workspace};
 use serde_json::{json, Value as V};
 use std::time::Duration;
 
 pub async fn list(ws: &Workspace, id: &str, requested_model: &str) -> Result<V> {
-    let (profile, client, member) = {
+    let (profile, client, member, ticket) = {
         let db = store::connect(&ws.path)?;
         let member = store::pref(&db, "billing")?[id]["mode"] == "member";
         let keys = ws.keys.lock().map_err(err)?;
@@ -16,7 +17,12 @@ pub async fn list(ws: &Workspace, id: &str, requested_model: &str) -> Result<V> 
         } else {
             network::http(ws, &db, &profile.url)?
         };
-        (profile, client, member)
+        let ticket = if member || profile.protocol == "acp" {
+            String::new()
+        } else {
+            catalog::begin(&db, id)?
+        };
+        (profile, client, member, ticket)
     };
     if member {
         let mut result = signin::model_choices(&ws.path, id).await?;
@@ -54,14 +60,19 @@ pub async fn list(ws: &Workspace, id: &str, requested_model: &str) -> Result<V> 
     })
     .await
     .unwrap_or_else(|_| Err("读取模型目录超时".into()));
-    if account {
+    let refreshed = catalog.is_ok();
+    let mut result = if account {
         let models: Vec<_> = catalog?
             .iter()
             .map(|entry| capabilities::describe(&profile, text(entry, "id"), entry))
             .collect();
-        return Ok(json!({"models":models,"manualModel":false}));
-    }
-    Ok(api_choices(&profile, requested_model, catalog))
+        json!({"models":models,"manualModel":false})
+    } else {
+        api_choices(&profile, requested_model, catalog)
+    };
+    let db = store::connect(&ws.path)?;
+    catalog::finish(&db, id, &ticket, &profile, &mut result, refreshed)?;
+    Ok(result)
 }
 
 fn api_choices(profile: &model::Profile, requested: &str, catalog: Result<Vec<V>>) -> V {
@@ -126,6 +137,279 @@ mod tests {
             protocol: "chat".into(),
             key: "never-return-this-key".into(),
             options: json!({}),
+        }
+    }
+    fn register(db: &rusqlite::Connection, id: &str, p: &model::Profile) {
+        db.execute(
+            "INSERT INTO profiles VALUES(?1,?1,?2,?3,?4,0)",
+            [id, &p.protocol, &p.url, &p.model],
+        )
+        .unwrap();
+    }
+    fn refresh(db: &rusqlite::Connection, id: &str, p: &model::Profile, meta: V) -> V {
+        let ticket = catalog::begin(db, id).unwrap();
+        let mut result = api_choices(p, &p.model, Ok(vec![meta]));
+        catalog::finish(db, id, &ticket, p, &mut result, true).unwrap();
+        result
+    }
+
+    #[test]
+    fn custom_effort_survives_restart_but_not_withdrawal_or_connection_change() {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("test.db");
+        let db = store::connect(&path).unwrap();
+        store::setup(&db).unwrap();
+        let mut p = profile();
+        p.model = "gpt-6.3-astra".into();
+        p.protocol = "responses".into();
+        register(&db, "a", &p);
+        register(&db, "b", &p);
+        let old = catalog::begin(&db, "a").unwrap();
+        let mut result = refresh(
+            &db,
+            "a",
+            &p,
+            json!({
+                "id":p.model, "supported_reasoning_efforts":["max","ultra"],
+                "description":"do not persist", "supported_parameters":["reasoning","service_tier"]
+            }),
+        );
+        assert_eq!(
+            result["models"][0]["compatibility"]["supportedReasoningEfforts"][1]["reasoningEffort"],
+            "ultra"
+        );
+        assert!(catalog::finish(&db, "a", &old, &p, &mut result, true).is_err());
+        let saved: String = db
+            .query_row(
+                "SELECT controls FROM model_capabilities WHERE profile='a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!saved.contains("do not persist") && !saved.contains(&p.key));
+        drop(db);
+        let db = store::connect(&path).unwrap();
+        store::setup(&db).unwrap();
+        let selection = model::selection(&json!({"model":p.model,"reasoningEffort":"ultra","gatewayOptions":true,"serviceTier":"fast","_catalog":{"levels":["forged"]}})).unwrap();
+        assert!(selection.get("_catalog").is_none());
+        p.select("", &selection).unwrap();
+        catalog::bind(&db, "b", &mut p).unwrap();
+        assert!(capabilities::validate(&p).is_err());
+        catalog::bind(&db, "a", &mut p).unwrap();
+        capabilities::validate(&p).unwrap();
+        let body = p.payload(&[], "").1;
+        assert_eq!(body["reasoning"], json!({"effort":"ultra"}));
+        assert_eq!(body["service_tier"], "fast");
+        assert!(body.get("_catalog").is_none() && body.get("gatewayOptions").is_none());
+        assert!(model::chat_selection(&p.model, &p.options)
+            .unwrap()
+            .get("_catalog")
+            .is_none());
+        p.options["gatewayOptions"] = false.into();
+        assert!(capabilities::validate(&p).is_err());
+        p.options["gatewayOptions"] = true.into();
+        p.protocol = "chat".into();
+        assert!(capabilities::validate(&p).is_err());
+        p.protocol = "responses".into();
+        let ticket = catalog::begin(&db, "a").unwrap();
+        let mut offline = api_choices(&p, &p.model, Err("private".into()));
+        catalog::finish(&db, "a", &ticket, &p, &mut offline, false).unwrap();
+        assert_eq!(
+            offline["models"][0]["compatibility"],
+            result["models"][0]["compatibility"]
+        );
+        refresh(
+            &db,
+            "a",
+            &p,
+            json!({"id":p.model,"supported_reasoning_efforts":["high"]}),
+        );
+        catalog::bind(&db, "a", &mut p).unwrap();
+        for effort in ["ultra", "max"] {
+            p.options["reasoningEffort"] = effort.into();
+            assert!(capabilities::validate(&p).is_err());
+            assert!(p.payload(&[], "").1.get("reasoning").is_none());
+        }
+        p.options["reasoningEffort"] = "high".into();
+        capabilities::validate(&p).unwrap();
+        let pending = catalog::begin(&db, "a").unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO profile_options VALUES('a','{}')",
+            [],
+        )
+        .unwrap();
+        assert!(catalog::finish(&db, "a", &pending, &p, &mut result, true).is_err());
+        catalog::bind(&db, "a", &mut p).unwrap();
+        assert!(p.options.get("_catalog").is_none());
+    }
+
+    #[test]
+    fn changing_the_scheduled_connection_drops_the_previous_gateway_choice() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        store::setup(&db).unwrap();
+        let p = profile();
+        register(&db, "a", &p);
+        register(&db, "b", &p);
+        db.execute("INSERT INTO chats(id,profile) VALUES('chat','a')", [])
+            .unwrap();
+        let options = json!({"model":p.model,"reasoningEffort":"ultra","gatewayOptions":true});
+        db.execute(
+            "INSERT INTO chat_options VALUES('chat',?)",
+            [options.to_string()],
+        )
+        .unwrap();
+        let mut job = json!({"op":"job","id":"job","name":"test","prompt":"test",
+            "originChat":"chat","fixedModel":p.model,"at":store::now()+60000,"repeat":"daily","profile":"a"});
+        for profile in ["a", "a", "b"] {
+            job["profile"] = profile.into();
+            store::query(&mut db, &job).unwrap();
+            let saved: Option<String> = db
+                .query_row(
+                    "SELECT options FROM job_context WHERE job='job'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(saved, (profile == "a").then(|| options.to_string()));
+            job["originChat"] = V::Null;
+        }
+    }
+
+    #[test]
+    fn reported_effort_reaches_the_native_request_field_for_each_protocol() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        store::setup(&db).unwrap();
+        for (index, (url, protocol, field, expected)) in [
+            (
+                "https://custom.example/v1",
+                "chat",
+                "/reasoning_effort",
+                "ultra",
+            ),
+            (
+                "https://custom.example/v1",
+                "responses",
+                "/reasoning/effort",
+                "ultra",
+            ),
+            (
+                "https://api.openai.com/v1",
+                "responses",
+                "/reasoning/effort",
+                "ultra",
+            ),
+            (
+                "https://api.anthropic.com/v1",
+                "claude",
+                "/output_config/effort",
+                "ultra",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1beta",
+                "gemini",
+                "/generationConfig/thinkingConfig/thinkingLevel",
+                "ULTRA",
+            ),
+            (
+                "https://openrouter.ai/api/v1",
+                "chat",
+                "/reasoning/effort",
+                "ultra",
+            ),
+            (
+                "https://api.deepseek.com",
+                "chat",
+                "/reasoning_effort",
+                "ultra",
+            ),
+            (
+                "https://api.siliconflow.cn/v1",
+                "chat",
+                "/reasoning_effort",
+                "ultra",
+            ),
+            (
+                "https://open.bigmodel.cn/api/paas/v4",
+                "chat",
+                "/reasoning_effort",
+                "ultra",
+            ),
+            (
+                "https://ark.cn-beijing.volces.com/api/v3",
+                "chat",
+                "/reasoning_effort",
+                "ultra",
+            ),
+            (
+                "https://api.moonshot.cn/v1",
+                "chat",
+                "/reasoning_effort",
+                "ultra",
+            ),
+            (
+                "https://api.x.ai/v1",
+                "responses",
+                "/reasoning/effort",
+                "ultra",
+            ),
+            (
+                "https://api.minimax.cn/v1",
+                "chat",
+                "/reasoning_effort",
+                "ultra",
+            ),
+            (
+                "https://api.mistral.ai/v1",
+                "chat",
+                "/reasoning_effort",
+                "ultra",
+            ),
+            (
+                "https://tokenhub.tencentmaas.com/v1",
+                "chat",
+                "/reasoning_effort",
+                "ultra",
+            ),
+            (
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "chat",
+                "/reasoning_effort",
+                "ultra",
+            ),
+        ]
+        .iter()
+        .copied()
+        .enumerate()
+        {
+            let mut p = profile();
+            p.model = "vendor/next.model".into();
+            p.protocol = protocol.into();
+            p.url = url.into();
+            let id = index.to_string();
+            register(&db, &id, &p);
+            let mut metadata =
+                json!({"id":p.model,"supportedReasoningEfforts":[{"reasoningEffort":"ultra"}]});
+            if url.contains("dashscope") {
+                metadata["supported_parameters"] = json!(["reasoning_effort"]);
+            }
+            let result = refresh(&db, &id, &p, metadata);
+            let gateway = result["models"][0]["compatibility"].is_object();
+            p.select(
+                "",
+                &json!({"gatewayOptions":gateway,"reasoningEffort":"ultra"}),
+            )
+            .unwrap();
+            catalog::bind(&db, &id, &mut p).unwrap();
+            capabilities::validate(&p).unwrap();
+            let body = p.payload(&[], "").1;
+            assert_eq!(
+                body.pointer(field).and_then(V::as_str),
+                Some(expected),
+                "{url} {protocol}"
+            );
+            assert!(body.get("service_tier").is_none());
+            p.select("unrelated", &V::Null).unwrap();
+            assert!(p.payload(&[], "").1.pointer(field).is_none());
         }
     }
     #[test]

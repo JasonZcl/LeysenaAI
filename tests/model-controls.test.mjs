@@ -100,3 +100,81 @@ test("native catalog defaults and an effort-only reset preserve the speed choice
   const reset = editGeneration(next, native, { reasoningEffort: "" });
   assert.equal(modelControls(native, reset).summary, "Fast · medium");
 });
+
+test("a refreshed gateway exposes new levels without changing a saved max or Fast", () => {
+  const saved = editGeneration(draft, gateway, {
+    reasoningEffort: "max",
+    serviceTier: "fast",
+  });
+  const refreshed = {
+    ...plain,
+    compatibility: {
+      ...choices,
+      defaultReasoningEffort: "ultra",
+      supportedReasoningEfforts: [
+        ...choices.supportedReasoningEfforts,
+        { reasoningEffort: "ultra" },
+        { reasoningEffort: "ultra" },
+        { reasoningEffort: "future-level" },
+      ],
+    },
+  };
+  assert.equal(modelControls(refreshed, draft).effortLabel, "Default");
+  const controls = modelControls(refreshed, saved);
+  assert.equal(controls.summary, "Fast · max");
+  assert.deepEqual(controls.effortValues.slice(-3), [
+    "max",
+    "ultra",
+    "future-level",
+  ]);
+  const next = editGeneration(saved, refreshed, { reasoningEffort: "ultra" });
+  assert.equal(next.gatewayOptions, true);
+  assert.equal(modelControls(refreshed, next).summary, "Fast · ultra");
+  assert.equal(modelControls(gateway, next).incompatible, true);
+  assert.equal(modelControls(gateway, next).summary, "");
+});
+
+test("single optional levels remain selectable and clearable", () => {
+  const single = {
+    supportedReasoningEfforts: [{ reasoningEffort: "ultra" }],
+    serviceTiers: [],
+  };
+  const models = [
+    { ...plain, ...single },
+    {
+      ...plain,
+      compatibility: { ...single, defaultReasoningEffort: "ultra" },
+    },
+  ];
+  for (const model of models) {
+    const initial = modelControls(model, draft);
+    assert.deepEqual(initial.effortValues, ["", "ultra"]);
+    assert.equal(initial.hasEffort, true);
+    assert.equal(initial.summary, "");
+    const next = editGeneration(draft, model, { reasoningEffort: "ultra" });
+    assert.equal(modelControls(model, next).effortIndex, 1);
+    const reset = editGeneration(next, model, { reasoningEffort: "" });
+    assert.equal(reset.gatewayOptions, false);
+    assert.equal(modelControls(model, reset).effortLabel, "Default");
+  }
+});
+
+test("a native catalog narrowing never presents a replacement as selected", () => {
+  const native = { ...plain, ...choices, defaultReasoningEffort: "medium" };
+  const saved = { ...draft, reasoningEffort: "ultra" };
+  const stale = modelControls(native, saved);
+  assert.equal(stale.incompatible, true);
+  assert.equal(stale.summary, "");
+  assert.equal(modelControls(native, draft).summary, "medium");
+  const single = modelControls(
+    {
+      ...plain,
+      defaultReasoningEffort: "ultra",
+      supportedReasoningEfforts: [{ reasoningEffort: "ultra" }],
+    },
+    saved,
+  );
+  assert.equal(single.incompatible, false);
+  assert.equal(single.hasEffort, true);
+  assert.equal(single.summary, "ultra");
+});

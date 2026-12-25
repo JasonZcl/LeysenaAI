@@ -17,9 +17,23 @@ CREATE TABLE IF NOT EXISTS job_context(
  job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
  project TEXT NOT NULL DEFAULT '', locked INTEGER NOT NULL DEFAULT 0, options TEXT
 );
+CREATE TRIGGER IF NOT EXISTS reset_job_options AFTER UPDATE OF profile ON jobs
+WHEN OLD.profile IS NOT NEW.profile
+BEGIN
+ UPDATE job_context SET options=NULL WHERE job=NEW.id;
+END;
 CREATE TABLE IF NOT EXISTS profile_options(
  profile TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE, options TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS model_capabilities(
+ profile TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+ ticket TEXT NOT NULL, controls TEXT NOT NULL DEFAULT '{}'
+);
+-- Replacing connection settings can also replace the API credential.
+CREATE TRIGGER IF NOT EXISTS invalidate_model_capabilities AFTER INSERT ON profile_options
+BEGIN
+ DELETE FROM model_capabilities WHERE profile=NEW.profile;
+END;
 CREATE TABLE IF NOT EXISTS chat_options(
  chat TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, options TEXT NOT NULL
 );
@@ -93,6 +107,15 @@ CREATE TABLE IF NOT EXISTS run_documents(
 );
 CREATE INDEX IF NOT EXISTS run_order ON runs(job,started DESC,id DESC);
 
+-- Task center visibility is independent of chat history, favorites and artifacts.
+-- Scheduled tasks retain their marks even if their original chat is removed.
+CREATE TABLE IF NOT EXISTS task_center_marks(
+ mid INTEGER UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+ run INTEGER UNIQUE REFERENCES runs(id) ON DELETE CASCADE,
+ mark TEXT NOT NULL CHECK(mark IN ('pinned','hidden')),
+ CHECK((mid IS NULL) <> (run IS NULL))
+);
+
 CREATE TABLE IF NOT EXISTS agent_runs(
  mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
  project TEXT NOT NULL,root TEXT NOT NULL,mode TEXT NOT NULL,approval TEXT NOT NULL
@@ -131,3 +154,33 @@ BEGIN SELECT RAISE(ABORT,'项目任务正在运行，请先停止后再移动会
 CREATE TRIGGER IF NOT EXISTS protect_agent_project_delete BEFORE DELETE ON folders
 WHEN EXISTS(SELECT 1 FROM agent_runs r JOIN messages m ON m.id=r.mid WHERE r.project=OLD.id AND m.state='running')
 BEGIN SELECT RAISE(ABORT,'项目任务正在运行，请先停止后再删除项目'); END;
+
+-- Shared identity and visibility rules for listing, pinning and retention.
+-- A scheduled run is keyed by its run id, even after the chat is detached.
+CREATE VIEW IF NOT EXISTS task_center_entries AS
+SELECT e.*,
+       CASE WHEN e.run IS NULL THEN e.mid END AS mark_mid,
+       coalesce(mm.mark,rm.mark,'')='pinned' AS pinned,
+       CASE WHEN e.state IN ('done','stopped','failed') AND e.base_at>0
+            THEN e.base_at+max(0,coalesce(e.elapsed,0)) END AS finished_at
+FROM (
+ SELECT m.id AS id,m.id AS mid,r.id AS run,coalesce(r.started,m.created) AS created,
+        coalesce(m.created,r.started) AS base_at,
+        CASE WHEN m.state IN ('running','paused','waiting','queued','pending') THEN m.state
+             ELSE coalesce(i.state,m.state) END AS state,
+        coalesce(i.elapsed,m.elapsed) AS elapsed
+ FROM messages m JOIN chats c ON c.id=m.chat
+ LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE mid=m.id ORDER BY id DESC LIMIT 1)
+ LEFT JOIN run_info i ON i.run=r.id
+ WHERE m.user=0
+   AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=m.id AND kind IN ('delivery','note','revision','file','removed_run'))
+   AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=m.id)
+ UNION ALL
+ SELECT -r.id-1,NULL,r.id,r.started,r.started,
+        coalesce(i.state,CASE WHEN r.error IS NULL THEN 'running' ELSE 'failed' END),i.elapsed
+ FROM runs r LEFT JOIN run_info i ON i.run=r.id
+ WHERE r.mid IS NULL
+) e
+LEFT JOIN task_center_marks mm ON e.run IS NULL AND mm.mid=e.mid
+LEFT JOIN task_center_marks rm ON rm.run=e.run
+WHERE coalesce(mm.mark,rm.mark,'')<>'hidden';

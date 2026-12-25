@@ -129,6 +129,7 @@ export type Msg = {
   original?: string;
 };
 export type Task = Msg & {
+  pinned?: number;
   run?: number;
   latest?: number;
   fileNames?: string;

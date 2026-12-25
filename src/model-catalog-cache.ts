@@ -1,4 +1,5 @@
 export type GenerationOptions = {
+  effortSource?: "catalog" | "fallback";
   defaultReasoningEffort?: string;
   supportedReasoningEfforts: {
     reasoningEffort: string;
@@ -35,6 +36,7 @@ type Entry = {
   model: string;
   value?: ModelCatalog;
   at: number;
+  revision: number;
   pending?: Promise<ModelCatalog>;
   error?: unknown;
   retryAt?: number;
@@ -44,6 +46,7 @@ const entries = new Map<string, Entry>();
 const revisions = new Map<string, number>();
 const listeners = new Set<() => void>();
 let allRevision = 0;
+let readRevision = 0;
 
 export function modelCatalogRevision(id: string) {
   return `${allRevision}:${revisions.get(id) || 0}`;
@@ -84,26 +87,33 @@ if (typeof window !== "undefined")
 
 function compatible(connection: string, model: string) {
   const exact = entries.get(JSON.stringify([connection, model]));
-  if (exact?.value) return exact;
   // ACP catalogs contain capabilities only for the model selected in that
-  // client session. Other providers can share a full catalog across chats/models.
-  return [...entries.values()]
-    .filter(
-      (entry) =>
-        entry.connection === connection &&
-        entry.value &&
-        !entry.value.refreshOnModelChange &&
-        entry.value.models.some((item) => item.model === model),
+  // client session. For shared catalogs a refresh on model B can change A's
+  // levels too. Compare read order, even when requests finish out of order.
+  if (exact?.value?.refreshOnModelChange) return exact;
+  let newest = exact?.value ? exact : undefined;
+  for (const entry of entries.values()) {
+    if (
+      entry.connection === connection &&
+      (!newest || entry.revision > newest.revision) &&
+      entry.value &&
+      !entry.value.refreshOnModelChange &&
+      entry.value.models.some((item) => item.model === model)
     )
-    .sort((a, b) => b.at - a.at)[0];
+      newest = entry;
+  }
+  return newest;
 }
 export function peekModelCatalog(profile: Connection, model: string) {
-  const entry = compatible(modelCatalogConnection(profile), model);
+  const connection = modelCatalogConnection(profile);
+  const entry = compatible(connection, model);
   return entry?.value
     ? {
         value: entry.value,
         fresh: Date.now() - entry.at < ttl,
-        updating: !!entry.pending,
+        updating:
+          !!entry.pending ||
+          !!entries.get(JSON.stringify([connection, model]))?.pending,
       }
     : undefined;
 }
@@ -119,6 +129,16 @@ export function readModelCatalog(
   let entry = entries.get(key);
   if (entry?.pending) return entry.pending;
   const cached = compatible(connection, model);
+  if (!force && cached?.pending) {
+    // Another chat is refreshing the shared catalog. Its new result may omit
+    // this chat's manual model, which then needs its own lookup.
+    return cached.pending.then((value) =>
+      !value.refreshOnModelChange &&
+      value.models.some((item) => item.model === model)
+        ? value
+        : readModelCatalog(profile, model, fetcher, true),
+    );
+  }
   if (!force && cached?.value && Date.now() - cached.at < ttl)
     return Promise.resolve(cached.value);
   if (!force && entry?.error && Date.now() < (entry.retryAt || 0))
@@ -130,10 +150,12 @@ export function readModelCatalog(
       model,
       value: cached?.value,
       at: cached?.at || 0,
+      revision: cached?.revision || 0,
     };
     entries.set(key, entry);
   }
   const current = entry;
+  const revision = ++readRevision;
   // Promise scheduling also shares reads requested during the same React turn.
   const pending = Promise.resolve()
     .then(fetcher)
@@ -145,9 +167,10 @@ export function readModelCatalog(
         throw Error("连接配置已变化，请重新读取模型。");
       current.value = value;
       current.at = Date.now();
+      current.revision = revision;
       current.error = undefined;
       current.retryAt = undefined;
-      return value;
+      return compatible(connection, model)?.value ?? value;
     })
     .catch((error) => {
       if (entries.get(key) === current) {

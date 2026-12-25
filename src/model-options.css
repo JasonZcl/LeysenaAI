@@ -108,6 +108,9 @@
 }
 .modelQuickEffort {
   flex-shrink: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--muted);
   font-size: 12px;
   font-weight: 400;

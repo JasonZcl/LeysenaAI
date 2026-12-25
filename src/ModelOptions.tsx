@@ -204,10 +204,13 @@ function QuickModelOptions({
     if (disabled) setOpen(false);
   }, [disabled]);
 
+  // A save can finish after a refresh. Prefer the refreshed capability list
+  // over the model snapshot from the pending save.
   const selected =
-    activeModel?.model === draft.model
+    catalog.models.find((model) => model.model === draft.model) ??
+    (catalogModel !== draft.model && activeModel?.model === draft.model
       ? activeModel
-      : catalog.models.find((model) => model.model === draft.model);
+      : undefined);
   const label =
     selected?.displayName || draft.model || profile.model || "选择模型";
   const {
@@ -229,6 +232,8 @@ function QuickModelOptions({
   const hasCapabilities =
     !!catalog.models.length &&
     (!catalog.refreshOnModelChange || catalogModel === draft.model);
+  const triggerSummary =
+    hasCapabilities && incompatible ? "参数已变化" : summary;
   const blocked =
     (loading && !hasCapabilities) || disabled || waitingForPrevious;
   const hasControls = (hasEffort || hasSpeed) && !incompatible;
@@ -307,7 +312,7 @@ function QuickModelOptions({
       type="button"
       className="modelQuickRefresh"
       aria-label="刷新可用模型"
-      title="刷新模型列表"
+      title="刷新模型和可用档位"
       disabled={blocked || loading || saving}
       onClick={() => void reload(draftRef.current.model, true)}
     >
@@ -319,12 +324,13 @@ function QuickModelOptions({
       type="button"
       aria-label="恢复默认设置"
       disabled={blocked || saving}
-      onClick={() =>
+      onClick={() => {
+        setView("controls");
         void apply(
           { model: draft.model, reasoningEffort: "", serviceTier: "" },
           selected,
-        )
-      }
+        );
+      }}
     >
       恢复默认
     </button>
@@ -340,7 +346,7 @@ function QuickModelOptions({
         aria-expanded={open}
         data-model={draft.model}
         data-catalog-ready={hasCapabilities}
-        title={[label, summary].filter(Boolean).join(" · ")}
+        title={[label, triggerSummary].filter(Boolean).join(" · ")}
         disabled={disabled || waitingForPrevious}
         onClick={() => {
           setView("controls");
@@ -349,7 +355,9 @@ function QuickModelOptions({
         }}
       >
         <span className="modelOptionsName">{label}</span>
-        {summary && <span className="modelOptionsSummary">{summary}</span>}
+        {triggerSummary && (
+          <span className="modelOptionsSummary">{triggerSummary}</span>
+        )}
         <ChevronDown />
       </button>
       {open &&
@@ -546,6 +554,7 @@ function QuickModelOptions({
                         <RotateCcw />
                       </button>
                     )}
+                  {refresh}
                 </header>
                 {hasEffort && (
                   <div className="modelQuickReasoning">
@@ -590,10 +599,19 @@ function QuickModelOptions({
                 )}
                 {selected?.compatibility && (
                   <div className="modelQuickFooter modelQuickCompatibility">
-                    <span title="由网关决定是否支持，默认不发送额外参数">
-                      {hasSpeed
-                        ? "兼容参数 · Fast 可能额外计费"
-                        : "兼容参数 · 由网关决定是否支持"}
+                    <span
+                      title={
+                        selected.compatibility.effortSource === "fallback"
+                          ? "网关没有提供思考档位列表。这里显示兼容选项，实际支持情况由网关决定。"
+                          : "默认不发送额外参数。点击刷新可更新模型和可用档位。"
+                      }
+                    >
+                      {selected.compatibility.effortSource === "catalog"
+                        ? "网关提供的档位"
+                        : selected.compatibility.effortSource === "fallback"
+                          ? "内置兼容档位"
+                          : "兼容参数"}
+                      {hasSpeed && " · Fast 可能额外计费"}
                     </span>
                     {customized && resetOptions}
                   </div>

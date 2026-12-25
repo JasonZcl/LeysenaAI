@@ -218,6 +218,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     let mid = a["mid"].as_i64().unwrap_or(-1);
     let changed;
     match op {
+  "taskCleanup" | "saveTaskCleanup" | "cleanTasks" | "pinTask" => return crate::task_center::handle(db, a),
   "pref"=>return pref(db,key),
   "savePref"=>{
      if !matches!(key,"tools"|"prices"|"budgets"|"currency"|"billing"|"approval"|"services")||a["value"].to_string().len()>128000{return Err("设置无效".into())}

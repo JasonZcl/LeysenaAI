@@ -28,6 +28,7 @@ mod snippets;
 mod stock;
 mod store;
 mod summary_git;
+mod task_center;
 mod usage_status;
 mod website;
 mod workspace_tools;
@@ -381,6 +382,48 @@ fn main() {
                 sign_in: Default::default(),
                 accounts: Default::default(),
                 _lock: lock,
+            });
+            // Check immediately on startup. The persisted last successful pass
+            // enforces a 24-hour interval across restarts and system sleep.
+            // Keep cleanup independent of scheduled jobs and model requests.
+            let cleanup_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut reported_error = false;
+                loop {
+                    let app = cleanup_handle.clone();
+                    let result = tauri::async_runtime::spawn_blocking(move || {
+                        let mut db = connect(&app.state::<Workspace>().path)?;
+                        task_center::automatic(&mut db, store::now())
+                    })
+                    .await
+                    .map_err(err)
+                    .and_then(|result| result);
+                    let delay = match result {
+                        Ok(count) => {
+                            reported_error = false;
+                            if count > 0 {
+                                let _ = cleanup_handle.emit_to(
+                                    "main",
+                                    "changed",
+                                    json!({"id":"","mid":0,"tasksChanged":true}),
+                                );
+                            }
+                            60
+                        }
+                        Err(error) => {
+                            if !reported_error {
+                                let _ = cleanup_handle.emit_to(
+                                    "main",
+                                    "workspace-error",
+                                    format!("任务自动清理失败，将稍后重试：{error}"),
+                                );
+                                reported_error = true;
+                            }
+                            900
+                        }
+                    };
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                }
             });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
