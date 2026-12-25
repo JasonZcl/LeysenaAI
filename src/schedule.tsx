@@ -3,7 +3,6 @@ import { useState } from "react";
 import { Modal } from "./views";
 import { confirm } from "./dialogs";
 import { bindingJobs, matchingJobs } from "./intent";
-export { scheduleIntent } from "./intent";
 export { scheduleDraft } from "./timing";
 export function BindJobs({
   jobs,

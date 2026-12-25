@@ -2422,9 +2422,11 @@ export function Jobs({
             title="立即运行"
             onClick={async () => {
               if (
-                (t.tool === "search" || t.prompt.includes("qt.gtimg.cn")) &&
+                (t.tool === "search" || t.quoteJob === 1) &&
                 !(await confirm(
-                  "确认本次访问行情服务，或按计划将任务要求和引用资料发送给搜索服务？",
+                  t.quoteJob === 1
+                    ? "确认本次访问行情服务？"
+                    : "确认本次按计划将任务要求和引用资料发送给搜索服务？",
                 ))
               )
                 return;

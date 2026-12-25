@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { matchingJobs, removalName } from "../src/intent.ts";
+import { projectConversationPayload } from "../src/actions.ts";
 import {
-  detect,
-  removalName,
-  scheduleIntent,
-  matchingJobs,
-} from "../src/intent.ts";
+  assertDecisionInput,
+  boundProject,
+  inputFor,
+} from "./decision-input.mjs";
 const requests = [
   ["生成一份会议纪要", 1],
   ["整理纪要", 1],
@@ -118,20 +119,30 @@ const ordinary = [
   "Please make a slide deck outline",
   "Write a Python script to create a PowerPoint",
 ];
-test("Chinese and English office requests and conversion targets", () => {
-  for (const [s, expected] of requests) {
-    for (const selected of [null, 0])
-      assert.equal(detect(s, selected), expected, s);
-    for (const selected of [1, 2, 3, 4, 5, 6, 7, 8])
-      assert.equal(detect(s, selected), selected, s);
-    for (const tool of ["search", "compute", "code", "web", "image", "auto"])
-      assert.equal(detect(s, null, tool), null, s);
+test("office requests reach the model without a locally selected output format", () => {
+  for (const [body, workflow] of requests) {
+    assertDecisionInput(body);
+    assertDecisionInput(body, boundProject, "fullAccess");
+    for (const explicit of [
+      { workflow },
+      { workflow: 0 },
+      ...["search", "compute", "code", "web", "image", "auto"].map((tool) => ({
+        tool,
+      })),
+    ])
+      assert.equal(
+        projectConversationPayload(
+          inputFor(body, explicit),
+          boundProject,
+          "fullAccess",
+        ),
+        undefined,
+        body,
+      );
   }
 });
-test("Keep questions, outlines and code requests in the chosen chat", () => {
-  for (const s of ordinary)
-    for (const selected of [null, 0])
-      assert.equal(detect(s, selected), selected, s);
+test("questions, outlines and code requests preserve the user's wording", () => {
+  for (const body of ordinary) assertDecisionInput(body);
 });
 test("Recognize a single scheduled task in this chat", () => {
   for (const [s, name] of [
@@ -146,7 +157,7 @@ test("Recognize a single scheduled task in this chat", () => {
     ["请将本对话的定时任务 “PingCode 日报” 删掉", "PingCode 日报"],
   ]) {
     assert.equal(removalName(s), name, s);
-    assert.equal(scheduleIntent(s), "remove", s);
+    assertDecisionInput(s);
   }
 });
 test("Refuse negated, ambiguous or unrelated removal requests", () => {
@@ -174,7 +185,7 @@ test("Refuse negated, ambiguous or unrelated removal requests", () => {
     "删除定时任务\n然后通知我",
   ]) {
     assert.equal(removalName(s), null, s);
-    assert.equal(scheduleIntent(s), null, s);
+    assertDecisionInput(s);
   }
 });
 test("Never substitute a different task for a missing name", () => {
@@ -190,5 +201,5 @@ test("Never substitute a different task for a missing name", () => {
     jobs[2],
   ]);
   assert.deepEqual(matchingJobs(jobs, "", "删除定时任务"), []);
-  assert.equal(scheduleIntent("把之前的定时任务绑定到这个会话里"), "bind");
+  assertDecisionInput("把之前的定时任务绑定到这个会话里");
 });

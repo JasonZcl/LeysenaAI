@@ -1,9 +1,15 @@
 param([Parameter(Mandatory)][string]$Binary)
 $ErrorActionPreference='Stop'
 $Binary=(Resolve-Path -LiteralPath $Binary).Path
-$env:WEBVIEW2_USER_DATA_FOLDER=Join-Path $env:TEMP ("leysena-webview-"+[guid]::NewGuid().ToString('N'))
-$server=Start-Process -FilePath (Get-Command node.exe).Source -ArgumentList 'tests/mock.mjs' -PassThru -WindowStyle Hidden
+$oldTemp,$oldTmp,$oldWebview=$env:TEMP,$env:TMP,$env:WEBVIEW2_USER_DATA_FOLDER
+# Windows reuses process IDs. A fresh temp parent keeps the native test
+# workspace and report separate even when a former run had the same PID.
+$runDir=New-Item -ItemType Directory -Path (Join-Path $oldTemp ("leysena-check-"+[guid]::NewGuid().ToString('N')))
+$server=$null
 try {
+ $env:TEMP=$env:TMP=$runDir.FullName
+ $env:WEBVIEW2_USER_DATA_FOLDER=Join-Path $runDir.FullName "webview"
+ $server=Start-Process -FilePath (Get-Command node.exe).Source -ArgumentList 'tests/mock.mjs' -PassThru -WindowStyle Hidden
  Start-Sleep -Milliseconds 700
  if ($server.HasExited) {throw 'Local mock did not start'}
  $clock=[Diagnostics.Stopwatch]::StartNew()
@@ -35,8 +41,18 @@ try {
   }
   Start-Sleep -Milliseconds 80
  }
+ # Short scenarios can finish while the memory counters are being sampled.
+ # Read the final report from this process before declaring a timeout.
+ if ($proc.HasExited -and (Test-Path -LiteralPath $report)) {
+   $final=Get-Content -Raw -LiteralPath $report -Encoding utf8 | ConvertFrom-Json
+   if ($last -ne $final.point) {
+     Write-Output ("{0}ms {1}" -f $clock.ElapsedMilliseconds,($final | ConvertTo-Json -Compress))
+   }
+   $last=$final.point
+ }
  if (!$proc.HasExited) { $proc.CloseMainWindow() | Out-Null }
  if ($last -ne 'ok') {throw "Smoke test failed, last status $last"}
 } finally {
- if (!$server.HasExited){ Stop-Process -InputObject $server }
+ $env:TEMP,$env:TMP,$env:WEBVIEW2_USER_DATA_FOLDER=$oldTemp,$oldTmp,$oldWebview
+ if ($server -and !$server.HasExited){ Stop-Process -InputObject $server }
 }

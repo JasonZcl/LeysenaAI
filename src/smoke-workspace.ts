@@ -1,4 +1,4 @@
-import { api, picture, type Msg } from "./core";
+import { api, picture, type Chat, type Msg } from "./core";
 
 type Controls = {
   wait: (
@@ -406,8 +406,8 @@ export async function checkWorkspace(
   await wait(() => !document.querySelector(".browserPane"), "browser-done");
 }
 
-// This mode uses an isolated project and a local model. Only the composer
-// chooses the route for the question, follow-up and ordinary image request.
+// Each natural input has the same scope. The local model decides whether
+// this turn needs inspection, edits or only a direct answer.
 export async function checkProjectImages({
   wait,
   button,
@@ -483,15 +483,58 @@ export async function checkProjectImages({
     return (await messages()).at(-1)!;
   }
   await wait(() => !!button("截图测试项目"), "project-created");
+  const buildRequest = "帮我重新打包";
+  set(prompt(), buildRequest);
+  const destination = () =>
+    document.querySelector<HTMLButtonElement>('[data-suggest-action="project"]');
+  await wait(
+    () => prompt().value === buildRequest && !!document.querySelector("#send:enabled"),
+    "project-unbound-input",
+  );
+  if (mode() || destination() || document.querySelector(".projectDestination"))
+    throw Error("project offered before a model response");
+  send();
+  await wait(
+    () => !!destination()?.textContent?.includes("截图测试项目"),
+    "project-offer-in-ordinary-chat",
+  );
+  const source = (await api<Chat[]>("chats", { q: buildRequest })).find(
+    (c) => c.title === buildRequest && !c.folder,
+  );
+  if (!source) throw Error("missing ordinary source chat");
+  const sourceMessages = () => api<Msg[]>("messages", { id: source.id });
+  const suggestion = (await sourceMessages()).at(-1)!;
+  if (
+    suggestion.tool !== "suggest:project" ||
+    suggestion.projectMode ||
+    (await api<unknown>("agentStatus", { mid: suggestion.id })) != null
+  )
+    throw Error("unbound request started local project work");
+  destination()!.click();
+  await wait(
+    () =>
+      mode() === "auto" && prompt().value === buildRequest && !destination(),
+    "project-draft-transferred",
+  );
+  await wait(() => !!button(buildRequest), "project-source-chat-visible");
+  button(buildRequest)!.click();
+  await wait(
+    () => !!destination() && !prompt().value && !mode(),
+    "project-source-suggestion-preserved",
+  );
+  if ((await sourceMessages()).length !== 2 || (await messages()).length !== 2)
+    throw Error("bringing a request into a project sent it without confirmation");
   const parent = button("截图测试项目")!;
   if (parent.getAttribute("aria-expanded") !== "true") parent.click();
   await wait(() => !!button(title), "project-chat-ready");
   button(title)!.click();
   await completed("project-open", 2, "准备就绪");
   set(prompt(), "理论上为什么两个地址只打开了浏览器一个tab");
-  await wait(() => mode() === "inspect", "question-read-only");
+  await wait(() => mode() === "auto", "question-auto");
   send();
-  await completed("project-inspected", 4, "已核对标签页问题");
+  const inspected = await completed("project-inspected", 4, "已核对标签页问题");
+  if (inspected.tool !== "agent" || inspected.projectMode !== "inspect")
+    throw Error("model did not select read-only project inspection");
 
   // Two large local PNG fixtures exceed the normal text budget.
   const png = await (await fetch("/logo.png")).blob();
@@ -509,11 +552,19 @@ export async function checkProjectImages({
     );
   }
   await pasteImages();
+  if (
+    !prompt().dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "ArrowUp", bubbles: true, cancelable: true,
+      }),
+    )
+  )
+    throw Error("history replaced an attachment draft");
   set(
     prompt(),
     "这个问题你解决一下，还有就是图片二的这个太占位置了，你优化一下",
   );
-  await wait(() => mode() === "apply", "followup-project-mode");
+  await wait(() => mode() === "auto", "followup-project-auto");
   send();
   const result = await completed(
     "image-project-finished",
@@ -526,6 +577,7 @@ export async function checkProjectImages({
   );
   if (
     result.tool !== "agent" ||
+    result.projectMode !== "apply" ||
     run.steps.map((s) => s.tool).join() !==
       "read_file,replace_text,read_file" ||
     run.steps.some((s) => s.state !== "done")
@@ -539,10 +591,15 @@ export async function checkProjectImages({
 
   await pasteImages();
   set(prompt(), "只描述这两张截图");
-  await wait(() => !!button("切换到项目编程") && !mode(), "image-only-scope");
+  await wait(() => mode() === "auto", "image-only-auto");
   send();
   const plain = await completed("ordinary-images", 8, "已收到图片");
-  if (plain.tool) throw Error("ordinary image task used project tools");
+  if (
+    plain.tool ||
+    plain.projectMode ||
+    (await api<unknown>("agentStatus", { mid: plain.id })) != null
+  )
+    throw Error("ordinary image task used project tools");
   await wait(atBottom, "image-attachments-cleared-at-bottom");
   const imageMessage = () =>
     [...document.querySelectorAll<HTMLElement>("article.user .bubble")].find(
@@ -552,9 +609,11 @@ export async function checkProjectImages({
   await wait(() => {
     const bubble = imageMessage();
     if (!bubble) return false;
-    const images = [...bubble.querySelectorAll<HTMLImageElement>(
-      ".messagePictures .messageThumb img",
-    )];
+    const images = [
+      ...bubble.querySelectorAll<HTMLImageElement>(
+        ".messagePictures .messageThumb img",
+      ),
+    ];
     return (
       images.length === 2 &&
       images.every((img) => img.complete && img.naturalWidth > 0) &&
@@ -613,17 +672,82 @@ export async function checkProjectImages({
       ),
     "image-reply-markdown",
   );
-  await wait(() => !!button("转为项目任务"), "project-recovery-available");
-  button("转为项目任务")!.click();
+
+  // Walk the real conversation in both directions, including image turns.
+  // Recalling a question must not send it or attach the original screenshots.
+  const history = await messages();
+  const questions = history.filter((m) => m.user === 1).map((m) => m.body);
+  const unsent = "这条草稿还没有发送";
+  const arrow = (key: string) =>
+    prompt().dispatchEvent(
+      new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }),
+    );
+  prompt().focus();
+  set(prompt(), unsent);
+  await wait(() => prompt().value === unsent, "history-draft-ready");
+  prompt().setSelectionRange(unsent.length, unsent.length);
+  const recall = async (key: string, expected: string, point: string) => {
+    if (arrow(key)) throw Error("history key not handled: " + point);
+    await wait(() => prompt().value === expected, point);
+    if (document.querySelector(".attached img"))
+      throw Error("recalled historical images");
+  };
+  for (let i = questions.length - 1; i >= 0; i--)
+    await recall("ArrowUp", questions[i], "history-older-" + i);
+  for (let i = 1; i < questions.length; i++)
+    await recall("ArrowDown", questions[i], "history-newer-" + i);
+  await recall("ArrowDown", unsent, "history-draft-restored");
+  if ((await messages()).length !== history.length)
+    throw Error("history navigation sent a request");
+  set(prompt(), "");
+  await wait(() => !prompt().value, "history-draft-cleared");
+
+  if (button("转为项目任务") || destination())
+    throw Error("ordinary image response gained a project action");
+
+  // A second project exists without a local folder. Its conversation must
+  // never point at the bound fixture, even when both projects are visible.
+  const other = "unbound-project";
+  const otherTitle = "未绑定目录的已有会话";
+  await api("folder", {
+    id: other,
+    kind: "project",
+    name: "未绑定目录项目",
+    docs: [],
+  });
+  const otherChat = await api<{ id: string }>("send", {
+    profile,
+    folder: other,
+    body: otherTitle,
+  });
+  await wait(() => !!button("未绑定目录项目"), "unbound-project-ready");
+  button("未绑定目录项目")!.click();
+  await wait(() => !!button(otherTitle), "unbound-project-chat");
+  button(otherTitle)!.click();
   await wait(
     () =>
-      document.querySelectorAll(".attached img").length === 2 &&
-      prompt().value === "只描述这两张截图" &&
-      !!mode(),
-    "project-recovery-draft",
+      !!document.querySelector(".messages")?.textContent?.includes("准备就绪"),
+    "unbound-project-open",
   );
-  if ((await messages()).length !== 8)
-    throw Error("restoring pictures sent a request");
+  set(prompt(), "帮我打包这些");
+  await wait(
+    () => prompt().value === "帮我打包这些" && !!document.querySelector("#send:enabled"),
+    "unbound-project-no-guess",
+  );
+  if (destination() || document.querySelector(".projectDestination"))
+    throw Error("binding suggested before sending");
+  send();
+  await wait(
+    () => destination()?.textContent === "绑定代码目录",
+    "unbound-project-bind-only",
+  );
+  if (
+    document.querySelector(".messages select") ||
+    document.querySelector(".messages")?.textContent?.includes("截图测试项目") ||
+    (await api<Msg[]>("messages", { id: otherChat.id })).at(-1)?.tool !== "suggest:project" ||
+    prompt().value
+  )
+    throw Error("project identity lost while preparing to bind a directory");
 }
 
 // Recreate an old conversation with two plain continuations followed by an
@@ -692,24 +816,21 @@ export async function checkInterruptedTask(
   await wait(() => !!button("继续修改"), "resume-action");
   const prompt = document.querySelector<HTMLTextAreaElement>("#prompt")!;
   const scope = () => document.querySelector<HTMLElement>(".projectAudience");
-  const ready = () =>
-    scope()?.dataset.taskMode === "apply" &&
-    scope()!.title.includes(request) &&
-    !!scope()?.textContent?.includes("继续原任务");
+  const automatic = () =>
+    scope()?.dataset.taskMode === "auto" &&
+    !!scope()?.textContent?.includes("自动");
   set(prompt, "继续");
-  await wait(ready, "resume-automatic");
+  await wait(automatic, "resume-automatic");
   if (manual) {
     set(prompt, "");
-    await wait(() => !scope(), "resume-clear");
+    await wait(() => !prompt.value && automatic(), "resume-clear");
     button("继续修改")!.click();
     await wait(
-      () => prompt.value === "继续修改" && ready(),
+      () => prompt.value === "继续修改" && automatic(),
       "resume-explicit-project",
     );
     if ((await messages()).length !== history.length * 2)
       throw Error("unsolicited send");
-    set(prompt, "继续");
-    await wait(ready, "resume-manual-continue");
   }
   document.querySelector<HTMLButtonElement>("#send")!.click();
   await wait(async () => {
@@ -737,7 +858,8 @@ export async function checkInterruptedTask(
       id,
       mid: last.id,
     });
-    if (context.body !== request) throw Error("original task lost");
+    if (context.body !== (manual ? "继续修改" : "继续"))
+      throw Error("continuation replaced the original user input");
     return true;
   }, "resume-verified-real-edit");
   await wait(
@@ -750,7 +872,7 @@ export async function checkInterruptedTask(
   set(prompt, request);
   const cancel = () =>
     document.querySelector<HTMLButtonElement>('[aria-label="切换为普通对话"]');
-  await wait(() => !!cancel(), "resume-can-opt-out");
+  await wait(() => automatic() && !!cancel(), "resume-can-opt-out");
   cancel()!.click();
   await wait(() => !scope(), "resume-opted-out");
   document.querySelector<HTMLButtonElement>("#send")!.click();

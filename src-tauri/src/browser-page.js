@@ -48,7 +48,7 @@ function browserPage(request) {
     window.scrollBy({ top: sign * Math.floor(height * 0.8), behavior: "instant" });
     return { ok: true, requested: op, direction: request.direction };
   }
-  if (!["snapshot", "click", "fill"].includes(op)) return fail("unsupported_operation");
+  if (!["snapshot", "login", "click", "fill", "download", "save_html"].includes(op)) return fail("unsupported_operation");
 
   const hidden = '[hidden],[inert],[aria-hidden="true"],script,style,noscript,template';
   const excludedText = `${hidden},input,textarea,select,option,[contenteditable]:not([contenteditable="false"])`;
@@ -74,6 +74,61 @@ function browserPage(request) {
     if (element.labels && Array.from(element.labels).some((label) => sensitive.test(label.innerText || ""))) return true;
     return false;
   };
+  const secretForm = () => Array.from(document.querySelectorAll(
+    'input[type="password"],input[autocomplete="one-time-code"],input[autocomplete="current-password"]'
+  )).some(visible);
+  if (op === "login" && secretForm()) return fail("login_pending");
+  if (op === "save_html") {
+    if (request.page !== page) return fail("page_changed");
+    // Export an inert approximation of a standalone preview. Never serialize
+    // outerHTML, scripts, form state, URLs, CSS rules or hidden DOM content.
+    if (secretForm() || Array.from(document.querySelectorAll(
+      'iframe,canvas,object,embed,[contenteditable="true"],[role="application"]'
+    )).some(visible)) return fail("not_standalone");
+    const styles = [
+      "display", "position", "top", "left", "right", "bottom", "box-sizing",
+      "width", "height", "margin", "padding", "border", "border-radius",
+      "background-color", "color", "font-family", "font-size", "font-weight",
+      "line-height", "text-align", "white-space", "flex-direction", "flex-wrap",
+      "align-items", "justify-content", "grid-template-columns", "gap", "box-shadow",
+    ];
+    const tags = new Set(["main", "section", "article", "header", "footer", "nav", "aside",
+      "div", "span", "p", "h1", "h2", "h3", "h4", "h5", "h6", "strong", "em",
+      "b", "i", "ul", "ol", "li", "pre", "code", "blockquote", "table", "thead",
+      "tbody", "tr", "td", "th"]);
+    const nodes = [];
+    let size = 0;
+    const collect = (element, depth) => {
+      if (depth > 60 || nodes.length >= 5000 || size > 3000000) return false;
+      if (element.nodeType === Node.TEXT_NODE) {
+        if (element.nodeValue.trim()) {
+          nodes.push({ text: element.nodeValue });
+          size += element.nodeValue.length;
+        }
+        return true;
+      }
+      if (!(element instanceof HTMLElement) || element.matches(
+        excludedText + ",form,noscript,template,link,meta,base,head,iframe,object,embed"
+      )) return true;
+      const style = getComputedStyle(element);
+      if (style.display === "none" || style.visibility !== "visible" || Number(style.opacity) === 0 ||
+          !element.getClientRects().length && style.display !== "contents") return true;
+      const tag = tags.has(element.localName) ? element.localName :
+        style.display === "inline" ? "span" : "div";
+      const css = styles.map((key) => {
+        const value = style.getPropertyValue(key);
+        return value && !/url\s*\(|[;{}<>\\]/i.test(value) ? key + ":" + value : "";
+      }).filter(Boolean).join(";");
+      nodes.push({ tag, css });
+      size += css.length;
+      for (const child of element.childNodes) if (!collect(child, depth + 1)) return false;
+      nodes.push({ end: true });
+      return true;
+    };
+    if (!collect(document.body, 0)) return fail("too_large");
+    if (!current()) return fail("page_changed");
+    return { ok: true, requested: op, nodes };
+  }
   const selector = [
     "a[href]", "button", "input", "textarea", "summary",
     '[role="button"]', '[role="link"]', '[role="tab"]', '[role="menuitem"]',
@@ -106,20 +161,24 @@ function browserPage(request) {
       element.querySelector("img[alt]")?.getAttribute("alt") || "", 160);
     if (!label || sensitive.test(label)) return null;
     let destination = "";
+    let href = "";
+    let download = false;
     if (element instanceof HTMLAnchorElement) {
       try {
         const link = new URL(element.href, location.href);
-        if (!["https:", "http:"].includes(link.protocol) || link.username || link.password ||
-            element.hasAttribute("download")) return null;
+        download = element.hasAttribute("download") || link.protocol === "blob:";
+        if (!["https:", "http:", "blob:"].includes(link.protocol) || link.username || link.password ||
+            link.href.length > 8192 || link.protocol === "blob:" && link.origin !== location.origin) return null;
         destination = link.origin;
+        href = link.href;
       } catch {
         return null;
       }
     }
-    return { id: index + 1, role: clean(role, 32), label, editable, destination };
+    return { id: index + 1, role: clean(role, 32), label, editable, destination, download, href };
   };
 
-  if (op === "click" || op === "fill") {
+  if (op === "click" || op === "fill" || op === "download") {
     // The host retains the previous descriptor. Reject stale references rather
     // than clicking a different control after a SPA render or user navigation.
     const target = request.target;
@@ -128,8 +187,28 @@ function browserPage(request) {
     const element = controls[target.id - 1];
     const found = describe(element, target.id - 1);
     if (!found || found.role !== target.role || found.label !== target.label ||
-        found.editable !== target.editable || found.destination !== target.destination || !current()) {
+        found.editable !== target.editable || found.destination !== target.destination ||
+        found.href !== request.href || found.download !== target.download || !current()) {
       return fail("stale_target");
+    }
+    if (op === "download") {
+      if (found.editable || !["link", "button", "menuitem"].includes(found.role)) return fail("invalid_input");
+      if (element instanceof HTMLAnchorElement) {
+        const previous = element.getAttribute("target");
+        const add = !element.hasAttribute("download");
+        try {
+          element.setAttribute("target", "_self");
+          if (add) element.setAttribute("download", "");
+          element.click();
+        } finally {
+          if (previous === null) element.removeAttribute("target");
+          else element.setAttribute("target", previous);
+          if (add) element.removeAttribute("download");
+        }
+      } else {
+        element.click();
+      }
+      return { ok: true, requested: op, id: target.id };
     }
     if (op === "click") {
       element.click();

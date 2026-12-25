@@ -219,11 +219,15 @@ pub fn configure(db: &Connection, keys: &Secrets, a: &V) -> Result<V> {
     Ok(k.into())
 }
 pub(crate) fn ensure_profile_idle(db: &Connection, profile: &str) -> Result<()> {
-    let busy: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_runs a JOIN messages m ON m.id=a.mid JOIN extras x ON x.mid=m.id WHERE m.state='running' AND x.profile=?)",
-        [profile],
-        |row| row.get(0),
-    ).map_err(err)?;
+    let busy: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages m JOIN extras x ON x.mid=m.id
+         WHERE m.state='running' AND x.profile=?
+         AND (x.tool='project-pending' OR EXISTS(SELECT 1 FROM agent_runs a WHERE a.mid=m.id)))",
+            [profile],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
     if busy {
         return Err("此连接正在执行项目任务，请先停止或等待任务结束，再修改或移除连接".into());
     }

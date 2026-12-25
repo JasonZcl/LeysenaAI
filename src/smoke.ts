@@ -2,7 +2,6 @@ import { checkInterruptedTask, checkProjectImages, checkWorkspace } from "./smok
 import { checkAgentTabs } from "./smoke-agent-tabs";
 import { api, type Meta, type Msg, type Chat, readFile } from "./core";
 import { displayProjectPath } from "./project-progress";
-import type { CodeMode } from "./actions";
 import type { ApprovalMode } from "./approval";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export async function run() {
@@ -237,6 +236,12 @@ export async function run() {
       !button("使用 API 密钥连接");
     await wait(() => cleanChat() && !!button("模型连接"), "home");
     await report("home");
+    if (previewMode === "web-export") {
+      const { checkWebExport } = await import("./smoke-web-export");
+      await checkWebExport({ wait, button, set });
+      await report("ok");
+      return;
+    }
     if (previewMode === "agent-tabs") {
       await checkAgentTabs({ wait, button, set });
       await report("ok");
@@ -2350,18 +2355,14 @@ export async function run() {
       );
     milestones.push("settings-layout");
 
-    const { scheduleIntent, scheduleDraft } = await import("./schedule");
+    const { scheduleDraft } = await import("./schedule");
     const { empty } = await import("./core");
     const draft = scheduleDraft(
       { ...empty(), body: "每隔五分钟生成一次库存简报" },
       p.id,
       c.id,
     );
-    if (
-      draft.minutes !== 5 ||
-      draft.repeat !== "interval" ||
-      scheduleIntent("把之前的定时任务绑定到这个会话里") !== "bind"
-    )
+    if (draft.minutes !== 5 || draft.repeat !== "interval")
       throw Error("schedule routing");
     await api("folder", {
       name: "项目一",
@@ -2427,6 +2428,17 @@ export async function run() {
     if ((await readOnly()).ticket) throw Error("read-only ticket");
     const snapshot = await api<Snapshot>("source", req);
     const { registerReview, prepare } = await import("./tools");
+    const bindingQuestion = "把之前的定时任务绑定到这个会话里";
+    const planRequest = await prepare({ ...empty(), body: bindingQuestion }, p, [
+      p,
+    ]);
+    if (
+      !planRequest?.payload.autoProject ||
+      planRequest.payload.body !== bindingQuestion ||
+      planRequest.payload.tool ||
+      planRequest.payload.workflow != null
+    )
+      throw Error("schedule binding bypassed the model decision");
     await api("savePref", { id: "approval", value: "full" });
     const auto = await api<{ mid: number }>("send", {
       id: c.id,
@@ -2528,7 +2540,6 @@ export async function run() {
     const prepareProject = async (
       mode: ApprovalMode,
       body: string,
-      expected: CodeMode,
       route: "explicit" | "auto" | "browser" = "explicit",
     ) => {
       const draft = { ...empty(), body };
@@ -2548,36 +2559,44 @@ export async function run() {
         !result ||
         confirmation() ||
         result.review ||
-        result.payload.tool !== "code" ||
-        !result.payload.agent ||
+        result.payload.tool !== (route === "browser" ? "code" : "") ||
+        result.payload.agent !== (route === "browser") ||
+        !!result.payload.autoProject !== (route !== "browser") ||
+        result.payload.workflow !== null ||
+        result.payload.body !== body ||
         result.payload.agentProject !== req.id ||
         result.payload.agentApproval !== mode ||
         result.payload.agentRoot !== codeRoot ||
-        result.payload.codeMode !== expected
+        result.payload.codeMode !== (route === "browser" ? "browser" : "") ||
+        result.payload.agentCommandTask ||
+        result.payload.previousRequest ||
+        result.payload.previousMode
       )
         throw Error(
-          `project preparation: ${route} / ${mode} / ${body} expected ${expected}, got ${result?.payload.codeMode ?? "blocked"}`,
+          `project preparation: ${route} / ${mode} / ${body} got ${result?.payload.codeMode ?? "blocked"}`,
         );
       return result.payload;
     };
     const explicitEdit = "项目代理完整验证 · 修复 demo.rs 并运行测试";
     const bugReport = "这个明显有bug";
-    await prepareProject("ask", "项目代理只读验证", "inspect");
-    await prepareProject("ask", bugReport, "inspect");
+    await prepareProject("ask", "项目代理只读验证");
+    await prepareProject("ask", bugReport);
+    await prepareProject("ask", bugReport, "auto");
     await chooseApproval("ask", "assist");
-    await prepareProject("assist", explicitEdit, "apply");
-    await prepareProject("assist", bugReport, "inspect");
+    await prepareProject("assist", explicitEdit);
+    await prepareProject("assist", bugReport);
+    await prepareProject("assist", explicitEdit, "auto");
     await chooseApproval("assist", "fullAccess");
     // Re-selecting the active policy should never ask to authorize it again.
     await chooseApproval("fullAccess", "fullAccess");
-    for (const body of [bugReport, "帮我解决这些问题", "我觉得可以直接改"])
-      await prepareProject("fullAccess", body, "apply");
-    for (const body of ["只检查，不要修改", "为什么会报错？"])
-      await prepareProject("fullAccess", body, "inspect");
-    await prepareProject("fullAccess", "先看差异", "preview");
-    milestones.push("agent-full-access-direct-edit-and-explicit-scopes");
+    for (const body of [
+      bugReport, "帮我解决这些问题", "我觉得可以直接改",
+      "只检查，不要修改", "为什么会报错？", "先看差异",
+    ])
+      await prepareProject("fullAccess", body);
+    milestones.push("agent-no-inferred-mode-before-model-decision");
     const directTask = "你直接帮我干完，代码这些你直接操作";
-    await prepareProject("fullAccess", "帮我解决这些问题", "apply", "auto");
+    await prepareProject("fullAccess", "帮我解决这些问题", "auto");
     const plainChat = await prepare(
       { ...empty(), body: directTask, tool: "", codeAgent: false },
       p,
@@ -2589,12 +2608,37 @@ export async function run() {
       plainChat.review ||
       plainChat.payload.tool ||
       plainChat.payload.agent ||
+      plainChat.payload.autoProject ||
       plainChat.payload.codeMode ||
       plainChat.payload.transient.length ||
       confirmation()
     )
       throw Error("explicit chat opt-out started a project task");
     milestones.push("agent-auto-route-and-chat-opt-out");
+    const startingFiles = await prepare(
+      {
+        ...empty(),
+        tool: "code",
+        codeAgent: true,
+        body: "先围绕这个文件看一看",
+        paths: req.paths,
+      },
+      p,
+      [p],
+      projectFolder,
+    );
+    if (
+      !startingFiles?.payload.autoProject ||
+      startingFiles.payload.startPaths?.join() !== req.paths.join() ||
+      startingFiles.payload.paths ||
+      startingFiles.payload.agent ||
+      startingFiles.payload.codeMode ||
+      startingFiles.payload.transient.length ||
+      startingFiles.review ||
+      confirmation()
+    )
+      throw Error("starting paths authorized an operation before model selection");
+    milestones.push("agent-starting-paths-no-source-or-action");
     const directFiles = await prepare(
       {
         ...empty(),
@@ -2611,13 +2655,23 @@ export async function run() {
     );
     if (
       !directFiles?.review?.ticket ||
-      directFiles.review.intent !== "apply" ||
-      directFiles.payload.codeMode !== "apply" ||
+      directFiles.review.intent !== "preview" ||
+      directFiles.review.ready ||
+      directFiles.payload.tool !== "code" ||
+      directFiles.payload.codeMode !== "selected" ||
+      directFiles.payload.paths?.join() !== req.paths.join() ||
+      directFiles.payload.startPaths ||
+      directFiles.payload.previousMode ||
+      directFiles.payload.previousRequest ||
+      directFiles.payload.agentProject !== req.id ||
+      directFiles.payload.agentRoot !== codeRoot ||
+      directFiles.payload.agentApproval !== "fullAccess" ||
       directFiles.payload.agent ||
+      directFiles.payload.autoProject ||
       confirmation()
     )
       throw Error(
-        "selected file follow-up did not switch from preview to direct editing",
+        "selected files did not wait for the model before permitting edits",
       );
     const fileRun = await api<{ mid: number }>("send", {
       ...directFiles.payload,
@@ -2626,7 +2680,12 @@ export async function run() {
       profile: p.id,
     });
     registerReview(fileRun.mid, directFiles.review, () => {});
-    await finished(fileRun.mid);
+    const fileResult = await finished(fileRun.mid);
+    if (
+      fileResult.fileMode !== "apply" ||
+      (await api<AgentStatus | null>("agentStatus", { mid: fileRun.mid })) != null
+    )
+      throw Error("selected file decision did not retain its file-only scope");
     for (let i = 0; i < 40 && (await readOnly()).files[0].text !== "after"; i++)
       await sleep(50);
     if ((await readOnly()).files[0].text !== "after")
@@ -2639,8 +2698,8 @@ export async function run() {
     if ((await readOnly()).files[0].text !== "before")
       throw Error("selected file follow-up could not be undone");
     milestones.push("selected-files-preview-to-direct-edit-and-undo");
-    // Start from ordinary chat in the bound fixture. Both turns must route
-    // through the composer with no explicit tool selection or permission click.
+    // Start from ordinary chat. Every natural request shows the same scope
+    // until the model either answers or selects an operation.
     const packagingFolder = button("项目一")!;
     if (packagingFolder.getAttribute("aria-expanded") !== "true")
       packagingFolder.click();
@@ -2652,6 +2711,45 @@ export async function run() {
         !!document.querySelector(".messages")?.textContent?.includes("核对项目上下文"),
       "packaging-chat-open",
     );
+    const stageAuto = async (body: string, name: string) => {
+      set(document.querySelector<HTMLTextAreaElement>("#prompt")!, body);
+      await wait(
+        () =>
+          !!document
+            .querySelector('.projectAudience[data-task-mode="auto"]')
+            ?.textContent?.includes(projectFolder.name + " · 自动") &&
+          !!document.querySelector('[aria-label="切换为普通对话"]') &&
+          !!document.querySelector("#send:enabled"),
+        name + "-composer-auto",
+      );
+      if (document.querySelector(".projectDestination"))
+        throw Error(name + " unexpectedly asked to choose a project");
+      document.querySelector<HTMLButtonElement>("#send")!.click();
+    };
+    const discussion = "打包和修改这两个词放在一起，怎样写标题更自然？";
+    const discussionAnswer = "建议标题为「修改说明与打包流程」。";
+    const beforeDiscussion = await api<Msg[]>("messages", { id: project.id });
+    await stageAuto(discussion, "project-discussion");
+    await wait(async () => {
+      const rows = await api<Msg[]>("messages", { id: project.id });
+      const reply = rows.at(-1)!;
+      if (rows.length === beforeDiscussion.length || reply.state === "running")
+        return false;
+      if (
+        rows.length !== beforeDiscussion.length + 2 ||
+        rows.at(-2)?.body !== discussion ||
+        reply.state !== "done" ||
+        reply.body !== discussionAnswer ||
+        reply.tool ||
+        reply.projectMode ||
+        (await api<AgentStatus | null>("agentStatus", { mid: reply.id })) != null ||
+        (await readOnly()).files[0].text !== "before"
+      )
+        throw Error("project discussion started tools or lost its direct reply");
+      return !!document
+        .querySelector(".messages")
+        ?.textContent?.includes(discussionAnswer);
+    }, "project-discussion-direct-chat");
     const releaseDir = displayProjectPath(codeRoot) + "\\release";
     for (const [name, body, answer] of [
       [
@@ -2660,22 +2758,21 @@ export async function run() {
         "已核对打包目录",
       ],
       ["repackage", "你重新按照这个打包吧", "已沿用上一轮的打包目录"],
+      ["bound-build", "帮我打包这些", "已在当前项目核对打包目录"],
+      [
+        "implicit-delivery",
+        "这版送到同事手里吧，还是之前那个 Windows 产物",
+        "已核对上文的 Windows 产物目录",
+      ],
     ]) {
-      set(document.querySelector<HTMLTextAreaElement>("#prompt")!, body);
-      await wait(
-        () =>
-          !!document.querySelector('.projectAudience[data-task-mode="apply"]') &&
-          !!document.querySelector("#send:enabled"),
-        name + "-composer-apply",
-      );
-      document.querySelector<HTMLButtonElement>("#send")!.click();
+      await stageAuto(body, name);
       await wait(async () => {
         const rows = await api<Msg[]>("messages", { id: project.id });
         if (rows.at(-2)?.body !== body) return false;
         const reply = rows.at(-1)!;
+        if (reply.state === "running") return false;
         if (reply.tool !== "agent" || reply.projectMode !== "apply")
           throw Error(name + " bypassed the project agent");
-        if (reply.state === "running") return false;
         if (reply.state !== "done" || !reply.body.includes(answer))
           throw Error(name + ": " + (reply.notice || reply.body).slice(0, 160));
         return !!document.querySelector(".messages")?.textContent?.includes(answer);
@@ -2693,10 +2790,15 @@ export async function run() {
       milestones.push(name + "-terminal-verified");
     }
     const unattended = await api<{ id: string; mid: number }>("send", {
-      ...(await prepareProject("fullAccess", directTask, "apply", "auto")),
+      ...(await prepareProject("fullAccess", directTask, "auto")),
       folder: req.id,
       profile: p.id,
     });
+    await wait(
+      async () =>
+        !!(await api<AgentStatus | null>("agentStatus", { mid: unattended.mid })),
+      "project-auto-selected-agent",
+    );
     const unattendedResult = await completeAgent(
       unattended.mid,
       async (step) => {
@@ -2883,7 +2985,6 @@ export async function run() {
         "fullAccess",
         "独立浏览器交互验证",
         "browser",
-        "browser",
       );
       const browserRun = await api<{ mid: number }>("send", {
         ...browserPayload,
@@ -3024,8 +3125,8 @@ export async function run() {
     await chooseApproval("fullAccess", "ask");
     // Retain the legacy automatic-file mode and the manual command cases below.
     await api("savePref", { id: "approval", value: "full" });
-    await prepareProject("full", explicitEdit, "apply");
-    await prepareProject("full", bugReport, "inspect");
+    await prepareProject("full", explicitEdit);
+    await prepareProject("full", bugReport);
     await openApproval("full");
     escape();
     await wait(() => !approvalPopup(), "approval-legacy-not-upgraded");
@@ -3425,13 +3526,18 @@ export async function run() {
     milestones.push("agent-pause-approve-stop");
     await api("savePref", { id: "approval", value: "ask" });
     milestones.push("agent-command-denial-enforced");
-    const { detect, suggest } = await import("./tools");
-    if (
-      detect("帮我做个6页PPT", null) !== 4 ||
-      detect("将结果保存为 Excel", null) !== 6 ||
-      suggest(["src/lib.rs", "src/main.rs"], "修改 lib.rs")[0] !== "src/lib.rs"
-    )
-      throw Error("intent routing");
+    const { matchingSources } = await import("./tools");
+    if (matchingSources(["src/lib.rs", "src/main.rs"], "修改 lib.rs").join() !== "src/lib.rs")
+      throw Error("manual source name matching");
+    for (const body of ["帮我做个6页PPT", "将结果保存为 Excel"]) {
+      const turn = await prepare({ ...empty(), body }, p, [p]);
+      if (
+        !turn?.payload.autoProject ||
+        turn.payload.workflow != null ||
+        turn.payload.body !== body
+      )
+        throw Error("office request was classified locally");
+    }
     const [{ default: Zip }, mod] = await Promise.all([
       import("jszip"),
       import("./export"),
@@ -3606,27 +3712,8 @@ export async function run() {
     await sleep(180);
     if (document.body.scrollWidth > innerWidth) throw Error("layout overflow");
 
-    const picker = document.querySelector<HTMLInputElement>(
-      '.composeTools input[type="file"]',
-    )!;
-    const data = new DataTransfer();
-    data.items.add(new File(["临时内容"], "临时.txt", { type: "text/plain" }));
-    picker.files = data.files;
-    picker.dispatchEvent(new Event("change", { bubbles: true }));
-    await wait(() => !!button("临时.txt"), "attach-local-doc");
-    const command = "每隔20分钟生成文档";
-    await send(command);
-    await wait(
-      () =>
-        !!button("临时.txt") &&
-        document.querySelector<HTMLTextAreaElement>("#prompt")?.value ===
-          command &&
-        !!document
-          .querySelector(".appFeedbackToast")
-          ?.textContent?.includes("草稿已保留"),
-      "schedule-keeps-attachments",
-    );
-    button("临时.txt")!.click();
+    const { checkModelDecisions } = await import("./smoke-decisions");
+    await checkModelDecisions(p.id, { wait, button, send, escape });
     const cancel = await api<{ id: string; mid: number }>("runJob", {
       id: job.id,
     });

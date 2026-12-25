@@ -14,6 +14,10 @@ import {
   AlertCircle,
   Code2,
   Copy,
+  Download,
+  FileArchive,
+  FileCode2,
+  FolderOpen,
   LoaderCircle,
   Pause,
   RotateCcw,
@@ -190,6 +194,28 @@ function FileOutput({ step, value }: { step: Step; value: unknown }) {
   const data = (value ?? {}) as Record<string, unknown>;
   const path = String(step.input?.path || ".");
   const reading = step.tool === "read_file";
+  if (step.tool === "artifacts") {
+    const labels: Record<string, string> = {
+      extract: "解压到新目录",
+      index: "生成离线目录页",
+      verify: "检查 HTML 页面",
+      zip: "打包为 ZIP",
+    };
+    return (
+      <>
+        <small>
+          {labels[String(step.input.op)]} · {path}
+        </small>
+        {step.state === "waiting" ? (
+          <p className="projectRunHint">
+            仅在本次会话的网页导出目录内生成新文件，保留原件。
+          </p>
+        ) : (
+          <TextOutput value={value} />
+        )}
+      </>
+    );
+  }
   const heading =
     step.tool === "search"
       ? `在 ${path} 中搜索「${String(step.input?.query ?? "")}」`
@@ -298,6 +324,103 @@ type ProjectRunProps = {
   elapsed?: number | null;
   children?: ReactNode;
 };
+
+function WebFiles({ mid, steps }: { mid: number; steps: Step[] }) {
+  const [feedback, setFeedback] = useState("");
+  const [pending, setPending] = useState(false);
+  const [all, setAll] = useState(false);
+  const files = new Map<string, string>();
+  let checked = "";
+  for (const step of steps) {
+    const output = step.output as {
+      path?: string;
+      browser?: { loaded?: number; total?: number };
+    } | null;
+    if (step.tool === "artifacts" && step.input.op === "verify") {
+      const browser = output?.browser;
+      if (typeof browser?.loaded === "number")
+        checked = "静态页面已加载 " + browser.loaded + " / " + browser.total;
+    }
+    if (step.state !== "done") continue;
+    if (step.tool === "browser" && output?.path)
+      files.set(
+        output.path,
+        step.input.op === "save_html" ? "网页副本" : "原始下载",
+      );
+    if (
+      step.tool === "artifacts" &&
+      output?.path &&
+      ["zip", "index"].includes(String(step.input.op))
+    )
+      files.set(
+        output.path,
+        step.input.op === "zip" ? "网页源码包" : "离线目录页",
+      );
+    if (
+      step.tool === "write_file" &&
+      typeof step.input?.path === "string" &&
+      /\.html?$/i.test(step.input.path)
+    )
+      files.set(step.input.path, "HTML 页面");
+  }
+  if (
+    !files.size &&
+    !checked &&
+    !steps.some((s) => s.tool === "artifacts" && s.state === "done")
+  )
+    return null;
+  async function deliver(path?: string) {
+    setFeedback("");
+    setPending(true);
+    try {
+      const saved = await api<boolean | null>(
+        path ? "saveWebFile" : "webTaskFolder",
+        { mid, path },
+      );
+      if (saved) setFeedback("文件已保存");
+    } catch (error) {
+      setFeedback(String(error));
+    } finally {
+      setPending(false);
+    }
+  }
+  const rows = Array.from(files).reverse();
+  return (
+    <section className="webFiles" aria-label="网页导出成果">
+      <header>
+        <strong>网页成果</strong>
+        <small>{checked}</small>
+        <button disabled={pending} onClick={() => void deliver()}>
+          <FolderOpen />
+          打开目录
+        </button>
+      </header>
+      {rows.slice(0, all ? rows.length : 4).map(([path, label]) => (
+        <div key={path}>
+          {/\.zip$/i.test(path) ? <FileArchive /> : <FileCode2 />}
+          <span title={path}>
+            <bdi>{path.split("/").pop()}</bdi>
+            <small>{label}</small>
+          </span>
+          <button
+            disabled={pending}
+            title={"另存 " + path}
+            onClick={() => void deliver(path)}
+          >
+            <Download />
+            另存为
+          </button>
+        </div>
+      ))}
+      {rows.length > 4 && (
+        <button onClick={() => setAll(!all)}>
+          {all ? "收起" : "查看全部 " + rows.length + " 个文件"}
+        </button>
+      )}
+      {feedback && <p role="status">{feedback}</p>}
+    </section>
+  );
+}
 
 export function ProjectRun({
   mid,
@@ -495,6 +618,9 @@ export function ProjectRun({
   function browserPanel(step: Step) {
     const names: Record<string, string> = {
       open: "打开网页",
+      login: "手动登录或验证",
+      download: "下载文件",
+      save_html: "保存静态网页",
       tabs: "列出标签页",
       switch: "切换标签页",
       snapshot: "读取页面",
@@ -529,7 +655,9 @@ export function ProjectRun({
         ? candidate
         : undefined;
     const target =
-      review?.op === "click" || review?.op === "fill"
+      review?.op === "click" ||
+      review?.op === "download" ||
+      review?.op === "fill"
         ? review.target
         : undefined;
     const ready = Boolean(
@@ -539,7 +667,9 @@ export function ProjectRun({
       (review.op !== "scroll" ||
         review.direction === "up" ||
         review.direction === "down") &&
-      ((review.op !== "click" && review.op !== "fill") ||
+      ((review.op !== "click" &&
+        review.op !== "fill" &&
+        review.op !== "download") ||
         (target?.id &&
           target.label &&
           target.role &&
@@ -547,19 +677,25 @@ export function ProjectRun({
     );
     const data = (step.output ?? {}) as Record<string, unknown>;
     const hint =
-      op === "snapshot"
-        ? "批准后，当前页面的标题、可见文字和交互元素将发送给本轮模型。请先检查页面是否包含个人信息或其他敏感内容。"
-        : op === "fill"
-          ? "网页可能立即接收输入内容。请勿批准填写密码、验证码、密钥或其他敏感信息。"
-          : op === "click"
-            ? "点击可能提交表单、发布内容或改变账号状态。请在浏览器窗口核对目标，网页操作不能通过文件撤销恢复。"
-            : op === "open"
-              ? "将在新的独立窗口访问此地址。网页可能发生重定向，读取页面内容需要另行批准。"
-              : op === "close"
-                ? "仅关闭指定标签页，未保存的网页内容可能丢失。"
-                : op === "tabs"
-                  ? "将本轮标签页的编号、站点和活动状态发送给模型，不含网页正文和完整网址。"
-                  : "仅允许本次浏览器操作。读取页面内容需要另行批准。";
+      op === "login"
+        ? "请先在独立浏览器完成登录或验证，回到目标页面后再点继续。确认后会把当前可见页面的快照发送给本轮模型。请勿在聊天中发送密码或验证码。"
+        : op === "download"
+          ? "仅允许此元素触发一次下载，保存到本会话的独立目录。请核对站点和按钮，下载内容可由本轮模型读取。"
+          : op === "save_html"
+            ? "将当前独立页面的静态副本保存在本会话目录，不包含完整应用逻辑。"
+            : op === "snapshot"
+              ? "批准后，当前页面的标题、可见文字和交互元素将发送给本轮模型。请先检查页面是否包含个人信息或其他敏感内容。"
+              : op === "fill"
+                ? "网页可能立即接收输入内容。请勿批准填写密码、验证码、密钥或其他敏感信息。"
+                : op === "click"
+                  ? "点击可能提交表单、发布内容或改变账号状态。请在浏览器窗口核对目标，网页操作不能通过文件撤销恢复。"
+                  : op === "open"
+                    ? "将在新的独立窗口访问此地址。网页可能发生重定向，读取页面内容需要另行批准。"
+                    : op === "close"
+                      ? "仅关闭指定标签页，未保存的网页内容可能丢失。"
+                      : op === "tabs"
+                        ? "将本轮标签页的编号、站点和活动状态发送给模型，不含网页正文和完整网址。"
+                        : "仅允许本次浏览器操作。读取页面内容需要另行批准。";
     return {
       ready,
       name,
@@ -624,7 +760,7 @@ export function ProjectRun({
                 未获取到完整的浏览器审批详情，暂时无法批准。请等待刷新或拒绝本次操作。
               </p>
             ))}
-          {step.state === "done" && op === "snapshot" && (
+          {step.state === "done" && (op === "snapshot" || op === "login") && (
             <p className="projectRunHint">
               已读取 {typeof data.textChars === "number" ? data.textChars : 0}{" "}
               个字符、
@@ -636,11 +772,16 @@ export function ProjectRun({
               执行记录不保存网页正文。
             </p>
           )}
-          {step.state === "done" && data.needs_snapshot === true && (
-            <p className="projectRunHint">
-              已发出操作请求，页面实际结果需通过后续读取确认。
-            </p>
+          {step.state === "done" && typeof data.path === "string" && (
+            <p className="projectRunHint">已保存到 {data.path}</p>
           )}
+          {step.state === "done" &&
+            data.needs_snapshot === true &&
+            !data.path && (
+              <p className="projectRunHint">
+                已发出操作请求，页面实际结果需通过后续读取确认。
+              </p>
+            )}
           {typeof data.error === "string" && (
             <p className="projectRunCommandError">{data.error}</p>
           )}
@@ -750,14 +891,19 @@ export function ProjectRun({
                 <button
                   type="button"
                   className="primary"
-                  disabled={pending !== undefined || (browser !== null && !browser.ready)}
+                  disabled={
+                    pending !== undefined ||
+                    (browser !== null && !browser.ready)
+                  }
                   onClick={() => void act(step, true)}
                 >
                   <ShieldCheck />
                   {pending === step.id
                     ? "正在提交…"
                     : browser
-                      ? `允许本次${browser.name}`
+                      ? step.input.op === "login"
+                        ? "已完成登录，继续"
+                        : `允许本次${browser.name}`
                       : command
                         ? "允许本次命令"
                         : "允许本次修改"}
@@ -790,7 +936,9 @@ export function ProjectRun({
     <>
       <section
         className="projectRun"
-        aria-label="项目编程运行记录"
+        aria-label={
+          run?.mode === "web" ? "网页任务运行记录" : "项目编程运行记录"
+        }
         data-agent-mid={mid}
         data-active={active}
       >
@@ -927,6 +1075,7 @@ export function ProjectRun({
         )}
       </section>
       {children}
+      {!active && run?.mode === "web" && <WebFiles mid={mid} steps={steps} />}
       {summary && (
         <ProjectFiles
           summary={summary}

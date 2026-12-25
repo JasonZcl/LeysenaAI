@@ -192,7 +192,6 @@ export function ComposerAdd({
             )}
             {items.map(row)}
             {page === "more" &&
-              project &&
               browserAvailable &&
               row(["browser", "独立浏览器", Globe])}
             {page === "more" &&

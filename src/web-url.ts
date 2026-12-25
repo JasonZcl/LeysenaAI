@@ -63,7 +63,39 @@ function bareLabel(body: string, start: number) {
     end++;
   }
   while (end > start && /[.,!?:;*]/.test(body[end - 1])) end--;
-  return body.slice(start, end);
+  // A pasted address often runs straight into a Chinese instruction. Avoid
+  // splitting actual Chinese slugs or words embedded in a query string.
+  const label = body.slice(start, end);
+  const boundary = label.search(
+    /(?<=[\da-z/_-])(?:把(?:这|该|上面)|请(?:帮|把|将|打开|导出|下载)|帮我(?:把|将|打开|导出|下载|保存)|这个(?:地址|网页|链接|页面)|给我(?:导出|下载)|(?:导出|下载)(?:为|成|全部|这个|所有|html))/i,
+  );
+  return boundary > 0 && !/[?#]/.test(label.slice(0, boundary))
+    ? label.slice(0, boundary)
+    : label;
+}
+
+export function webInstruction(body: string) {
+  const parts = splitWebLinks(body);
+  return {
+    text: parts
+      .map((p) => (typeof p === "string" ? p : " URL "))
+      .join("")
+      .trim(),
+    urls: parts.flatMap((p) => (typeof p === "string" ? [] : [p.url])),
+    // Separate pasted URLs for the native reader without adding another
+    // space each time a prompt is recalled and sent again.
+    prompt: parts
+      .map((p, i) => {
+        if (typeof p === "string") return p;
+        const before = parts[i - 1],
+          after = parts[i + 1];
+        const left = typeof before === "string" && /\S$/.test(before);
+        const right = typeof after === "string" && /^\S/.test(after);
+        return (left ? " " : "") + p.label + (right ? " " : "");
+      })
+      .join("")
+      .trim(),
+  };
 }
 
 export function splitWebLinks(body: string) {

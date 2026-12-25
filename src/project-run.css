@@ -220,7 +220,9 @@
   background: color-mix(in srgb, var(--accent) 6%, var(--paper));
   color: var(--text);
 }
-.projectApproval .projectBrowserPanel:is([data-browser-op="fill"], [data-browser-op="click"]) > .projectRunHint {
+.projectApproval
+  .projectBrowserPanel:is([data-browser-op="fill"], [data-browser-op="click"])
+  > .projectRunHint {
   border-color: color-mix(in srgb, var(--danger) 28%, var(--line));
   background: color-mix(in srgb, var(--danger) 6%, var(--paper));
 }
@@ -530,4 +532,52 @@
   .codeModeChoices {
     grid-template-columns: 1fr;
   }
+}
+.webFiles {
+  margin-top: 14px;
+  padding: 6px 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.webFiles > header,
+.webFiles > div,
+.webFiles button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.webFiles > header,
+.webFiles > div {
+  min-height: 42px;
+  padding-block: 5px;
+  flex-wrap: wrap;
+}
+.webFiles > div {
+  border-top: 1px solid var(--line);
+}
+.webFiles button {
+  margin-left: auto;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.webFiles button svg,
+.webFiles > div > svg {
+  width: 15px;
+  height: 15px;
+}
+.webFiles span {
+  min-width: 0;
+  flex: 1;
+}
+.webFiles bdi,
+.webFiles small {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.webFiles small {
+  color: var(--muted);
 }

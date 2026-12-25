@@ -11,6 +11,7 @@
     "start": "node scripts/native.mjs tauri dev",
     "package": "node scripts/native.mjs tauri build",
     "test:unit": "node --test tests/*.test.mjs",
+    "test:chat": "powershell.exe -NoProfile -File tests/chat-regression.ps1",
     "test": "npm run test:unit && node scripts/native.mjs cargo test --locked --manifest-path src-tauri/Cargo.toml",
     "build:desktop": "node scripts/native.mjs tauri build --no-bundle",
     "test:release": "node scripts/native.mjs cargo test --locked --release --features custom-protocol --manifest-path src-tauri/Cargo.toml",

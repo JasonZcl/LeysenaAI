@@ -8,6 +8,7 @@ import {
   browserAddress,
   remarkWebLinks,
   splitWebLinks,
+  webInstruction,
   webUrl,
 } from "../src/web-url.ts";
 
@@ -56,6 +57,34 @@ test("plain chat keeps the exact message and separates surrounding punctuation",
       "https://example.org/?a=x,y",
     ],
   );
+});
+
+test("Chinese requests adjacent to URLs leave real Chinese paths and queries intact", () => {
+  const target = "https://stitch.google.com/projects/14571188717004614087";
+  const tail = "把这个地址的页面给我导出HTML。";
+  assert.deepEqual(splitWebLinks(target + tail), [
+    { label: target, url: target },
+    tail,
+  ]);
+  for (const address of [
+    "https://example.org/中文路径",
+    "https://example.org/?q=把这个链接",
+    "https://example.org/页面下载",
+  ])
+    assert.equal(splitWebLinks(address)[0].label, address);
+});
+
+test("recalling a pasted web instruction never grows the gaps around links", () => {
+  const url = "https://stitch.google.com/projects/14571188717004614087";
+  const glued = "请打开" + url + "把这个地址导出HTML";
+  assert.equal(
+    webInstruction(glued).prompt,
+    "请打开 " + url + " 把这个地址导出HTML",
+  );
+  for (const input of [glued, "打开  " + url + "\n导出 " + url + "。"]) {
+    const once = webInstruction(input).prompt;
+    assert.equal(webInstruction(once).prompt, once);
+  }
 });
 
 test("only ordinary absolute HTTP(S) URLs become actionable", () => {

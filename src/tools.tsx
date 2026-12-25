@@ -1,13 +1,11 @@
 import {
   automaticCandidate,
-  codeRoute,
-  followup,
-  resolveCodeMode,
-  declinesWeb,
-  wantsPage,
-  type CodeMode,
+  projectConversationPayload,
+  manualScope,
+  fileReviewMode,
+  type FileMode,
 } from "./actions";
-import { projectCommandIntent } from "./project-command";
+import { webInstruction } from "./web-url";
 import { track } from "./activity";
 import { slashQuery } from "./composer-input";
 import { approvalMode, automaticWrite, type ApprovalMode } from "./approval";
@@ -48,7 +46,9 @@ export type Review = {
   id: string;
   applied: Record<string, boolean>;
   mode: ApprovalMode;
-  intent: CodeMode;
+  intent: FileMode;
+  ready?: boolean;
+  processing?: boolean;
 };
 const reviews = new Map<string, Review>();
 const pending = new Map<number, Review>();
@@ -70,49 +70,32 @@ const initialImage = (p: Profile, editing: boolean) => {
   if (url.includes("api.openai.com")) return "gpt-image-2.6-flare";
   return p.model;
 };
-import { detect } from "./intent";
-export { detect };
-export function suggest(paths: string[], body: string) {
-  const words = body
-    .toLowerCase()
-    .split(/[^a-z0-9_.\-\u4e00-\u9fff]+/)
-    .filter((w) => w.length > 1);
+// A local convenience for the manual picker only. Never use its results
+// to select or send sources automatically.
+export function matchingSources(paths: string[], body: string) {
+  const input = body.toLowerCase();
   return paths
     .filter(automaticCandidate)
-    .map((path) => {
-      const name = path.split("/").pop()!.toLowerCase();
-      return {
-        path,
-        score: body.toLowerCase().includes(name)
-          ? 100
-          : words.filter((w) => path.toLowerCase().includes(w)).length * 5 +
-            (/^(app|main|index)\./i.test(name) ? 1 : 0),
-      };
-    })
-    .filter((v) => v.score)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 4)
-    .map((x) => x.path);
+    .filter((path) => input.includes(path.split(/[\\/]/).pop()!.toLowerCase()))
+    .slice(0, 4);
 }
 export async function prepare(
   d: Draft,
   p: Profile,
   profiles: Profile[],
   project?: Folder,
+  _lastMode?: string,
 ) {
-  let tool = d.tool || "";
-  if (declinesWeb(d.body) && ["web", "search"].includes(tool))
-    throw Error("要求中已禁止联网，请取消联网工具。");
-  if (!tool && wantsPage(d.body)) tool = "web";
   const [configuredTools, savedMode] = await Promise.all([
     pref<Tools>("tools"),
     pref<string>("approval"),
   ]);
   const tools = configuredTools || {};
   const mode = approvalMode(savedMode);
-  const code = codeRoute(d, mode, !!project?.root);
-  if (code) tool = "code";
-  if (tool === "auto" && declinesWeb(d.body)) tool = "";
+  const conversation = projectConversationPayload(d, project, mode);
+  if (conversation) return { payload: conversation, review: undefined };
+  const scope = manualScope(d, project);
+  let tool = scope ? "code" : d.tool || "";
   let secondary: { id: string; model: string } | undefined;
   if (
     tool === "auto" &&
@@ -134,14 +117,13 @@ export async function prepare(
       return;
     const selected = await api<string[] | null>("routeTools", {
       id: p.id,
+      model: p.model,
       body: d.body,
     });
-    const search = selected
-      ? selected.includes("search")
-      : /查找|查阅|搜索|查询|上网|联网|最新|今年/.test(d.body);
-    const compute = selected
-      ? selected.includes("compute")
-      : /计算|统计|分析|图表|求和|平均|绘制|排序|[+÷×=]/.test(d.body);
+    if (!selected)
+      throw Error("模型未返回工具选择，请重试或手动选择工具。草稿已保留。");
+    const search = selected.includes("search");
+    const compute = selected.includes("compute");
     tool = search ? "search" : compute ? "compute" : "";
     if (search && compute) {
       const target = tools.compute?.id
@@ -162,78 +144,69 @@ export async function prepare(
     (tool === "image"
       ? initialImage(service, !!d.images.length)
       : service.model);
-  const agent = code?.agent === true;
-  const intent = code
-    ? (code.fixedMode ?? resolveCodeMode(d.body, mode, agent, d.previousMode))
-    : undefined;
-  if (intent === "browser" && declinesWeb(d.body))
-    throw Error("本轮要求已禁止浏览或联网，请取消独立浏览器或调整要求。");
+  const agent = scope === "browser" || scope === "web";
+  const web = scope === "web";
   const payload = {
-    ...d,
-    // Browser tasks never inherit selected source paths. A fresh manual
-    // selection also clears the previous project request and execution mode.
-    paths: intent === "browser" ? undefined : d.paths,
-    previousRequest:
-      code?.fixedMode === "browser" ? undefined : d.previousRequest,
-    previousMode: code?.fixedMode === "browser" ? undefined : d.previousMode,
+    body: web ? webInstruction(d.body).prompt : d.body,
     files: [...d.files],
+    images: [...d.images],
+    paths: scope === "selected" ? d.paths && [...d.paths] : undefined,
+    startPaths: undefined,
+    previousRequest: undefined,
+    previousMode: undefined,
     transient: [] as Attachment[],
-    codeMode: intent || "",
+    codeMode: scope || "",
+    codeAgent: scope === "selected" ? false : undefined,
     agent,
-    agentCommandTask:
-      agent &&
-      intent === "apply" &&
-      projectCommandIntent(
-        d.previousRequest && followup(d.body) ? d.previousRequest : d.body,
-      ) === "execute",
-    agentProject: agent ? project?.id : undefined,
-    agentRoot: agent ? project?.root : undefined,
+    autoProject: false,
+    agentCommandTask: false,
+    agentProject: scope && !web ? project?.id || "" : undefined,
+    agentRoot: scope && !web ? project?.root || "" : undefined,
     agentApproval: mode,
     secondary,
     tool,
-    workflow:
-      tool === "code" || tool === "image"
-        ? null
-        : detect(d.body, d.workflow, tool),
+    workflow: tool === "code" || tool === "image" ? null : (d.workflow ?? null),
     service: service.id,
     serviceModel,
   };
   let review: Review | undefined;
-  if (intent) {
+  if (scope) {
+    if (web) return { payload, review };
     if (!project?.root)
-      throw Error("请先进入项目对话并在项目设置中绑定代码目录");
-    // Project tasks start immediately. The native agent gates each action
-    // against both this snapshot and the current permission.
+      throw Error(
+        project?.kind === "project"
+          ? "请先为当前项目绑定本机代码目录"
+          : "请先进入已绑定代码目录的项目对话",
+      );
+    // Explicit browser tasks keep their browser-only capability boundary.
+    // Native checks each action against saved and current permissions.
     if (payload.agent) return { payload, review };
-    let paths = d.paths || [];
+    let paths = [...new Set(d.paths || [])].slice(0, 4);
     if (!paths.length) {
       const names = (await api<string[]>("scan", { id: project.id })).filter(
         automaticCandidate,
       );
-      paths = suggest(names, d.body);
-      if (names.length <= 4) paths = names;
-      else if (
-        !paths.some((path) =>
-          d.body.toLowerCase().includes(path.split("/").pop()!.toLowerCase()),
-        ) &&
-        (mode === "fullAccess" ||
-          (await confirm(
+      if (names.length) {
+        if (
+          mode !== "fullAccess" &&
+          !(await confirm(
             "允许将候选文件相对路径和本轮要求发给 " +
               p.url +
-              "，让模型辅助选文件？会产生一次额外调用。取消则使用本机推荐。",
-          )))
-      ) {
-        const candidates = Array.from(new Set([...paths, ...names])).slice(
-          0,
-          400,
-        );
+              "，让模型选择相关文件？会产生一次额外调用。",
+          ))
+        )
+          return;
+        const candidates = [...new Set(names)].slice(0, 400);
         const selection = await api<string[] | null>("selectSources", {
           id: p.id,
+          model: p.model,
           paths: candidates,
           body: d.body,
         });
         if (selection?.length)
-          paths = selection.filter((p) => candidates.includes(p));
+          paths = [
+            ...new Set(selection.filter((p) => candidates.includes(p))),
+          ].slice(0, 4);
       }
     }
     if (!paths.length)
@@ -246,10 +219,7 @@ export async function prepare(
           "（" +
           p.model +
           "）。请确认不含私密信息。\n\n" +
-          paths.join("\n") +
-          (d.previousRequest
-            ? "\n\n同时发送上一轮要求\n" + d.previousRequest
-            : ""),
+          paths.join("\n"),
       ))
     )
       return;
@@ -259,24 +229,21 @@ export async function prepare(
       files: Attachment[];
     }>("source", {
       id: project.id,
-      readOnly: payload.codeMode === "inspect",
+      readOnly: false,
       paths,
     });
     review = {
       ...snap,
       id: project.id,
       applied: {},
-      intent,
-      mode:
-        payload.codeMode === "apply" && paths.every(automaticCandidate)
-          ? mode
-          : "ask",
+      intent: "preview",
+      ready: false,
+      mode: paths.every(automaticCandidate) ? mode : "ask",
     };
+    payload.paths = [...paths];
     payload.transient.push(...snap.files);
   } else if (tool === "web") {
-    const links = [
-      ...new Set(d.body.match(/https?:\/\/[^\s<>"'，。！？、）)]+/g) || []),
-    ];
+    const links = [...new Set(webInstruction(d.body).urls)];
     if (links.length > 2) throw Error("每轮最多读取两个网页");
     if (!links.length) throw Error("请在正文加入要读取的公开链接");
     if (
@@ -335,11 +302,15 @@ export async function prepare(
 }
 export function CodePicker({
   project,
+  bind,
+  binding,
   draft,
   done,
   close,
 }: {
   project?: Folder;
+  bind: (project: Folder) => Promise<void>;
+  binding: boolean;
   draft: Draft;
   done: (paths: string[], agent: boolean) => void;
   close: () => void;
@@ -362,11 +333,24 @@ export function CodePicker({
     return () => {
       alive = false;
     };
-  }, [project?.id]);
+  }, [project?.id, project?.root]);
   return (
     <Modal title="代码工作区" close={close} wide>
       {!project?.root ? (
-        <p>新建项目并保存，在项目设置中绑定目录后，从项目发起对话。</p>
+        project?.kind === "project" ? (
+          <>
+            <p>「{project.name}」尚未绑定本机代码目录。</p>
+            <button
+              className="primary"
+              disabled={binding}
+              onClick={() => void bind(project)}
+            >
+              绑定代码目录
+            </button>
+          </>
+        ) : (
+          <p>请从已绑定代码目录的项目发起对话。</p>
+        )
       ) : (
         <>
           <small className="path">{displayProjectPath(project.root)}</small>
@@ -410,8 +394,8 @@ export function CodePicker({
               value={q}
               onChange={(e) => search(e.target.value)}
             />
-            <button onClick={() => pick(suggest(paths, draft.body))}>
-              根据问题推荐
+            <button onClick={() => pick(matchingSources(paths, draft.body))}>
+              匹配提到的文件名
             </button>
           </div>
           <div className="filelist">
@@ -475,7 +459,7 @@ function changes(body: string, review: Review) {
   }
 }
 async function writeChange(review: Review, mid: number, c: Change) {
-  if (review.intent === "inspect") return;
+  if (!review.ready || review.intent === "inspect") return;
   const applied = review.applied[c.path];
   await api(applied ? "undoFile" : "applyFile", {
     id: review.id,
@@ -499,25 +483,41 @@ export async function finishReview(mid: number, refresh: () => void) {
     reviews.delete(review.reviewId);
     return;
   }
+  review.intent = fileReviewMode(msg.fileMode);
+  review.ready = true;
+  if (review.intent === "inspect") {
+    reviews.delete(review.reviewId);
+    await api("discardReview", { ticket: review.ticket });
+    refresh();
+    return;
+  }
   const edits = changes(msg.body, review);
   if (!edits.length) {
     reviews.delete(review.reviewId);
     await api("discardReview", { ticket: review.ticket });
     return;
   }
-  if (review.intent !== "apply" || review.mode === "ask") return;
-  for (const c of edits) {
-    const current = approvalMode(await pref<string>("approval"));
-    const risky =
-      !c.content.trim() ||
-      /(\.(sh|ps1|cmd|js|ts|py|toml|json|xml|yaml|yml|gradle|mjs|sql)|build\.rs)$/i.test(
-        c.path,
-      ) ||
-      /https?:\/\//i.test(c.content);
-    if (automaticWrite(review.mode, current, risky)) {
-      await writeChange(review, mid, c);
-      refresh();
+  if (review.intent !== "apply" || review.mode === "ask") {
+    refresh();
+    return;
+  }
+  review.processing = true;
+  try {
+    for (const c of edits) {
+      const current = approvalMode(await pref<string>("approval"));
+      const risky =
+        !c.content.trim() ||
+        /(\.(sh|ps1|cmd|js|ts|py|toml|json|xml|yaml|yml|gradle|mjs|sql)|build\.rs)$/i.test(
+          c.path,
+        ) ||
+        /https?:\/\//i.test(c.content);
+      if (automaticWrite(review.mode, current, risky)) {
+        await writeChange(review, mid, c);
+      }
     }
+  } finally {
+    review.processing = false;
+    refresh();
   }
 }
 export function registerReview(
@@ -525,6 +525,8 @@ export function registerReview(
   review: Review,
   refresh: () => void,
 ) {
+  review.ready = false;
+  review.processing = false;
   reviews.set(review.reviewId, review);
   pending.set(mid, review);
   void finishReview(mid, refresh);
@@ -537,11 +539,19 @@ export function ReviewPanel({ msg }: { msg: Msg }) {
   const [show, open] = useState(false),
     [, update] = useState(0);
   const edits =
-    review && review.intent !== "inspect" ? changes(msg.body, review) : [];
+    review?.ready && review.intent !== "inspect"
+      ? changes(msg.body, review)
+      : [];
   async function apply(c: Change) {
-    if (!review) return;
-    await writeChange(review, msg.id, c);
+    if (!review || review.processing) return;
+    review.processing = true;
     update((v) => v + 1);
+    try {
+      await writeChange(review, msg.id, c);
+    } finally {
+      review.processing = false;
+      update((v) => v + 1);
+    }
   }
   if (!review || !edits.length) return null;
   return (
@@ -561,7 +571,11 @@ export function ReviewPanel({ msg }: { msg: Msg }) {
                 <div className="bar">
                   <b>{c.path}</b>
                   <div className="grow" />
-                  <button className="primary" onClick={() => void apply(c)}>
+                  <button
+                    className="primary"
+                    disabled={review.processing}
+                    onClick={() => void apply(c)}
+                  >
                     {review.applied[c.path] ? "撤销写回" : "允许本次写回"}
                   </button>
                 </div>
@@ -913,16 +927,18 @@ export function Voice({
     </Modal>
   );
 }
-export function slashItems(body: string, project: boolean) {
+export function slashItems(body: string, _project: boolean) {
   const query = slashQuery(body);
   if (query === null) return [];
   const tool = (value: string) => ({ label: toolLabels[value], value });
   return [
-    ...(project ? [tool("agent"), tool("browser")] : []),
+    tool("agent"),
+    tool("browser"),
     ...["search", "image", "compute"].map(tool),
     ...workflows.map((label, value) => ({ label, value })),
     ...["web", "auto", "code", "voice", "quotes"].map(tool),
     { label: "定时任务", value: "schedule" },
+    { label: "普通对话", value: "" },
   ]
     .filter(
       ({ label, value }) =>

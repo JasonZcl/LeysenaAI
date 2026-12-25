@@ -1,5 +1,4 @@
 import type { Draft, Job } from "./core.ts";
-import { detect } from "./intent.ts";
 function number(raw: string) {
   if (!raw) return 0;
   if (/^\d+$/.test(raw)) return Number(raw);
@@ -118,7 +117,7 @@ export function scheduleDraft(
     repeat,
     minutes,
     delivery: chat,
-    workflow: detect(prompt, d.workflow),
+    workflow: d.workflow ?? null,
     docs: JSON.stringify(d.files.map((f) => f.id).filter(Boolean)),
     tool: d.tool === "search" ? "search" : "",
     enabled: 1,

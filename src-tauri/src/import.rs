@@ -756,8 +756,8 @@ fn settings(db: &mut Connection, root: &Path, profiles: usize) -> Result<V> {
                 } else {
                     main.clone()
                 };
-                let locked = !(crate::stock::matches(text(item, "prompt"))
-                    || main.is_some() && service.is_some());
+                let quote_job = crate::stock::register_legacy(&tx, &k, text(item, "prompt"))?;
+                let locked = !(quote_job || main.is_some() && service.is_some());
                 tx.execute(
                     "INSERT OR REPLACE INTO job_context VALUES(?,?,?,?)",
                     params![

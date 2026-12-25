@@ -178,6 +178,39 @@ pub fn prepare(db: &Connection, project: &str, a: &V) -> Result<Config> {
     })
 }
 
+pub fn prepare_web(
+    db: &Connection,
+    chat: &str,
+    folder: &str,
+    profile: &str,
+    a: &V,
+) -> Result<Config> {
+    if a["codeMode"] != "web"
+        || !a["agentRoot"].is_null()
+        || !a["agentProject"].is_null()
+        || !a["paths"].is_null()
+        || !a["previousCodeId"].is_null()
+        || !a["previousRequest"].is_null()
+    {
+        return Err("网页任务只能使用独立的导出目录".into());
+    }
+    let current = pref(db, "approval")?;
+    let approval = current.as_str().unwrap_or("ask");
+    if text(a, "agentApproval") != approval {
+        return Err("操作权限已变化，请重新发送网页任务".into());
+    }
+    let root = crate::web_tasks::root(db, chat, folder, profile, true)?;
+    ensure_idle(db, &root)?;
+    Ok(Config {
+        project: folder.into(),
+        root,
+        mode: "web".into(),
+        approval: approval.into(),
+        command_task: false,
+        paths: vec![],
+    })
+}
+
 pub fn register(db: &Connection, mid: i64, config: &Config, task: &str) -> Result<()> {
     db.execute(
         "INSERT INTO agent_runs(mid,project,root,mode,approval) VALUES(?,?,?,?,?)",
@@ -199,6 +232,9 @@ pub fn register(db: &Connection, mid: i64, config: &Config, task: &str) -> Resul
 }
 
 fn bound(db: &Connection, mid: i64) -> Result<PathBuf> {
+    if let Some(root) = crate::web_tasks::bound(db, mid)? {
+        return Ok(root);
+    }
     let (root, current): (String, String) = db.query_row(
         "SELECT r.root,p.root FROM agent_runs r JOIN projects p ON p.id=r.project JOIN messages m ON m.id=r.mid JOIN chats c ON c.id=m.chat AND c.folder=r.project WHERE r.mid=?",
         [mid], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -473,16 +509,45 @@ pub fn handle(app: &AppHandle, ws: &Workspace, db: &Connection, a: &V) -> Result
     Ok(V::Null)
 }
 
+#[cfg(test)]
 pub fn history(db: &Connection, chat: &str, project: &str, latest: V) -> Result<Vec<V>> {
+    history_for(db, chat, project, latest, None)
+}
+
+pub fn history_for(
+    db: &Connection,
+    chat: &str,
+    project: &str,
+    latest: V,
+    web_root: Option<&Path>,
+) -> Result<Vec<V>> {
+    scoped_history(db, chat, project, latest, web_root, None)
+}
+
+pub(crate) fn scoped_history(
+    db: &Connection,
+    chat: &str,
+    project: &str,
+    latest: V,
+    web_root: Option<&Path>,
+    profile: Option<&str>,
+) -> Result<Vec<V>> {
     let rows = list(
         db,
         "SELECT m.user,m.body,m.files FROM messages m WHERE m.chat=?1 AND m.state='done'
         AND (NOT EXISTS(SELECT 1 FROM message_scope s WHERE s.mid=m.id) OR EXISTS(
-            SELECT 1 FROM agent_runs a JOIN projects p ON p.id=a.project AND p.root=a.root
+            SELECT 1 FROM agent_runs a LEFT JOIN projects p ON p.id=a.project AND p.root=a.root
             JOIN messages reply ON reply.id=a.mid AND reply.chat=m.chat AND reply.state='done'
-            WHERE a.project=?2 AND a.mid=m.id+m.user))
+            WHERE a.project=?2 AND a.mid=m.id+m.user AND
+            (?4 IS NULL OR EXISTS(SELECT 1 FROM extras x WHERE x.mid=a.mid AND x.profile=?4)) AND
+            ((?3 IS NULL AND p.id IS NOT NULL AND a.mode<>'web') OR (a.mode='web' AND a.root=?3))))
         ORDER BY m.id DESC LIMIT 24",
-        params![chat, project],
+        params![
+            chat,
+            project,
+            web_root.map(|p| p.to_string_lossy()),
+            profile
+        ],
     )?;
     let mut history = Vec::new();
     let mut left = 100_000usize;
@@ -518,7 +583,7 @@ struct Calls {
     member: bool,
 }
 
-fn accumulate(total: &mut Reply, next: &Reply, first: bool) {
+pub(crate) fn accumulate(total: &mut Reply, next: &Reply, first: bool) {
     for (total, next) in [
         (&mut total.input, next.input),
         (&mut total.output, next.output),
@@ -696,24 +761,23 @@ fn needs_approval(
     changes: &[Change],
     denied: bool,
 ) -> bool {
-    // Project filesystem and terminal permissions never grant permission to
-    // interact with external websites or share page content with a model.
-    // Every browser operation requires its own explicit user decision.
+    // Only the standalone web policy can authorize a passive browser step.
     if tool == "browser" {
         return true;
     }
     let command = tool == "run_command";
-    if !command && changes.is_empty() {
+    if !command && changes.is_empty() && tool != "artifacts" {
         return false;
     }
     // Neither relaxing preferences mid-task nor a previous auto-approval
     // may override the narrower of the two permissions.
     denied
-        || config.mode != "apply"
+        || !matches!(config.mode.as_str(), "apply" | "web")
         || [config.approval.as_str(), current.as_str().unwrap_or("ask")]
             .into_iter()
             .any(|policy| match policy {
                 "fullAccess" => false,
+                _ if config.mode == "web" => true,
                 _ if command => true,
                 "full" => false,
                 "assist" => {
@@ -966,7 +1030,23 @@ pub async fn run(
     let mut files = WorkspaceTools::new(&config.root)?;
     // Browser state belongs exclusively to this run. Dropping the task also
     // closes all its windows and invalidates cached page and element handles.
-    let mut browser = crate::browser::Browser::default();
+    let web = config.mode == "web";
+    // Verification follows actual exported pages, regardless of the language
+    // or file format words used in the question.
+    let mut awaiting_verification = false;
+    let mut check_reminded = false;
+    let targets: Vec<tauri::Url> = context
+        .last()
+        .into_iter()
+        .flat_map(|m| text(m, "body").split_whitespace())
+        .filter_map(|word| tauri::Url::parse(word).ok())
+        .filter(|url| matches!(url.scheme(), "https" | "http") && url.host().is_some())
+        .collect();
+    let mut browser = if web {
+        crate::browser::Browser::new(&config.root)
+    } else {
+        crate::browser::Browser::default()
+    };
     let mut calls = Calls::default();
     let mut invalid = 0;
     let mut seq = 0i64;
@@ -1021,7 +1101,23 @@ pub async fn run(
             };
             let (title, action) = match step {
                 Step::Finish(message) => {
-                    let missed_project = missed_project_access(&config.mode, seq, &message);
+                    if awaiting_verification && !denied && !check_reminded {
+                        check_reminded = true;
+                        context.push(json!({"user":false,"body":raw}));
+                        context.push(json!({"user":true,"body":"本轮已有网页文件，但尚未检查交付页面。请对实际导出的 HTML 文件或目录执行 artifacts verify，核对页数和浏览器加载结果再报告。若明确要求跳过检查或遇到具体阻碍，请 finish 如实说明，不要重复下载。"}));
+                        continue;
+                    }
+                    if web && seq == 0 && !targets.is_empty() {
+                        if !reminded {
+                            reminded = true;
+                            context.push(json!({"user":false,"body":raw}));
+                            context.push(json!({"user":true,"body":"本轮尚未调用任何工具。用户已提供网址，应用已开放独立浏览器和独立导出目录。按用户要求使用 browser open、snapshot 等操作，登录时发起 login 等待用户，切勿凭空报告已完成或无权限。"}));
+                            continue;
+                        }
+                        total.body = "模型没有提交浏览器操作。本轮未访问网页，也没有生成下载文件。".into();
+                        return Ok(());
+                    }
+                    let missed_project = !web && missed_project_access(&config.mode, seq, &message);
                     // Never encourage another attempt under a changed policy.
                     let missed_execution = missed_execution(&config, successful_reads_only, denied, &message)
                         && pref(&connect(&ws.path)?, "approval")? == config.approval;
@@ -1040,6 +1136,9 @@ pub async fn run(
                         return Ok(());
                     }
                     total.body = message;
+                    if awaiting_verification {
+                        total.body.push_str("\n\nLeysenaAI 未收到这些页面的验证结果。");
+                    }
                     return Ok(());
                 }
                 Step::Action { title, action } => (title, action),
@@ -1061,7 +1160,8 @@ pub async fn run(
             }
             let restricted = config.mode == "inspect" && (mutation || tool == "run_command")
                 || config.mode == "preview" && tool == "run_command";
-            let browser_allowed = matches!(config.mode.as_str(), "apply" | "browser");
+            let browser_allowed = matches!(config.mode.as_str(), "apply" | "browser" | "web");
+            let artifact_write = tool == "artifacts" && action["op"] != "verify";
             // Resolve browser targets before asking for approval. A plan has
             // no navigation, script execution or other external side effects.
             let plan: Result<Option<crate::browser::Plan>> = if tool == "browser" {
@@ -1070,6 +1170,10 @@ pub async fn run(
                 } else {
                     browser.plan(&action).map(Some)
                 }
+            } else if web && tool == "run_command" {
+                Err("网页任务不允许终端命令。使用 artifacts 处理下载文件。".into())
+            } else if !web && tool == "artifacts" {
+                Err("仅限独立网页任务处理导出文件。".into())
             } else if restricted {
                 Err(
                     "当前是只读/预览任务，不能执行写入或终端命令；请完成分析并说明待执行内容"
@@ -1118,16 +1222,21 @@ pub async fn run(
                         if *pause.borrow() || stop.is_cancelled() {
                             continue;
                         }
-                        if confirmed
-                            || !(mutation || matches!(tool, "run_command" | "browser"))
+                        let current = pref(&tx, "approval")?;
+                        let automatic = web && !denied && config.approval == "fullAccess"
+                            && current == "fullAccess"
+                            && browser_plan.as_ref().is_some_and(|plan| crate::web_tasks::routine(&targets,&plan.review));
+                        if confirmed || automatic
+                            || !(mutation || artifact_write || matches!(tool, "run_command" | "browser"))
                             || !needs_approval(
                                 &config,
-                                &pref(&tx, "approval")?,
+                                &current,
                                 tool,
                                 &changes,
                                 denied,
                             )
                         {
+                            confirmed |= automatic;
                             let marker = if mutation {
                                 json!({"applying":true})
                             } else {
@@ -1166,6 +1275,8 @@ pub async fn run(
                         return Err("浏览器操作尚未获得用户批准".into());
                     }
                     browser.execute(app, browser_plan, &stop).await
+                } else if tool == "artifacts" && web {
+                    crate::web_tasks::process(app,&config.root,&action,&stop).await
                 } else if mutation {
                     files.apply(&changes)?;
                     Ok(
@@ -1195,14 +1306,14 @@ pub async fn run(
             };
             let result: Result<V> = operation.await;
             successful_reads_only &= !mutation
-                && !matches!(tool, "run_command" | "browser")
+                && !matches!(tool, "run_command" | "browser" | "artifacts")
                 && result.is_ok();
             let output = match result {
                 Ok(value) => {
                     if value["denied"] != true {
                         let state = if value["cancelled"] == true {
                             "interrupted"
-                        } else if value["timed_out"] == true
+                        } else if value["timed_out"] == true || (tool=="artifacts" && value["ok"] == false)
                             || (tool == "run_command" && value["exit_code"] != 0)
                         {
                             "error"
@@ -1218,7 +1329,7 @@ pub async fn run(
                                 "ok": value["ok"], "activeTabId": value["activeTabId"],
                                 "count": value["tabs"].as_array().map_or(0, Vec::len)
                             })),
-                            ("browser", "snapshot") => Some(json!({
+                            ("browser", "snapshot" | "login") => Some(json!({
                                 "ok":value["ok"],
                                 "tabId":value["tabId"],
                                 "origin":value["origin"],
@@ -1252,6 +1363,17 @@ pub async fn run(
                     json!({"error":error})
                 }
             };
+            if web && output["denied"] != true {
+                let op = text(&action,"op");
+                if tool=="artifacts" && op=="verify" && output["error"].is_null() {
+                    awaiting_verification=false;
+                } else if output["error"].is_null() &&
+                    ((tool=="artifacts" && op=="extract" && output["pageCount"].as_u64().unwrap_or(0)>0)
+                     || (tool=="browser" && matches!(op,"download"|"save_html") &&
+                         matches!(text(&output,"path").to_ascii_lowercase().rsplit('.').next(), Some("html"|"htm")))) {
+                    awaiting_verification=true;
+                }
+            }
             if seq == 1 {
                 total.body = "项目操作记录：".into();
             }

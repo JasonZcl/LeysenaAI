@@ -1,5 +1,6 @@
 //! Each project run owns its isolated browser windows. Planning never opens a
 //! page or runs JavaScript. The executor must obtain approval for every Plan.
+mod export;
 use crate::{
     store::{self, text, Result},
     Workspace,
@@ -10,6 +11,7 @@ use serde_json::{json, Map, Value as V};
 use std::{
     collections::BTreeMap,
     net::Ipv4Addr,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -38,10 +40,7 @@ enum Scope {
 // This is a top-level navigation policy, not a network firewall. A public
 // website cannot navigate this window into the application's local origin.
 fn scope(url: &Url) -> Option<Scope> {
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.as_str().len() > 8192
-    {
+    if !url.username().is_empty() || url.password().is_some() || url.as_str().len() > 8192 {
         return None;
     }
     let host = url.host_str()?;
@@ -77,7 +76,9 @@ fn scope(url: &Url) -> Option<Scope> {
 fn checked_url(raw: &str) -> Result<Url> {
     if raw.is_empty()
         || raw.len() > 8192
-        || raw.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
     {
         return Err(BAD_URL.into());
     }
@@ -95,7 +96,7 @@ pub(crate) fn fields(object: &Map<String, V>) -> Result<&'static [&'static str]>
             checked_url(string("url"))?;
             Ok(&["op", "url"])
         }
-        "snapshot" | "back" | "forward" | "reload" | "tabs" => Ok(&["op"]),
+        "snapshot" | "login" | "save_html" | "back" | "forward" | "reload" | "tabs" => Ok(&["op"]),
         "close" if !object.contains_key("tabId") => Ok(&["op"]),
         "switch" | "close" => {
             tab_id(object)?;
@@ -107,12 +108,19 @@ pub(crate) fn fields(object: &Map<String, V>) -> Result<&'static [&'static str]>
             }
             Ok(&["op", "direction"])
         }
-        "click" | "fill" => {
-            if !object.get("id").and_then(V::as_u64).is_some_and(|id| (1..=5000).contains(&id)) {
+        "click" | "fill" | "download" => {
+            if !object
+                .get("id")
+                .and_then(V::as_u64)
+                .is_some_and(|id| (1..=5000).contains(&id))
+            {
                 return Err("请使用最近一次网页快照中的元素编号".into());
             }
             if string("op") == "fill" {
-                let value = object.get("text").and_then(V::as_str).ok_or("网页输入内容必须是文本")?;
+                let value = object
+                    .get("text")
+                    .and_then(V::as_str)
+                    .ok_or("网页输入内容必须是文本")?;
                 if value.encode_utf16().count() > 2000 || value.contains('\0') {
                     return Err("网页输入内容过长或包含无效字符".into());
                 }
@@ -185,6 +193,7 @@ struct Tab {
     scope: Scope,
     revision: Arc<AtomicU64>,
     snapshot: Option<Snapshot>,
+    downloads: export::Gate,
     // WebView2 must not reuse the main window's user data directory.
     #[cfg(windows)]
     _profile: tempfile::TempDir,
@@ -196,6 +205,8 @@ impl Tab {
         let navigation_scope = allowed.clone();
         let revision = Arc::new(AtomicU64::new(0));
         let navigation_revision = revision.clone();
+        let downloads = export::Gate::default();
+        let gate = downloads.clone();
         let label = format!("{PREFIX}{}", uuid::Uuid::new_v4().simple());
         let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
             .title(format!(
@@ -214,7 +225,7 @@ impl Tab {
             })
             .on_new_window(|_, _| NewWindowResponse::Deny)
             .on_permission_request(|_, _| PermissionResponse::Deny)
-            .on_download(|_, _| false);
+            .on_download(move |_, event| gate.event(event));
         #[cfg(windows)]
         let profile = tempfile::Builder::new()
             .prefix("leysena-browser-")
@@ -237,6 +248,7 @@ impl Tab {
             scope: allowed,
             revision,
             snapshot: None,
+            downloads,
             #[cfg(windows)]
             _profile: profile,
         })
@@ -275,6 +287,12 @@ struct Target {
     label: String,
     editable: bool,
     destination: String,
+    #[serde(default)]
+    download: bool,
+    // Retained solely to revalidate the link when the approved operation
+    // executes. Never return query strings or object URLs to the model.
+    #[serde(default, skip_serializing)]
+    href: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -332,6 +350,13 @@ impl Snapshot {
             previous = element.id;
         }
         page.elements.retain(|target| {
+            if !target.href.is_empty() {
+                return target.href.len() <= 8192
+                    && Url::parse(&target.href).is_ok_and(|url| {
+                        url.origin().ascii_serialization() == target.destination
+                            && export::valid_link(&stamp.url, &url)
+                    });
+            }
             target.destination.is_empty()
                 || checked_url(&target.destination).is_ok_and(|url| {
                     url.origin().ascii_serialization() == target.destination
@@ -346,14 +371,25 @@ impl Snapshot {
             "title":page.title, "text":page.text, "elements":page.elements,
             "truncated":page.truncated, "viewport":page.viewport,
         });
-        Ok((Self { stamp, page: page.page, targets: page.elements }, output))
+        Ok((
+            Self {
+                stamp,
+                page: page.page,
+                targets: page.elements,
+            },
+            output,
+        ))
     }
 
     fn target(&self, at: &Stamp, id: u64, fill: bool) -> Result<&Target> {
         if self.stamp != *at {
             return Err(STALE.into());
         }
-        let target = self.targets.iter().find(|t| u64::from(t.id) == id).ok_or(STALE)?;
+        let target = self
+            .targets
+            .iter()
+            .find(|t| u64::from(t.id) == id)
+            .ok_or(STALE)?;
         if fill && !target.editable {
             return Err("该网页元素不是可编辑的普通文本输入框".into());
         }
@@ -389,6 +425,7 @@ impl Plan {
 
 #[derive(Default)]
 pub(crate) struct Browser {
+    export_root: Option<PathBuf>,
     tabs: BTreeMap<u32, Tab>,
     active: Option<u32>,
     // Do not recycle IDs. Even identical URLs and navigation revisions cannot
@@ -397,6 +434,12 @@ pub(crate) struct Browser {
 }
 
 impl Browser {
+    pub(crate) fn new(root: &Path) -> Self {
+        let mut browser = Self::default();
+        browser.export_root = Some(root.to_owned());
+        browser
+    }
+
     fn next_id(&self) -> Result<u32> {
         if self.tabs.values().filter(|tab| tab.live()).count() >= TAB_LIMIT {
             return Err(format!(
@@ -419,6 +462,9 @@ impl Browser {
             return Err("浏览器操作包含不支持的字段".into());
         }
         let op = text(action, "op");
+        if matches!(op, "download" | "save_html") && self.export_root.is_none() {
+            return Err("本轮未启用网页导出，请发起网页导出任务后再保存文件".into());
+        }
         if op == "tabs" {
             return Ok(Plan {
                 review: json!({"tool":"browser","op":op}),
@@ -459,11 +505,21 @@ impl Browser {
         }
         let mut request = json!({"op":op, "url":stamp.url.as_str()});
         match op {
-            "click" | "fill" => {
+            "click" | "fill" | "download" => {
                 let snapshot = tab.snapshot.as_ref().ok_or(STALE)?;
                 let id = action["id"].as_u64().ok_or(STALE)?;
                 let target = snapshot.target(&stamp, id, op == "fill")?;
+                if op == "download"
+                    && (target.editable
+                        || !matches!(target.role.as_str(), "link" | "button" | "menuitem"))
+                {
+                    return Err("请选择网页快照中的下载链接或导出按钮".into());
+                }
+                if target.download && op != "download" {
+                    return Err("下载链接需要单独批准，请使用 download 操作".into());
+                }
                 request["target"] = json!(target);
+                request["href"] = json!(target.href);
                 request["page"] = json!(snapshot.page);
                 review["target"] = json!(target);
                 if op == "fill" {
@@ -475,7 +531,16 @@ impl Browser {
                 request["direction"] = action["direction"].clone();
                 review["direction"] = action["direction"].clone();
             }
-            "snapshot" | "back" | "forward" | "reload" => {}
+            "save_html" => {
+                let snapshot = tab
+                    .snapshot
+                    .as_ref()
+                    .filter(|s| s.stamp == stamp)
+                    .ok_or(STALE)?;
+                export::standalone(&stamp.url)?;
+                request["page"] = json!(snapshot.page);
+            }
+            "snapshot" | "login" | "back" | "forward" | "reload" => {}
             _ => return Err("无效的浏览器操作".into()),
         }
         Ok(Plan {
@@ -556,7 +621,11 @@ impl Browser {
                     json!({"ok":true,"requested":"switch","tabId":id,"origin":stamp.url.origin().ascii_serialization(),"needs_snapshot":needs_snapshot}),
                 )
             }
-            Work::Page { id, stamp, request } => {
+            Work::Page {
+                id,
+                mut stamp,
+                mut request,
+            } => {
                 if self.active != Some(id) {
                     return Err(STALE.into());
                 }
@@ -564,22 +633,61 @@ impl Browser {
                 // Element references are single-use, even on timeout. Only
                 // consume the references belonging to this exact window.
                 tab.snapshot = None;
-                if tab.stamp()? != stamp {
+                // The login approval waits for the user to finish in the
+                // original tab. Its URL can change during SSO. Bind the new
+                // read to the current page and never reuse pre-login targets.
+                let current = tab.stamp()?;
+                if request["op"] == "login" && current.window == stamp.window {
+                    stamp = current;
+                    request["url"] = json!(stamp.url.as_str());
+                } else if current != stamp {
                     return Err(STALE.into());
                 }
-                let value = evaluate(&tab.window, &request, stop).await?;
                 let op = text(&request, "op");
-                if op == "snapshot" {
+                let pending = if op == "download" {
+                    Some(
+                        tab.downloads
+                            .arm(stamp.url.clone(), text(&request, "href"))?,
+                    )
+                } else {
+                    None
+                };
+                let value = evaluate(&tab.window, &request, stop).await?;
+                if matches!(op, "snapshot" | "login") {
                     if tab.stamp()? != stamp {
                         return Err(STALE.into());
                     }
                     let (snapshot, mut output) = Snapshot::parse(stamp, value)?;
                     tab.snapshot = Some(snapshot);
                     output["tabId"] = json!(id);
+                    output["requested"] = json!(op);
                     return Ok(output);
                 }
                 if text(&value, "requested") != op {
                     return Err("浏览器没有确认本次操作，请重新读取网页核对结果".into());
+                }
+                if matches!(op, "download" | "save_html") {
+                    let root = self.export_root.as_deref().ok_or("本轮未启用网页导出")?;
+                    let (path, bytes) = if let Some(pending) = pending {
+                        pending
+                            .finish(
+                                root,
+                                stop,
+                                || tab.live(),
+                                || {
+                                    let _ = tab.window.destroy();
+                                },
+                            )
+                            .await?
+                    } else {
+                        if tab.stamp()? != stamp {
+                            return Err(STALE.into());
+                        }
+                        export::static_html(root, &value, stop)?
+                    };
+                    return Ok(
+                        json!({"ok":true,"requested":op,"tabId":id,"needs_snapshot":true,"path":path,"bytes":bytes}),
+                    );
                 }
                 Ok(json!({"ok":true,"requested":op,"tabId":id,"needs_snapshot":true}))
             }
@@ -607,24 +715,22 @@ pub(crate) fn close_all(app: &AppHandle) {
 
 // Only the bundled, fixed script is executable. All dynamic values are JSON
 // data constructed by the host, never raw snippets supplied by the model.
-async fn evaluate(
-    window: &WebviewWindow,
-    request: &V,
-    stop: &CancellationToken,
-) -> Result<V> {
+async fn evaluate(window: &WebviewWindow, request: &V, stop: &CancellationToken) -> Result<V> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sender = Mutex::new(Some(tx));
     let script = format!("({})({request})", include_str!("browser-page.js"));
     if stop.is_cancelled() {
         return Err("已停止项目任务".into());
     }
-    window.eval_with_callback(script, move |raw| {
-        if let Ok(mut sender) = sender.lock() {
-            if let Some(tx) = sender.take() {
-                let _ = tx.send(raw);
+    window
+        .eval_with_callback(script, move |raw| {
+            if let Ok(mut sender) = sender.lock() {
+                if let Some(tx) = sender.take() {
+                    let _ = tx.send(raw);
+                }
             }
-        }
-    }).map_err(|_| "网页操作启动失败")?;
+        })
+        .map_err(|_| "网页操作启动失败")?;
     let raw = tokio::select! {
         biased;
         _ = stop.cancelled() => return Err("已停止项目任务".into()),
@@ -633,7 +739,13 @@ async fn evaluate(
                 .map_err(|_| CLOSED)?
         }
     };
-    if raw.len() > 256 * 1024 {
+    let limit = match text(request, "op") {
+        "save_html" => 4 * 1024 * 1024,
+        // Up to 80 link destinations of 8 KiB are retained only on this host.
+        "snapshot" | "login" => 1024 * 1024,
+        _ => 256 * 1024,
+    };
+    if raw.len() > limit {
         return Err("网页返回内容过大".into());
     }
     let value: V = serde_json::from_str(&raw).map_err(|_| "网页暂时无法读取")?;
@@ -643,8 +755,14 @@ async fn evaluate(
             "page_loading" => "网页正在加载，请稍后重新读取",
             "invalid_input" | "unsupported_input" => "该输入框不支持自动填写，请手动操作",
             "input_too_long" => "输入内容超过网页允许的长度",
+            "not_standalone" => {
+                "请先打开独立的设计预览页，编辑器、登录表单或嵌入式画布无法直接另存为 HTML"
+            }
+            "login_pending" => "当前页面仍在等待登录，请在独立浏览器中完成登录后继续",
+            "too_large" => "预览页面结构超出静态导出范围，请使用网站的原生下载功能",
             _ => "无法完成网页操作，请核对当前页面",
-        }.into());
+        }
+        .into());
     }
     Ok(value)
 }
@@ -675,16 +793,33 @@ mod tests {
 
     #[test]
     fn navigation_separates_web_local_preview_and_workspace() {
-        for url in ["https://example.org", "https://stitch.withgoogle.com/projects/1", "http://localhost:5173", "http://127.0.0.1:8080"] {
+        for url in [
+            "https://example.org",
+            "https://stitch.withgoogle.com/projects/1",
+            "http://localhost:5173",
+            "http://127.0.0.1:8080",
+        ] {
             assert!(checked_url(url).is_ok(), "{url}");
         }
         for url in [
-            "file:///C:/private", "javascript:alert(1)", "data:text/html,test",
-            "tauri://localhost", "https://tauri.localhost", "http://ipc.localhost",
-            "http://localhost:1420", "http://127.0.0.1:1420", "https://localhost",
-            "https://example.org:8443", "https://user@example.org", "https://example.org@localhost:5173",
-            "http://example.org", "https://192.168.1.1", "https://169.254.169.254",
-            "https://[::1]", "https://server.internal", "https://example.org\n",
+            "file:///C:/private",
+            "javascript:alert(1)",
+            "data:text/html,test",
+            "tauri://localhost",
+            "https://tauri.localhost",
+            "http://ipc.localhost",
+            "http://localhost:1420",
+            "http://127.0.0.1:1420",
+            "https://localhost",
+            "https://example.org:8443",
+            "https://user@example.org",
+            "https://example.org@localhost:5173",
+            "http://example.org",
+            "https://192.168.1.1",
+            "https://169.254.169.254",
+            "https://[::1]",
+            "https://server.internal",
+            "https://example.org\n",
         ] {
             assert!(checked_url(url).is_err(), "{url}");
         }
@@ -709,7 +844,9 @@ mod tests {
         ] {
             assert!(browser.plan(&action).is_err());
         }
-        let plan = browser.plan(&json!({"tool":"browser","op":"open","url":"https://example.org/?q=private"})).unwrap();
+        let plan = browser
+            .plan(&json!({"tool":"browser","op":"open","url":"https://example.org/?q=private"}))
+            .unwrap();
         assert!(plan.review.to_string().contains("private"));
         assert!(!plan.receipt().to_string().contains("private"));
     }
@@ -776,6 +913,33 @@ mod tests {
         );
         browser.issued = u32::MAX;
         assert!(browser.plan(&open).is_err());
+    }
+
+    #[test]
+    fn exports_require_an_explicit_root_and_a_recent_target_without_leaking_query_strings() {
+        let browser = Browser::default();
+        for action in [
+            json!({"tool":"browser","op":"download","id":1}),
+            json!({"tool":"browser","op":"save_html"}),
+        ] {
+            assert!(browser.plan(&action).err().unwrap().contains("未启用"));
+        }
+        for action in [
+            json!({"tool":"browser","op":"download","id":0}),
+            json!({"tool":"browser","op":"download","id":1,"url":"https://example.org"}),
+            json!({"tool":"browser","op":"save_html","path":"../escape.html"}),
+            json!({"tool":"browser","op":"login","text":"secret"}),
+        ] {
+            assert!(Browser::new(Path::new("root")).plan(&action).is_err());
+        }
+        let mut data = fixture();
+        let href = "https://example.org/export?key=secret";
+        data["elements"][0] = json!({"id":1,"role":"link","label":"下载","editable":false,
+            "destination":"https://example.org","href":href,"download":true});
+        let (snapshot, output) = Snapshot::parse(stamp(), data).unwrap();
+        assert_eq!(snapshot.target(&stamp(), 1, false).unwrap().href, href);
+        assert_eq!(output["elements"][0]["download"], true);
+        assert!(!output.to_string().contains("secret"));
     }
 
     #[test]

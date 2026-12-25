@@ -4,6 +4,7 @@ mod acp;
 mod agent;
 mod agent_protocol;
 mod appearance;
+mod auto_project;
 mod browser;
 mod browser_pane;
 mod capabilities;
@@ -22,6 +23,7 @@ mod media;
 mod model;
 mod network;
 mod openrouter;
+mod project_decision;
 mod runner;
 mod signin;
 mod snippets;
@@ -30,6 +32,9 @@ mod store;
 mod summary_git;
 mod task_center;
 mod usage_status;
+mod web_artifacts;
+mod web_tasks;
+mod web_verify;
 mod website;
 mod workspace_tools;
 #[cfg(target_os = "macos")]
@@ -212,6 +217,7 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
             "summaryActivity"=>chat_summary::activity(&db,text(&a,"id")),
             "summaryChatDiff"=>chat_summary::file_diff(&db,text(&a,"id"),text(&a,"path")),
             "agentStatus"|"agentApprove"|"agentUndo"|"agentUndoAll"=>agent::handle(&app,&ws,&db,&a),
+            "webTaskFolder"|"saveWebFile"=>web_tasks::deliver(&app,&db,&a),
             "bind"|"scan"|"source"|"discardReview"=>code::handle(&app,&db,&ws.reviews,&a),
             "applyFile"|"undoFile"=>{
                 let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;

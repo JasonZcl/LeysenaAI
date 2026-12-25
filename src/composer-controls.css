@@ -157,6 +157,22 @@
   width: 14px;
   height: 14px;
 }
+.projectDestination {
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--muted);
+}
+.projectDestination select {
+  width: auto;
+  max-width: 48%;
+  padding: 4px 8px;
+  font-size: inherit;
+}
+.projectDestination .choice span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .composer .projectAudience {
   min-width: 0;
   margin-left: auto;

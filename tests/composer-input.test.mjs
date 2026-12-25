@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  previousPrompt,
+  PromptHistory,
   promptKey,
   readAttachments,
   slashQuery,
@@ -39,6 +39,7 @@ test("slash selection wraps and takes precedence over send and recall", () => {
   assert.equal(promptKey({ key: "Tab" }, 0, 0), undefined);
   assert.equal(promptKey({ key: "Enter" }, 0, 0), "send");
   assert.equal(promptKey({ key: "ArrowUp" }, 0, 0), "recall");
+  assert.equal(promptKey({ key: "ArrowDown" }, 0, 0), "newer");
 });
 
 test("IME, Shift+Enter and modified navigation stay native", () => {
@@ -59,24 +60,122 @@ test("IME, Shift+Enter and modified navigation stay native", () => {
   }
 });
 
-test("recall only restores the latest user text into an empty composer", () => {
-  const rows = [
-    { user: 1, body: "更早" },
-    { user: 1, body: "正文\n下一行", files: [doc], images: [image] },
-    { user: 1, body: "  " },
-    { user: 0, body: "回复" },
-  ];
-  assert.equal(previousPrompt(rows, draft, 0), "正文\n下一行");
-  assert.equal(previousPrompt(rows.slice(2), draft, 0), undefined);
-  assert.equal(previousPrompt([], draft, 0), undefined);
-  assert.equal(previousPrompt(rows, draft, 1), undefined);
-  for (const partial of [
-    { body: " " },
-    { images: [image] },
-    { files: [doc] },
-  ]) {
-    assert.equal(previousPrompt(rows, { ...draft, ...partial }, 0), undefined);
+const rows = [
+  { id: 1, user: 1, body: "更早" },
+  { id: 2, user: 1, body: "正文\n下一行", files: [doc], images: [image] },
+  { id: 3, user: 1, body: "  " },
+  { id: 4, user: 0, body: "回复" },
+];
+const caret = (value, start = 0, end = start) => ({
+  value,
+  selectionStart: start,
+  selectionEnd: end,
+});
+
+test("Up and Down browse only user text, preserving the original unsent draft", async () => {
+  const history = new PromptHistory();
+  const original = { ...draft, body: "草稿\n还没发", tool: "code", paths: ["a"] };
+  const latest = await history.move("recall", original, rows, false);
+  assert.deepEqual(latest, { ...original, body: "正文\n下一行" });
+  assert.ok(
+    history.canMove("recall", latest, caret(latest.body, latest.body.length)),
+  );
+  const earliest = await history.move("recall", latest, rows, false);
+  assert.equal(earliest.body, "更早");
+  assert.equal(await history.move("recall", earliest, rows, false), undefined);
+  const again = await history.move("newer", earliest, rows, false);
+  assert.deepEqual(again, latest);
+  assert.equal(await history.move("newer", again, rows, false), original);
+  assert.equal(await history.move("newer", original, rows, false), undefined);
+  assert.equal(
+    await history.move("recall", draft, rows.slice(2), false),
+    undefined,
+  );
+  assert.equal(await history.move("recall", draft, [], false), undefined);
+});
+
+test("history leaves selections, caret navigation and attachments alone", () => {
+  const history = new PromptHistory();
+  const body = "正文\n下一行";
+  assert.ok(history.canMove("recall", draft, caret("")));
+  assert.ok(!history.canMove("newer", draft, caret("")));
+  for (const selection of [
+    caret(body, 0, 2),
+    caret(body, 2),
+    caret(body, body.length),
+  ])
+    assert.ok(!history.canMove("recall", { ...draft, body }, selection));
+  for (const partial of [{ images: [image] }, { files: [doc] }])
+    assert.ok(!history.canMove("recall", { ...draft, ...partial }, caret("")));
+});
+
+test("switching chats preserves the draft, while editing commits a recalled question", async () => {
+  const history = new PromptHistory();
+  const original = { ...draft, body: "未发送" };
+  let latest = await history.move("recall", original, rows, false);
+  assert.equal(history.leave(latest), original);
+  assert.equal(await history.move("newer", draft, rows, false), undefined);
+  latest = await history.move("recall", original, rows, false);
+  const edited = { ...latest, body: "已编辑" };
+  history.sync(edited);
+  assert.equal(history.leave(edited), edited);
+});
+
+test("history loads older pages on demand, skipping pages without questions", async () => {
+  const history = new PromptHistory();
+  const calls = [];
+  const visible = [{ id: 45, user: 1, body: "最近" }];
+  const older = async (before) => {
+    calls.push(before);
+    if (before === 45)
+      return Array.from({ length: 40 }, (_, i) => ({
+        id: i + 5, user: 0, body: "回复", hasOlder: i === 0,
+      }));
+    return rows;
+  };
+  let current = draft;
+  for (const expected of ["最近", "正文\n下一行", "更早"]) {
+    current = await history.move("recall", current, visible, true, older);
+    assert.equal(current.body, expected);
   }
+  assert.equal(
+    await history.move("recall", current, visible, true, older),
+    undefined,
+  );
+  assert.deepEqual(calls, [45, 5]);
+  assert.equal(visible.length, 1);
+});
+
+test("late history pages cannot overwrite a draft, another chat or a newer selection", async () => {
+  for (const action of ["edit", "switch", "cancel", "newer"]) {
+    const history = new PromptHistory();
+    const pending = Promise.withResolvers();
+    const visible = [{ id: 5, user: 1, body: "最近" }];
+    const latest = await history.move("recall", draft, visible, true);
+    const request = history.move(
+      "recall", latest, visible, true, () => pending.promise,
+    );
+    assert.equal(await history.move("recall", latest, visible, true), undefined);
+    if (action === "edit") history.sync({ ...latest, body: "编辑中" });
+    if (action === "switch") history.leave(latest);
+    if (action === "cancel") history.cancelLoad();
+    if (action === "newer")
+      assert.equal(await history.move("newer", latest, visible, true), draft);
+    pending.resolve(rows);
+    assert.equal(await request, undefined);
+  }
+});
+
+test("reading older history can be retried and ignores obsolete errors", async () => {
+  const history = new PromptHistory();
+  const visible = [{ id: 5, user: 1, body: "最近" }];
+  const selected = await history.move("recall", draft, visible, true);
+  const older = () => Promise.reject(new Error("offline"));
+  const load = () => history.move("recall", selected, visible, true, older);
+  await assert.rejects(load(), /offline/);
+  const pending = load();
+  history.leave(selected);
+  assert.equal(await pending, undefined);
 });
 
 test("a visit change discards the pending batch and skips remaining files", async () => {

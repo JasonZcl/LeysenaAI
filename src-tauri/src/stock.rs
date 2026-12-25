@@ -1,13 +1,81 @@
 //! Local, read-only quote task compatible with the original scheduled prompts.
-use crate::store::Result;
+use crate::store::{err, Result};
 use chrono::{Datelike, FixedOffset, NaiveDateTime, Timelike, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::{collections::HashMap, time::Duration};
 const ROOT: &str = "https://qt.gtimg.cn/q=";
-pub fn matches(prompt: &str) -> bool {
+// Only called at migration/import boundaries, never to route a live request.
+fn legacy_prompt(prompt: &str) -> bool {
     prompt.to_ascii_lowercase().contains(ROOT)
         && ["交易日", "行情", "播报"]
             .iter()
             .all(|w| prompt.contains(w))
+        && symbols(prompt).is_ok()
+}
+
+pub fn migrate_legacy(db: &Connection) -> Result<()> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_quote_jobs')",
+        [], |row| row.get(0),
+    ).map_err(err)?;
+    if exists {
+        return Ok(());
+    }
+    // Table creation and classification are one transaction. Its existence is
+    // the one-time migration marker; future ordinary jobs are never classified.
+    let tx = db.unchecked_transaction().map_err(err)?;
+    tx.execute_batch("CREATE TABLE legacy_quote_jobs(
+      job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+      prompt TEXT NOT NULL
+    );
+    CREATE TRIGGER clear_legacy_quote_type AFTER UPDATE OF prompt ON jobs
+    WHEN OLD.prompt IS NOT NEW.prompt
+    BEGIN DELETE FROM legacy_quote_jobs WHERE job=NEW.id; END;")
+        .map_err(err)?;
+    {
+        let mut statement = tx
+            .prepare("SELECT id,prompt FROM jobs WHERE id IS NOT NULL AND prompt IS NOT NULL")
+            .map_err(err)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(err)?;
+        for row in rows {
+            let (job, prompt) = row.map_err(err)?;
+            register_legacy(&tx, &job, &prompt)?;
+        }
+    }
+    tx.commit().map_err(err)
+}
+
+// A legacy workspace import is an explicit compatibility boundary. Ordinary
+// plan creation and edits must never call this function.
+pub fn register_legacy(db: &Connection, job: &str, prompt: &str) -> Result<bool> {
+    if !legacy_prompt(prompt) {
+        return Ok(false);
+    }
+    db.execute(
+        "INSERT OR IGNORE INTO legacy_quote_jobs(job,prompt) VALUES(?,?)",
+        params![job, prompt],
+    )
+    .map_err(err)?;
+    is_job(db, job)
+}
+
+pub fn is_job(db: &Connection, job: &str) -> Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM legacy_quote_jobs q JOIN jobs j ON j.id=q.job AND j.prompt=q.prompt WHERE q.job=?)",
+        [job], |row| row.get(0),
+    ).map_err(err)
+}
+
+pub fn is_run(db: &Connection, run: i64, body: &str) -> Result<bool> {
+    let prompt: Option<String> = db.query_row(
+        "SELECT q.prompt FROM runs r JOIN legacy_quote_jobs q ON q.job=r.job JOIN jobs j ON j.id=q.job AND j.prompt=q.prompt WHERE r.id=? AND r.mid IS NULL",
+        [run], |row| row.get(0),
+    ).optional().map_err(err)?;
+    Ok(prompt.is_some_and(|prompt| prompt.trim() == body.trim()))
 }
 fn symbols(prompt: &str) -> Result<Vec<String>> {
     let lowercase = prompt.to_ascii_lowercase();
@@ -149,6 +217,127 @@ pub async fn run(client: &reqwest::Client, prompt: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LEGACY: &str = "交易日行情播报 https://qt.gtimg.cn/q=sh600000,sz000001";
+
+    fn quote_store() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE jobs(id TEXT PRIMARY KEY,prompt TEXT);
+             CREATE TABLE runs(id INTEGER PRIMARY KEY,job TEXT,mid INTEGER);",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn quote_migration_marks_existing_valid_plans_only_once() {
+        let db = quote_store();
+        db.execute("INSERT INTO jobs VALUES('legacy',?)", [LEGACY])
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO jobs VALUES('ordinary','说明行情功能'),('missing',NULL);
+             INSERT INTO jobs VALUES('invalid','交易日行情播报 https://qt.gtimg.cn/q=not-a-symbol');",
+        )
+        .unwrap();
+        migrate_legacy(&db).unwrap();
+        assert!(is_job(&db, "legacy").unwrap());
+        assert!(!is_job(&db, "ordinary").unwrap());
+        assert!(!is_job(&db, "invalid").unwrap());
+        assert!(!is_job(&db, "missing").unwrap());
+        db.execute("INSERT INTO jobs VALUES('new',?)", [LEGACY])
+            .unwrap();
+        migrate_legacy(&db).unwrap();
+        assert!(!is_job(&db, "new").unwrap());
+        assert!(is_job(&db, "legacy").unwrap());
+    }
+
+    #[test]
+    fn fresh_workspace_never_classifies_new_plan_text_as_quotes() {
+        let db = quote_store();
+        migrate_legacy(&db).unwrap();
+        db.execute("INSERT INTO jobs VALUES('new',?)", [LEGACY])
+            .unwrap();
+        db.execute_batch("INSERT INTO runs VALUES(1,'new',NULL)")
+            .unwrap();
+        assert!(!is_job(&db, "new").unwrap());
+        assert!(!is_run(&db, 1, LEGACY).unwrap());
+        // Importing an actual legacy workspace is a separate, explicit boundary.
+        assert!(register_legacy(&db, "new", LEGACY).unwrap());
+        assert!(is_run(&db, 1, LEGACY).unwrap());
+    }
+
+    #[test]
+    fn quote_run_requires_matching_persisted_plan_and_unclaimed_run() {
+        let db = quote_store();
+        db.execute("INSERT INTO jobs VALUES('legacy',?)", [LEGACY])
+            .unwrap();
+        migrate_legacy(&db).unwrap();
+        db.execute("INSERT INTO jobs VALUES('ordinary',?)", [LEGACY])
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO runs VALUES(1,'legacy',NULL),(2,'ordinary',NULL),(3,'legacy',10);",
+        )
+        .unwrap();
+        assert!(is_run(&db, 1, &format!("\n{LEGACY}\n")).unwrap());
+        assert!(!is_run(&db, 1, "请解释旧行情模板").unwrap());
+        assert!(!is_run(&db, 2, LEGACY).unwrap());
+        assert!(!is_run(&db, 3, LEGACY).unwrap());
+        assert!(!is_run(&db, 999, LEGACY).unwrap());
+    }
+
+    #[test]
+    fn editing_quote_prompt_revokes_type_even_if_text_is_restored() {
+        let db = quote_store();
+        db.execute("INSERT INTO jobs VALUES('legacy',?)", [LEGACY])
+            .unwrap();
+        migrate_legacy(&db).unwrap();
+        db.execute("UPDATE jobs SET prompt=? WHERE id='legacy'", [LEGACY])
+            .unwrap();
+        assert!(is_job(&db, "legacy").unwrap());
+        db.execute_batch("UPDATE jobs SET prompt='只讨论此模板' WHERE id='legacy'")
+            .unwrap();
+        assert!(!is_job(&db, "legacy").unwrap());
+        db.execute("UPDATE jobs SET prompt=? WHERE id='legacy'", [LEGACY])
+            .unwrap();
+        migrate_legacy(&db).unwrap();
+        assert!(!is_job(&db, "legacy").unwrap());
+    }
+
+    #[test]
+    fn legacy_import_rejects_invalid_quotes_and_deletion_clears_type() {
+        let db = quote_store();
+        migrate_legacy(&db).unwrap();
+        let invalid = "交易日行情播报 https://qt.gtimg.cn/q=sh600000,bad";
+        db.execute("INSERT INTO jobs VALUES('invalid',?)", [invalid])
+            .unwrap();
+        assert!(!register_legacy(&db, "invalid", invalid).unwrap());
+        db.execute("INSERT INTO jobs VALUES('legacy',?)", [LEGACY])
+            .unwrap();
+        assert!(register_legacy(&db, "legacy", LEGACY).unwrap());
+        db.execute_batch("DELETE FROM jobs WHERE id='legacy'").unwrap();
+        db.execute("INSERT INTO jobs VALUES('legacy',?)", [LEGACY])
+            .unwrap();
+        assert!(!is_job(&db, "legacy").unwrap());
+    }
+
+    #[test]
+    fn overview_exposes_only_explicit_quote_job_markers() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::store::setup(&db).unwrap();
+        db.execute("INSERT INTO jobs(id,prompt) VALUES('legacy',?),('ordinary',?)", params![LEGACY, LEGACY])
+            .unwrap();
+        assert!(register_legacy(&db, "legacy", LEGACY).unwrap());
+        let overview = crate::store::query(&mut db, &serde_json::json!({"op":"overview"})).unwrap();
+        let jobs = overview["jobs"].as_array().unwrap();
+        assert_eq!(jobs.iter().find(|job| job["id"] == "legacy").unwrap()["quoteJob"], 1);
+        assert_eq!(jobs.iter().find(|job| job["id"] == "ordinary").unwrap()["quoteJob"], 0);
+        db.execute_batch("UPDATE jobs SET prompt='改为普通模型任务' WHERE id='legacy'").unwrap();
+        let overview = crate::store::query(&mut db, &serde_json::json!({"op":"overview"})).unwrap();
+        assert!(overview["jobs"].as_array().unwrap().iter().all(|job| job["quoteJob"] == 0));
+    }
+
     #[test]
     fn legacy_calendar_and_quotes() {
         let t = NaiveDateTime::parse_from_str("20261222103010", "%Y%m%d%H%M%S").unwrap();

@@ -81,6 +81,7 @@ export type Job = {
   originChat?: string;
   project?: string;
   locked?: number;
+  quoteJob?: number;
   fixedModel?: string;
   service?: string;
   service_model?: string;
@@ -105,6 +106,8 @@ export type Doc = {
 export type Attachment = { id?: string; name: string; text: string };
 export type Picture = { name: string; mediaType: string; data: string };
 export type Msg = {
+  fileMode?: "inspect" | "preview" | "apply";
+  hasOlder?: boolean;
   projectMode?: string;
   resumeKind?: "chat" | "inspection" | "project";
   reviewId?: string;

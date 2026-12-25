@@ -68,6 +68,7 @@ pub fn setup(db: &Connection) -> Result<()> {
  UPDATE messages SET state='stopped',notice='上次运行被中断' WHERE state='running';
  ").map_err(err)?;
     db.execute_batch(include_str!("upgrade.sql")).map_err(err)?;
+    crate::stock::migrate_legacy(db)?;
     crate::snippets::upgrade(db)?;
     sync_artifact_folders(db)
 }
@@ -133,7 +134,7 @@ fn resume(db: &Connection, key: &str) -> Result<usize> {
     if job.is_null() || job["locked"] == 1 {
         return Err("请先编辑计划并确认模型和服务".into());
     }
-    if !crate::stock::matches(text(job, "prompt"))
+    if !crate::stock::is_job(db, key)?
         && !db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM profiles p JOIN profiles s ON s.id=?2 WHERE p.id=?1)",
@@ -393,7 +394,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
   "overview"=>return Ok(json!({
    "profiles":list(db,"SELECT p.*,EXISTS(SELECT 1 FROM prefs b,json_each(b.value) a WHERE b.name='billing' AND a.key=p.id AND json_extract(a.value,'$.mode')='member') AS member,json_extract(o.options,'$.access') access,json_extract(o.options,'$.family') family,json_extract(o.options,'$.requestStreamUsage') requestStreamUsage,json_extract(o.options,'$.envKey') envKey,json_extract(o.options,'$.serviceTier') serviceTier,json_extract(o.options,'$.reasoningEffort') reasoningEffort FROM profiles p LEFT JOIN profile_options o ON o.profile=p.id ORDER BY p.rowid",[])?,
    "folders":list(db,"SELECT f.*,p.root,p.docs,p.recent FROM folders f LEFT JOIN projects p ON p.id=f.id ORDER BY f.name",[])?,
-   "jobs":list(db,"SELECT j.*,p.minutes,p.delivery,p.docs,p.tool,x.project,x.locked,b.model fixedModel,b.service,b.service_model FROM jobs j LEFT JOIN plans p ON p.id=j.id LEFT JOIN job_context x ON x.job=j.id LEFT JOIN bindings b ON b.job=j.id ORDER BY at",[])?,
+   "jobs":list(db,"SELECT j.*,p.minutes,p.delivery,p.docs,p.tool,x.project,x.locked,b.model fixedModel,b.service,b.service_model,EXISTS(SELECT 1 FROM legacy_quote_jobs q WHERE q.job=j.id AND q.prompt=j.prompt) quoteJob FROM jobs j LEFT JOIN plans p ON p.id=j.id LEFT JOIN job_context x ON x.job=j.id LEFT JOIN bindings b ON b.job=j.id ORDER BY at",[])?,
   })),
   "chats"=>{
    let cols=format!("SELECT {CHAT_FIELDS},f.name AS folderName FROM chats c LEFT JOIN chat_options o ON o.chat=c.id LEFT JOIN folders f ON f.id=c.folder");
@@ -408,11 +409,13 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
   "chat"=>return list(db,&format!("SELECT {CHAT_FIELDS} FROM chats c LEFT JOIN chat_options o ON o.chat=c.id WHERE c.id=?"),[key]),
   "messages"=>{
    let before=a["before"].as_i64().unwrap_or(i64::MAX);
-   return list(db,"SELECT * FROM (SELECT id,user,body,created,model,state,notice,workflow,coalesce((SELECT m.favorite FROM message_scope s JOIN messages m ON m.id=s.source WHERE s.mid=messages.id AND s.kind='delivery'),favorite) favorite,input,output,elapsed,
+   // One extra visible row distinguishes a full final page without another query.
+   let mut page=list(db,"SELECT * FROM (SELECT id,user,body,created,model,state,notice,workflow,coalesce((SELECT m.favorite FROM message_scope s JOIN messages m ON m.id=s.source WHERE s.mid=messages.id AND s.kind='delivery'),favorite) favorite,input,output,elapsed,
     (SELECT source FROM message_scope WHERE mid=messages.id AND kind='delivery') source,
     (SELECT receipt FROM code_reviews WHERE mid=messages.id) reviewId,
     (SELECT a.mode FROM agent_runs a JOIN chats c ON c.id=messages.chat AND c.folder=a.project
-       JOIN projects p ON p.id=c.folder AND p.root=a.root AND p.root<>'' WHERE a.mid=messages.id) projectMode,
+       LEFT JOIN projects p ON p.id=c.folder AND p.root=a.root AND p.root<>'' WHERE a.mid=messages.id AND
+       (p.root IS NOT NULL OR (a.mode='web' AND EXISTS(SELECT 1 FROM extras e WHERE e.mid=a.mid AND e.profile=c.profile)))) projectMode,
     (SELECT CASE
        WHEN x.tool='' AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=x.mid)
           AND NOT EXISTS(SELECT 1 FROM chat_only WHERE mid=x.mid) THEN 'chat'
@@ -425,7 +428,13 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
       JOIN projects p ON p.id=c.folder AND p.root<>'' LEFT JOIN agent_runs a ON a.mid=x.mid
       LEFT JOIN agent_tasks t ON t.mid=x.mid WHERE x.mid=messages.id AND messages.user=0) resumeKind,
     (SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)) AS filenames, json_array_length(images) AS pictures,(SELECT tool FROM extras WHERE mid=messages.id) tool
-    FROM messages WHERE chat=? AND id<? AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=messages.id) ORDER BY id DESC LIMIT 40) ORDER BY id",params![key,before])
+    FROM messages WHERE chat=? AND id<? AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=messages.id) ORDER BY id DESC LIMIT 41) ORDER BY id",params![key,before])?;
+   if let V::Array(rows)=&mut page {
+    let more=rows.len()>40;
+    if more { rows.remove(0); }
+    if let Some(first)=rows.first_mut() { first["hasOlder"]=more.into(); }
+   }
+   return Ok(page)
   }
   "codeContext"=>return list(db,"SELECT x.mode,x.paths,coalesce(t.task,u.body) body,(a.mid IS NOT NULL) agent
     FROM code_context x JOIN messages m ON m.id=x.mid
@@ -440,7 +449,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
   "versions" if mid< -1=>return list(db,"SELECT revision,body,created FROM snippet_versions WHERE snippet=-?1-1 ORDER BY revision DESC",[mid]),
   "versions"=>return list(db,"SELECT revision,body,created FROM edits WHERE message=? ORDER BY revision DESC",[mid]),
   "result" if mid< -1=>return list(db,"SELECT -s.id-1 AS id,m.chat,m.model,s.body,m.state,s.favorite,coalesce(nullif(s.title,''),s.filename) title,'snippet' tool,s.category,s.filename FROM snippets s JOIN messages m ON m.id=s.mid WHERE s.id=-?1-1",[mid]),
-  "result"=>return list(db,"SELECT m.id,chat,model,workflow,body,state,favorite,(SELECT receipt FROM code_reviews WHERE mid=m.id) reviewId,x.title,x.tool,x.category,(SELECT name FROM archive WHERE mid=m.id) original FROM messages m LEFT JOIN extras x ON x.mid=m.id WHERE m.id=?",[mid]),
+  "result"=>return list(db,"SELECT m.id,chat,model,workflow,body,state,favorite,(SELECT receipt FROM code_reviews WHERE mid=m.id) reviewId,(SELECT mode FROM code_context WHERE mid=m.id) fileMode,x.title,x.tool,x.category,(SELECT name FROM archive WHERE mid=m.id) original FROM messages m LEFT JOIN extras x ON x.mid=m.id WHERE m.id=?",[mid]),
   "tasks"=>return list(db,include_str!("tasks.sql"),params![term,key,offset,text(a,"kind"),a["paused"].to_string(),text(a,"category"),text(a,"project"),a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX),text(a,"model"),text(a,"chat")]),
   "library" | "libraryFeed" | "artifacts"=>{
    let documents="SELECT id,name,created,length(body) AS length,substr(body,1,90) AS preview FROM library WHERE ?1='' OR instr(lower(name),lower(?1)) OR instr(lower(body),lower(?1))";
@@ -639,6 +648,34 @@ pub fn save_pref(db: &Connection, key: &str, value: &V) -> Result<()> {
     )
     .map_err(err)?;
     Ok(())
+}
+
+#[test]
+fn message_pages_mark_the_oldest_visible_row_without_an_empty_last_page() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO chats(id) VALUES ('a'),('b');
+         INSERT INTO messages(id,chat,user) VALUES (1,'b',1);
+         WITH RECURSIVE seq(i) AS (VALUES (2) UNION ALL SELECT i+1 FROM seq WHERE i<81)
+         INSERT INTO messages(id,chat,user) SELECT i,'a',i%2 FROM seq;",
+    )
+    .unwrap();
+    let mut page =
+        |before| query(&mut db, &json!({"op":"messages","id":"a","before":before})).unwrap();
+    for (before, start, more) in [
+        (82, 42, true),
+        (43, 3, true),
+        (42, 2, false),
+        (41, 2, false),
+    ] {
+        let rows = page(before);
+        assert_eq!(rows.as_array().unwrap().len(), (before - start) as usize);
+        assert_eq!(rows[0]["id"], start);
+        assert_eq!(rows[0]["hasOlder"], more);
+        assert_eq!(rows.as_array().unwrap().last().unwrap()["id"], before - 1);
+    }
+    assert_eq!(page(2), json!([]));
 }
 
 #[test]

@@ -1,6 +1,18 @@
 import http from "node:http";
+import { exportPage, webExportModel } from "./mock-web-export.mjs";
 import { mockAgentTabs } from "./mock-agent-tabs.mjs";
+import {
+  boundBuild,
+  delivery,
+  directTask,
+  hasReleaseDirectory,
+  interrupted,
+  mockProjectDecision,
+  packageTask,
+  repackageTask,
+} from "./mock-project-decision.mjs";
 const server = http.createServer((req, res) => {
+  if (req.url.startsWith("/web-export/")) return exportPage(req, res);
   // Local-only browser fixture. No external resources, form submissions or
   // real accounts are involved. The page exposes only synthetic test data.
   if (req.method === "GET" && req.url === "/browser-redirect") {
@@ -193,7 +205,9 @@ const server = http.createServer((req, res) => {
   req.on("data", (t) => (bytes += t));
   req.on("end", () => {
     const data = JSON.parse(bytes);
+    if (mockProjectDecision(data, res)) return;
     if (data.model === "agent-tabs") return mockAgentTabs(data, res);
+    if (data.model === "web-exports") return webExportModel(data, res);
     const current = data.messages?.at(-1)?.content || "";
     const all = JSON.stringify(data.messages);
     if (data.model === "project-screens") {
@@ -228,12 +242,14 @@ const server = http.createServer((req, res) => {
       } else if (
         !request &&
         system.includes("replace_text") &&
-        data.messages.some(
+        data.messages.some((m) => m.content === "已有项目任务") &&
+        (data.messages.some(
           (m) =>
             m.role === "user" &&
-            m.content ===
-              "上一轮代码任务：这个问题你解决一下，图片二这里太占位置了，请优化一下\n本次要求：继续",
-        )
+            m.content === "上一轮代码任务：" + interrupted + "\n本次要求：继续",
+        ) ||
+          (data.messages.some((m) => m.role === "user" && m.content === interrupted) &&
+            data.messages.some((m) => m.role === "user" && m.content === "继续")))
       ) {
         reply = [
           read,
@@ -297,10 +313,9 @@ const server = http.createServer((req, res) => {
           "\n\ndata: [DONE]\n\n",
       );
     }
-    const directTask = "你直接帮我干完，代码这些你直接操作";
-    const packageTask = "你打包直接打这个目录下面，按照版本号打包";
-    const repackageTask = "你重新按照这个打包吧";
     const agentMarkers = [
+      delivery,
+      boundBuild,
       repackageTask,
       packageTask,
       directTask,
@@ -436,17 +451,11 @@ const server = http.createServer((req, res) => {
         return res.end();
       }
       let action = scenarios[agentMarker]?.[actions.length];
-      if (agentMarker === packageTask || agentMarker === repackageTask) {
+      if ([packageTask, repackageTask, boundBuild, delivery].includes(agentMarker)) {
         const repeat = agentMarker === repackageTask;
         // The follow-up contains no path. Require the previous user's actual
         // versioning instruction, not just an assistant summary or a guess.
-        const hasTarget = data.messages.some(
-          (message) =>
-            message.role === "user" &&
-            typeof message.content === "string" &&
-            message.content.startsWith(packageTask + "\n") &&
-            /[\\/]code[\\/]release(?:\s|$)/.test(message.content),
-        );
+        const hasTarget = hasReleaseDirectory(data.messages);
         if (
           hasTarget &&
           data.messages[0].content.includes("run_command") &&
@@ -479,7 +488,12 @@ const server = http.createServer((req, res) => {
           ) {
             action = {
               action: "finish",
-              message: repeat ? "已沿用上一轮的打包目录" : "已核对打包目录",
+              message:
+                agentMarker === delivery
+                  ? "已核对上文的 Windows 产物目录"
+                  : agentMarker === boundBuild
+                    ? "已在当前项目核对打包目录"
+                    : repeat ? "已沿用上一轮的打包目录" : "已核对打包目录",
             };
           }
         }

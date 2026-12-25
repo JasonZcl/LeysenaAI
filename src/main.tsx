@@ -1,15 +1,19 @@
+import { automaticProject, explicitPlainChat, manualScope } from "./actions";
 import {
-  codeRoute,
-  followup,
-  interruptedProjectTask,
-  resolveCodeMode,
-  requireCodeContext,
-  type CodeContext,
-} from "./actions";
-import { projectCommandIntent } from "./project-command";
+  hasComposerInput,
+  modelSuggestion,
+  suggestionDraft,
+  type ModelSuggestion,
+} from "./model-suggestions";
 import { ProjectRun } from "./project-run";
 import { displayProjectPath } from "./project-progress";
 import { ChatStreams } from "./chat-stream";
+import {
+  isSubmittedDraft,
+  leaveComposer,
+  refreshMessages,
+  type SavedDraft,
+} from "./chat-state";
 import { chatListComponents, useChatScroll } from "./chat-scroll";
 import { useChatSummary } from "./chat-summary";
 import { MessagePictures } from "./MessagePictures";
@@ -23,13 +27,13 @@ import { connectionLabel } from "./providers";
 import { ModelOptions, type Selection } from "./ModelOptions";
 import { ApprovalMenu, useApprovalMode } from "./ApprovalMenu";
 import { ComposerAdd } from "./ComposerAdd";
-import { previousPrompt, promptKey, readAttachments } from "./composer-input";
+import { PromptHistory, promptKey, readAttachments } from "./composer-input";
 import { peekModelCatalog } from "./model-catalog-cache";
 import { modelControls } from "./model-controls";
 import { AppSettings, type Appearance } from "./AppSettings";
 import { UsageQuick } from "./UsageQuick";
 import { StartupGate } from "./Startup";
-import { BindJobs, scheduleDraft, scheduleIntent } from "./schedule";
+import { BindJobs, scheduleDraft } from "./schedule";
 import {
   CodePicker,
   ReviewPanel,
@@ -214,8 +218,8 @@ function App() {
   const [chat, current] = useState<Chat | null>(null),
     [folder, group] = useState("");
   const [messages, loadMessages] = useState<Msg[]>([]),
-    [hasOld, older] = useState(false),
     [first, setFirst] = useState(1000000);
+  const hasOld = !!messages[0]?.hasOlder;
   const [model, choose] = useState<string>(localStorage.model || ""),
     [dark, theme] = useState(localStorage.dark === "true");
   const [appearance, setAppearance] = useState<Appearance>(() =>
@@ -232,6 +236,8 @@ function App() {
   );
   const [selections, setSelections] = useState<Record<string, Selection>>({});
   const [savingApproval, setSavingApproval] = useState(false);
+  const [bindingProject, setBindingProject] = useState(false);
+  const [restoringSuggestion, setRestoringSuggestion] = useState<number>();
   const selectionPending = useRef(new Map<string, number>());
   const [pendingSelectionKeys, setPendingSelectionKeys] = useState<string[]>(
     [],
@@ -244,6 +250,7 @@ function App() {
     [toast, notice] = useState(""),
     [sending, sendLock] = useState(false);
   const [slashIndex, setSlashIndex] = useState<number | null>(null);
+  const [promptHistory] = useState(() => new PromptHistory());
   const [reading, setReading] = useState(0);
   const pendingFiles = useRef(0);
   const info = useCallback((s: string) => notice(s), []);
@@ -255,11 +262,17 @@ function App() {
     openRev = useRef(0),
     loadingHistory = useRef<number | null>(null),
     idRef = useRef(""),
-    drafts = useRef(new Map<string, { draft: Draft; model: string }>());
+    drafts = useRef(new Map<string, SavedDraft>());
   const focus = useRef<HTMLTextAreaElement>(null);
 
   const id = chat?.id || "",
     target = chat ? chat.folder : folder;
+  const draftKey = id || "new:" + folder;
+  const latestComposer = useRef({ key: draftKey, draft, model });
+  React.useLayoutEffect(() => {
+    latestComposer.current = { key: draftKey, draft, model };
+    promptHistory.sync(draft);
+  }, [draftKey, draft, model, promptHistory]);
   const baseProfile = meta.profiles.find((p) => p.id === model);
   const selectionKey = JSON.stringify([id || "new:" + folder, model]);
   const fixedSelection = chat?.profile === model && !!chat.fixedModel;
@@ -286,11 +299,11 @@ function App() {
   const budget = useBudget(tick, profile);
   function selectTool(tool: string) {
     if (tool === "agent") {
-      if (!activeFolder?.root) return show("code");
       write((draft) => ({
         ...draft,
         tool: "code",
         codeAgent: true,
+        paths: undefined,
         workflow: null,
         previousMode: undefined,
         previousRequest: undefined,
@@ -301,8 +314,6 @@ function App() {
     if (tool === "settings") return show("control");
     if (tool === "voice") return show("voice");
     if (tool === "code") return show("code");
-    if (tool === "browser" && !activeFolder?.root)
-      return info("请先进入已绑定代码目录的项目，再使用独立浏览器。");
     if (tool === "schedule") {
       go(jobsPage);
       return;
@@ -311,9 +322,10 @@ function App() {
       ...prev,
       body: prev.body.startsWith("/") ? "" : prev.body,
       tool,
-      workflow: tool === "image" || tool === "browser" ? null : prev.workflow,
+      workflow:
+        !tool || tool === "image" || tool === "browser" ? null : prev.workflow,
       paths: undefined,
-      codeAgent: !tool && codeTaskSelected ? false : undefined,
+      codeAgent: !tool ? false : undefined,
       previousMode: undefined,
       previousRequest: undefined,
     }));
@@ -323,6 +335,7 @@ function App() {
   const busy = !!generating;
   const paused = meta.paused.includes(id);
   const activeFolder = meta.folders.find((f) => f.id === target);
+  const autoProject = automaticProject(draft, activeFolder);
   const lastMessage = messages.at(-1);
   const browser = useBrowserPane();
   const activeLayer = useActiveLayer();
@@ -353,76 +366,54 @@ function App() {
       if (idRef.current === id) show((previous) => previous ?? preview);
     },
   });
-  const interrupted =
-    activeFolder?.root && profile && chat?.profile === profile.id
-      ? interruptedProjectTask(draft, approval, messages)
-      : undefined;
-  const contextId = interrupted?.anchorId ?? lastMessage?.id;
-  const route = interrupted
-    ? { agent: true, inherit: true, fixedMode: undefined }
-    : codeRoute(draft, approval, !!activeFolder?.root, lastMessage?.tool);
-  const inherit = route?.inherit === true;
-  const inheritanceKey = JSON.stringify([
-    id,
-    lastMessage?.id,
-    contextId,
-    lastMessage?.state,
-    activeFolder?.id,
-    activeFolder?.root,
-  ]);
-  const [inheritance, setInheritance] = useState<{
-    key: string;
-    valid: boolean;
-    mode?: string;
-  }>();
-  useEffect(() => {
-    if (
-      !inherit ||
-      !activeFolder?.root ||
-      !lastMessage ||
-      lastMessage.state === "running"
-    )
-      return;
-    let alive = true;
-    void api<CodeContext[] | null>("codeContext", { id, mid: contextId })
-      .then((context) => {
-        if (alive)
-          setInheritance({
-            key: inheritanceKey,
-            valid: !!context?.length,
-            mode: context?.[0]?.mode,
-          });
-      })
-      .catch(() => {
-        if (alive) setInheritance({ key: inheritanceKey, valid: false });
+  const taskMode = manualScope(draft, activeFolder);
+  const codeTaskSelected = taskMode === "selected";
+  const destinations = meta.folders.filter((f) => f.kind === "project");
+  async function bindCurrentProject(project: Folder) {
+    if (bindingProject || project.root) return project.root;
+    const version = visit.current;
+    setBindingProject(true);
+    try {
+      const root = await api<string | null>("bind", {
+        id: project.id,
+        clear: false,
       });
-    return () => {
-      alive = false;
-    };
-  }, [inheritanceKey, inherit]);
-  const codeTaskSelected = !!route;
-  const showCodeScope =
-    codeTaskSelected &&
-    (!inherit ||
-      (!!activeFolder?.root &&
-        (lastMessage?.state === "running" ||
-          (inheritance?.key === inheritanceKey && inheritance.valid))));
-  const projectAgentSelected = route?.agent === true;
-  const projectAgentMode = projectAgentSelected && showCodeScope;
-  const taskMode =
-    route?.fixedMode ??
-    (showCodeScope && !busy && draft.body.trim() && approval
-      ? resolveCodeMode(
-          draft.body,
-          approval,
-          projectAgentMode,
-          interrupted?.mode ??
-            (inherit ? inheritance?.mode : draft.previousMode),
-        )
-      : undefined);
-  const inheritanceInvalid =
-    !activeFolder?.root ||
-    (inherit && inheritance?.key === inheritanceKey && !inheritance.valid);
+      if (!root) return;
+      metaSet((prev) => ({
+        ...prev,
+        folders: prev.folders.map((f) =>
+          f.id === project.id ? { ...f, root } : f,
+        ),
+      }));
+      refresh();
+      return root;
+    } finally {
+      setBindingProject(false);
+      if (visit.current === version) focus.current?.focus();
+    }
+  }
+  function startInProject(project?: Folder, source = draft) {
+    if (!project?.root) {
+      show({
+        folder: project ?? {
+          id: "",
+          name: "",
+          instructions: "",
+          kind: "project",
+        },
+      });
+      return;
+    }
+    if (drafts.current.has("new:" + project.id))
+      return info("该项目的新对话已有草稿，请先处理。当前输入已保留。");
+    switchTo(null, project.id);
+    write({
+      ...empty(),
+      body: source.body,
+      files: source.files,
+      images: source.images,
+    });
+  }
   const {
     rows,
     more,
@@ -584,12 +575,7 @@ function App() {
     const seq = ++rev.current;
     const r = await api<Msg[]>("messages", { id: key });
     if (seq !== rev.current || key !== idRef.current) return;
-    loadMessages((prev) =>
-      prev.length > 40 && r.length
-        ? [...prev.filter((m) => m.id < r[0].id), ...r]
-        : r,
-    );
-    older((old) => r.length === 40 || old);
+    loadMessages((prev) => refreshMessages(prev, r));
   }, []);
   useEffect(() => {
     let live = true;
@@ -634,22 +620,9 @@ function App() {
       window.removeEventListener("unhandledrejection", fail);
     };
   }, [info, reload, refresh, streams]);
-  function remember() {
-    const k = id || "new:" + folder;
-    if (
-      draft.tool ||
-      draft.body ||
-      draft.files.length ||
-      draft.images.length ||
-      draft.codeAgent !== undefined ||
-      draft.workflow !== null
-    )
-      drafts.current.set(k, { draft, model });
-    else drafts.current.delete(k);
-  }
   function switchTo(c: Chat | null, f = "", keep = false) {
     browser.shrink();
-    if (!keep) remember();
+    leaveComposer(drafts.current, latestComposer.current, promptHistory, keep);
     const k = c?.id || "";
     const version = ++visit.current;
     pendingFiles.current = 0;
@@ -665,7 +638,6 @@ function App() {
       expandFolder((old) => [...new Set([...old, c?.folder || f])]);
     loadMessages([]);
     setFirst(1000000);
-    older(false);
     go(0);
     show(null);
     const saved = drafts.current.get(k || "new:" + f);
@@ -778,72 +750,37 @@ function App() {
         rev.current !== revision
       )
         return;
-      older(r.length === 40);
-      if (!r.length) return;
+      if (!r.length) {
+        loadMessages((prev) =>
+          prev.map((m) => (m.id === before ? { ...m, hasOlder: false } : m)),
+        );
+        return;
+      }
       setFirst((i) => i - r.length);
       loadMessages((prev) => [...r, ...prev.filter((m) => m.id >= before)]);
     } finally {
       if (loadingHistory.current === version) loadingHistory.current = null;
     }
   }
-  const latestDraft = useRef(draft);
-  React.useLayoutEffect(() => {
-    latestDraft.current = draft;
-  }, [draft]);
   async function send() {
     if (
       pendingFiles.current ||
       reading ||
       sending ||
+      bindingProject ||
       busy ||
       savingApproval ||
+      restoringSuggestion !== undefined ||
       selectionPending.current.has(selectionKey)
     )
       return;
+    if (target && !activeFolder) {
+      refresh();
+      return info("正在核对当前项目，已保留输入内容。");
+    }
     // A -> B -> A and different unsaved chats can share the same chat ID.
     const version = visit.current;
     const stillHere = () => visit.current === version && idRef.current === id;
-    const intent =
-      !draft.tool || draft.tool === "search"
-        ? scheduleIntent(draft.body, meta.jobs)
-        : null;
-    if (
-      intent &&
-      intent !== "new" &&
-      (draft.images.length || draft.files.length)
-    )
-      return info("管理计划无需附件，请先移除附件。草稿已保留。");
-    if (intent && intent !== "new") {
-      show({ plans: intent });
-      return;
-    }
-    if (intent === "new" && profile) {
-      if (draft.images.length || draft.files.some((f) => !f.id))
-        return info(
-          "定时任务只支持资料库引用。请先移除截图、图片或临时附件，文档可导入资料库后重新引用。草稿已保留。",
-        );
-      if (
-        chat &&
-        chat.profile !== profile.id &&
-        !(await confirm(
-          "当前会话的连接与所选模型不同。将任务交给 " +
-            profile.url +
-            "（" +
-            profile.model +
-            "）执行？",
-        ))
-      )
-        return;
-      if (!stillHere()) return;
-      plan({
-        ...scheduleDraft(draft, profile.id, id),
-        originChat: id,
-        fixedModel: profile.model,
-        project: activeFolder?.kind === "project" ? activeFolder.id : "",
-      });
-      go(jobsPage);
-      return;
-    }
     if (!profile) {
       show("settings");
       return;
@@ -877,36 +814,7 @@ function App() {
     }
     sendLock(true);
     try {
-      let nextDraft: Draft = draft;
-      const last = messages.at(-1);
-      if (last && inherit) {
-        if (!activeFolder?.root) requireCodeContext(null);
-        const context = await api<CodeContext[] | null>("codeContext", {
-          id,
-          mid: contextId,
-        });
-        if (!stillHere()) return;
-        const previous = requireCodeContext(context);
-        nextDraft = {
-          ...draft,
-          tool: "code",
-          codeAgent: route.agent,
-          previousRequest:
-            interrupted?.request.body ??
-            (followup(draft.body) ? previous.body : undefined),
-          previousMode: interrupted?.mode ?? previous.mode,
-          paths:
-            !interrupted && followup(draft.body)
-              ? JSON.parse(previous.paths)
-              : undefined,
-        };
-      }
-      const ready = await prepare(
-        nextDraft,
-        profile,
-        meta.profiles,
-        activeFolder,
-      );
+      const ready = await prepare(draft, profile, meta.profiles, activeFolder);
       if (!ready) return;
       const discard = async () => {
         if (ready.review?.ticket)
@@ -915,10 +823,6 @@ function App() {
       if (!stillHere()) return discard();
       const sent = await api<Change>("send", {
         ...ready.payload,
-        previousCodeId:
-          ready.payload.agent && inherit && last?.tool === "code"
-            ? last.id
-            : undefined,
         reviewId: ready.review?.reviewId,
         id,
         folder,
@@ -930,7 +834,6 @@ function App() {
       });
       if (ready.review?.reviewId)
         registerReview(sent.mid, ready.review, refresh);
-      const draftKey = id || "new:" + folder;
       if (stillHere() || drafts.current.get(draftKey)?.draft === draft)
         drafts.current.delete(draftKey);
       setSelections((previous) => {
@@ -939,9 +842,11 @@ function App() {
         delete next[selectionKey];
         return next;
       });
+      const activeKey = latestComposer.current.key;
+      write((value) =>
+        isSubmittedDraft(activeKey, value, draftKey, draft) ? empty() : value,
+      );
       if (!stillHere()) return;
-      // Only clear the submitted draft, never edits made while awaiting IPC.
-      write((value) => (value === draft ? empty() : value));
       if (!id) {
         const [c] = await api<Chat[]>("chat", { id: sent.id });
         if (!stillHere()) return;
@@ -949,7 +854,7 @@ function App() {
           refresh();
           return info("会话已移除");
         }
-        const pending = latestDraft.current;
+        const pending = latestComposer.current.draft;
         switchTo(c, "", true);
         if (pending !== draft) write(pending);
       } else {
@@ -977,7 +882,7 @@ function App() {
     try {
       const added = await readAttachments(
         files,
-        () => (current() ? latestDraft.current : undefined),
+        () => (current() ? latestComposer.current.draft : undefined),
         readFile,
         picture,
       );
@@ -1018,24 +923,129 @@ function App() {
     }));
     focus.current?.focus();
   }
+  async function useSuggestion(
+    action: ModelSuggestion,
+    previous: Msg,
+    project?: Folder,
+  ) {
+    if (
+      busy ||
+      sending ||
+      reading ||
+      pendingFiles.current ||
+      restoringSuggestion !== undefined
+    )
+      return;
+    const version = visit.current;
+    const draftAtClick = latestComposer.current.draft;
+    const here = () => version === visit.current && idRef.current === id;
+    const unchanged = () => {
+      if (!here()) return false;
+      if (
+        latestComposer.current.draft !== draftAtClick ||
+        pendingFiles.current
+      ) {
+        info("草稿已更新，已保留当前输入内容。");
+        return false;
+      }
+      return true;
+    };
+    if (hasComposerInput(draftAtClick))
+      return info("输入框已有新草稿，已保留。请先处理后再使用此建议。");
+    if (action === "project" && !project) return startInProject();
+    setRestoringSuggestion(previous.id);
+    try {
+      const [raw] = await api<{ files: string; images: string }[]>(
+        "attachments",
+        {
+          mid: previous.id,
+        },
+      );
+      if (!unchanged()) return;
+      if (!raw) return info("原消息已移除");
+      const restored = suggestionDraft(
+        previous,
+        action,
+        JSON.parse(raw.files),
+        JSON.parse(raw.images),
+      );
+      const restore = () => {
+        if (!unchanged()) return false;
+        write((value) => (value === draftAtClick ? restored : value));
+        focus.current?.focus();
+        return true;
+      };
+      if (action === "project" && project) {
+        const root = project.root || (await bindCurrentProject(project));
+        if (!root || !unchanged()) return;
+        if (project.id === target) restore();
+        else startInProject({ ...project, root }, restored);
+        return;
+      }
+      if (action.startsWith("schedule-")) {
+        const creating = action === "schedule-new";
+        if (
+          restored.images.length ||
+          restored.files.some((f) => !f.id) ||
+          (!creating && restored.files.length)
+        ) {
+          if (restore())
+            info(
+              creating
+                ? "定时任务只支持资料库引用。请先移除截图、图片或临时附件，文档可导入资料库后重新引用。草稿已保留。"
+                : "管理计划无需附件，请先移除附件。草稿已保留。",
+            );
+          return;
+        }
+        if (!creating) {
+          show({
+            plans: action.slice(9) as "list" | "bind" | "remove",
+            previous: previous.body,
+          });
+          return;
+        }
+        if (!profile) return show("settings");
+        if (
+          chat &&
+          chat.profile !== profile.id &&
+          !(await confirm(
+            "当前会话的连接与所选模型不同。将任务交给 " +
+              profile.url +
+              "（" +
+              profile.model +
+              "）执行？",
+          ))
+        )
+          return;
+        if (!unchanged()) return;
+        plan({
+          ...scheduleDraft(restored, profile.id, id),
+          originChat: id,
+          fixedModel: profile.model,
+          project: activeFolder?.kind === "project" ? activeFolder.id : "",
+        });
+        go(jobsPage);
+        return;
+      }
+      restore();
+    } catch (error) {
+      if (here()) info(String(error));
+    } finally {
+      setRestoringSuggestion(undefined);
+    }
+  }
   const shared = { meta, tick, refresh, close, info, open };
   const row = (m: Msg, i: number) => {
     const bot = !m.user;
     const projectReply = bot && m.tool === "agent";
     const previous = messages[i - 1];
-    const reuseInProject =
-      bot &&
-      !m.tool &&
-      !m.source &&
-      m.workflow == null &&
-      !!activeFolder?.root &&
-      previous?.user === 1 &&
-      (previous.pictures > 0 ||
-        (m.resumeKind === "chat" &&
-          m.state === "done" &&
-          (m.id === lastMessage?.id ||
-            projectCommandIntent(previous.body) === "execute"))) &&
-      previous.id + 1 === m.id;
+    const suggestion = modelSuggestion(m, previous);
+    const suggestionPending =
+      busy ||
+      sending ||
+      !!reading ||
+      restoringSuggestion !== undefined ||
+      bindingProject;
     const content =
       bot && m.state === "done" ? (
         <Message chat body={m.body} />
@@ -1140,13 +1150,74 @@ function App() {
               {m.notice}
             </small>
           )}
+          {suggestion?.action === "project" && previous && (
+            <div className="row composerScope projectDestination">
+              <small>选择本机项目后继续</small>
+              {activeFolder?.kind === "project" ? (
+                <button
+                  data-suggest-action="project"
+                  className="choice"
+                  disabled={suggestionPending}
+                  onClick={() =>
+                    void useSuggestion("project", previous, activeFolder)
+                  }
+                >
+                  <FolderClosed />
+                  {activeFolder.root ? "使用当前项目" : "绑定代码目录"}
+                </button>
+              ) : destinations.length <= 1 ? (
+                <button
+                  data-suggest-action="project"
+                  className="choice"
+                  disabled={suggestionPending}
+                  onClick={() =>
+                    void useSuggestion("project", previous, destinations[0])
+                  }
+                >
+                  <FolderClosed />
+                  {destinations[0]
+                    ? "带入 " + destinations[0].name
+                    : "新建项目"}
+                </button>
+              ) : (
+                <select
+                  data-suggest-action="project"
+                  aria-label="选择项目"
+                  disabled={suggestionPending}
+                  value=""
+                  onChange={(e) =>
+                    void useSuggestion(
+                      "project",
+                      previous,
+                      destinations.find((p) => p.id === e.target.value),
+                    )
+                  }
+                >
+                  <option value="" disabled>
+                    选择项目
+                  </option>
+                  {destinations.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                      {!p.root && " · 绑定目录"}
+                    </option>
+                  ))}
+                  <option value="new-project">新建项目…</option>
+                </select>
+              )}
+            </div>
+          )}
           {m.state !== "running" && (
             <div className="tools">
-              {!!m.user && scheduleIntent(m.body, meta.jobs) === "bind" && (
+              {suggestion && suggestion.action !== "project" && previous && (
                 <button
-                  onClick={() => show({ plans: "bind", previous: m.body })}
+                  data-suggest-action={suggestion.action}
+                  disabled={suggestionPending}
+                  onClick={() =>
+                    void useSuggestion(suggestion.action, previous)
+                  }
                 >
-                  绑定已有任务
+                  {suggestion.label}
                 </button>
               )}
               {!!m.body && (
@@ -1192,7 +1263,7 @@ function App() {
                         title="将继续修改的要求带入输入框，发送后执行"
                         disabled={busy || sending || !!reading}
                         onClick={async () => {
-                          const current = latestDraft.current;
+                          const current = latestComposer.current.draft;
                           const version = visit.current;
                           if (
                             (current.body ||
@@ -1204,7 +1275,7 @@ function App() {
                           if (
                             version !== visit.current ||
                             pendingFiles.current ||
-                            current !== latestDraft.current
+                            current !== latestComposer.current.draft
                           )
                             return;
                           write({
@@ -1221,58 +1292,46 @@ function App() {
                     )}
                 </>
               )}
-              {bot &&
-                (m.state !== "done" || reuseInProject) &&
-                previous?.user === 1 && (
-                  <button
-                    disabled={busy || sending || !!reading}
-                    title={
-                      reuseInProject
-                        ? "将原消息和附件带入项目编程，核对后再发送"
-                        : "重新编辑"
-                    }
-                    onClick={async () => {
-                      const version = visit.current;
-                      const draftAtClick = latestDraft.current;
-                      if (
-                        (draftAtClick.body ||
-                          draftAtClick.files.length ||
-                          draftAtClick.images.length) &&
-                        !(await confirm("要用原消息和附件替换当前草稿吗？"))
-                      )
-                        return;
-                      const [raw] = await api<
-                        { files: string; images: string }[]
-                      >("attachments", { mid: previous.id });
-                      if (visit.current !== version || idRef.current !== id)
-                        return;
-                      if (!raw) return info("原消息已移除");
-                      if (
-                        latestDraft.current !== draftAtClick ||
-                        pendingFiles.current
-                      )
-                        return info("草稿已更新，已保留当前输入内容。");
-                      const restored: Draft = {
-                        body: previous.body,
-                        workflow: previous.workflow,
-                        ...(reuseInProject && {
-                          tool: "code",
-                          codeAgent: true,
-                          workflow: null,
-                        }),
-                        files: JSON.parse(raw.files),
-                        images: JSON.parse(raw.images),
-                      };
-                      write((value) =>
-                        value === draftAtClick ? restored : value,
-                      );
-                      focus.current?.focus();
-                    }}
-                  >
-                    {reuseInProject ? <Braces /> : <RotateCcw />}
-                    {reuseInProject ? "转为项目任务" : "重新编辑"}
-                  </button>
-                )}
+              {bot && m.state !== "done" && previous?.user === 1 && (
+                <button
+                  disabled={busy || sending || !!reading}
+                  title="重新编辑"
+                  onClick={async () => {
+                    const version = visit.current;
+                    const draftAtClick = latestComposer.current.draft;
+                    if (
+                      (draftAtClick.body ||
+                        draftAtClick.files.length ||
+                        draftAtClick.images.length) &&
+                      !(await confirm("要用原消息和附件替换当前草稿吗？"))
+                    )
+                      return;
+                    const [raw] = await api<
+                      { files: string; images: string }[]
+                    >("attachments", { mid: previous.id });
+                    if (visit.current !== version || idRef.current !== id)
+                      return;
+                    if (!raw) return info("原消息已移除");
+                    if (
+                      latestComposer.current.draft !== draftAtClick ||
+                      pendingFiles.current
+                    )
+                      return info("草稿已更新，已保留当前输入内容。");
+                    const restored: Draft = {
+                      body: previous.body,
+                      workflow: previous.workflow,
+                      files: JSON.parse(raw.files),
+                      images: JSON.parse(raw.images),
+                    };
+                    write((value) =>
+                      value === draftAtClick ? restored : value,
+                    );
+                    focus.current?.focus();
+                  }}
+                >
+                  <RotateCcw /> 重新编辑
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -1292,11 +1351,25 @@ function App() {
   function promptKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     const action = promptKey(e.nativeEvent, highlighted, suggestions.length);
     if (action == null) return;
-    if (action === "recall") {
-      const body = previousPrompt(messages, draft, reading);
-      if (!body) return;
+    if (action === "recall" || action === "newer") {
+      if (
+        !messages.length ||
+        sending ||
+        reading ||
+        pendingFiles.current ||
+        !promptHistory.canMove(action, draft, e.currentTarget)
+      )
+        return;
       e.preventDefault();
-      write((v) => ({ ...v, body }));
+      setSlashIndex(null);
+      void promptHistory
+        .move(action, draft, messages, hasOld, (before) =>
+          api<Msg[]>("messages", { id, before }),
+        )
+        .then((next) => {
+          if (next) write((value) => (value === draft ? next : value));
+        })
+        .catch((error) => info(String(error)));
       return;
     }
     e.preventDefault();
@@ -1321,107 +1394,93 @@ function App() {
           highlight={setSlashIndex}
           choose={chooseSuggestion}
         />
-        {!!activeFolder?.root &&
-          draft.images.length > 0 &&
-          !codeTaskSelected &&
-          !draft.tool &&
-          draft.workflow === null && (
-            <div className="row composerScope">
-              <small>普通对话 · 不读取项目文件</small>
-              <button
-                className="choice"
-                onClick={() => selectTool("agent")}
-                title="保留图片和文字，使用当前项目的代码工具"
-              >
-                <Braces /> 切换到项目编程
-              </button>
-            </div>
-          )}
-        {(draft.tool ||
-          (codeTaskSelected &&
-            (draft.body.trim() ||
-              inheritanceInvalid ||
-              draft.files.length > 0 ||
-              draft.images.length > 0))) && (
+        {autoProject && activeFolder?.root && (
           <div className="row composerScope">
-            {taskMode === "browser" ? (
-              <span
-                className="choice"
-                title="仅允许操作网页，每一步都需要你的批准。不能读取、修改项目文件或执行终端命令。"
-              >
-                {toolLabels.browser}
-                {!activeFolder?.root && " · 请重新绑定项目目录"}
-              </span>
-            ) : (
-              <button
-                className="choice"
-                title={
-                  projectAgentMode && activeFolder?.root
-                    ? displayProjectPath(activeFolder.root)
-                    : undefined
-                }
-                onClick={() =>
-                  draft.tool === "code" || codeTaskSelected
-                    ? show("code")
-                    : show("control")
-                }
-              >
-                {projectAgentSelected
-                  ? projectAgentMode
-                    ? "项目编程"
-                    : inheritanceInvalid
-                      ? "重新选择项目编程"
-                      : "正在核对项目…"
-                  : codeTaskSelected
-                    ? activeFolder?.root
-                      ? "选定文件"
-                      : "重新选择代码工作区"
-                    : toolLabels[draft.tool || ""]}{" "}
-                {projectAgentMode ? activeFolder?.name : ""}
-                {draft.paths?.length ? draft.paths.length + " 个文件" : ""}
-              </button>
-            )}
+            <span
+              className="projectAudience"
+              data-task-mode="auto"
+              style={{ marginLeft: 0 }}
+              title={`${displayProjectPath(activeFolder!.root!)}\n模型决定直接回答或使用项目工具；操作遵循当前权限：${approval === "fullAccess" ? "完全访问权限" : approval === "assist" ? "帮我批准，敏感操作先询问" : approval === "full" ? "允许自动修改文件，命令先询问" : "请求批准，操作前询问"}。`}
+            >
+              {activeFolder!.name} · 自动
+            </span>
+            {draft.tool === "code" &&
+              draft.codeAgent === true &&
+              !!draft.paths?.length && (
+                <button className="choice" onClick={() => show("code")}>
+                  {draft.paths.length} 个阅读起点
+                </button>
+              )}
             <button
-              title={codeTaskSelected ? "切换为普通对话" : "取消工具"}
-              aria-label={codeTaskSelected ? "切换为普通对话" : "取消工具"}
+              title="仅本轮普通对话，不使用项目或联网工具"
+              aria-label="切换为普通对话"
               onClick={() => selectTool("")}
             >
               <X />
-              {codeTaskSelected && inheritanceInvalid && "普通对话"}
             </button>
-            {showCodeScope && profile && activeFolder?.root && !busy && (
+          </div>
+        )}
+        {explicitPlainChat(draft) && (
+          <div className="row composerScope">
+            <small>本轮普通对话</small>
+            <button
+              type="button"
+              title="恢复模型自动判断"
+              onClick={() =>
+                write((value) => ({
+                  ...value,
+                  codeAgent: undefined,
+                  previousMode: undefined,
+                  previousRequest: undefined,
+                }))
+              }
+            >
+              恢复自动
+            </button>
+          </div>
+        )}
+        {!autoProject && (draft.tool || codeTaskSelected) && (
+          <div className="row composerScope">
+            <button
+              className="choice"
+              onClick={() =>
+                codeTaskSelected ? show("code") : show("control")
+              }
+            >
+              {codeTaskSelected ? "选定文件" : toolLabels[draft.tool || ""]}
+              {codeTaskSelected &&
+                (draft.paths?.length
+                  ? ` · ${draft.paths.length} 个文件`
+                  : " · 自动推荐")}
+            </button>
+            <button
+              title="取消工具"
+              aria-label="取消工具"
+              onClick={() =>
+                write((value) => ({
+                  ...value,
+                  tool: "",
+                  paths: undefined,
+                  codeAgent: undefined,
+                  previousMode: undefined,
+                  previousRequest: undefined,
+                }))
+              }
+            >
+              <X />
+            </button>
+            {taskMode && profile && (
               <small
                 className="projectAudience"
-                title={
-                  interrupted
-                    ? "继续处理「" +
-                      interrupted.request.body +
-                      "」 · " +
-                      profile.url
-                    : profile.url
-                }
                 data-task-mode={taskMode}
+                title={profile.url}
               >
-                {interrupted && "继续原任务 · "}
-                {taskMode === "browser" ? (
-                  <>逐步审批 · 网页快照由 {profile.name} 处理</>
-                ) : (
-                  <>
-                    {taskMode === "inspect"
-                      ? "只读 · "
-                      : taskMode === "preview"
-                        ? "预览 · "
-                        : taskMode === "apply"
-                          ? approval === "fullAccess"
-                            ? "直接修改 · "
-                            : "可修改 · "
-                          : ""}
-                    {projectAgentMode && taskMode === "apply"
-                      ? "源码及命令输出"
-                      : "源码"}
-                    由 {profile.name} 处理
-                  </>
-                )}
+                {taskMode === "selected"
+                  ? activeFolder?.root
+                    ? "仅处理所选文件 · "
+                    : "请绑定项目目录 · "
+                  : "仅网页操作 · "}
+                由 {profile.name} 处理
               </small>
             )}
           </div>
@@ -1522,18 +1581,32 @@ function App() {
             }
           }}
           onKeyDown={promptKeyDown}
-          onBlur={() => setSlashIndex(null)}
+          onCompositionStart={() => promptHistory.cancelLoad()}
+          onBlur={() => {
+            promptHistory.cancelLoad();
+            setSlashIndex(null);
+          }}
         />
         <div className="composeTools">
           <ComposerAdd
             key={id || "new:" + folder}
             project={activeFolder?.kind === "project"}
-            browserAvailable={!!activeFolder?.root}
+            browserAvailable
             attach={attachFiles}
             library={() => go(libraryPage)}
             select={selectTool}
             workflow={workflow}
           />
+          {autoProject && !activeFolder?.root && (
+            <button
+              type="button"
+              title="仅本轮普通对话，不使用自动工具"
+              aria-label="切换为普通对话"
+              onClick={() => selectTool("")}
+            >
+              <MessageSquare />
+            </button>
+          )}
           <ApprovalMenu
             mode={approval}
             onSettings={() => show("control")}
@@ -1616,6 +1689,8 @@ function App() {
             }
             disabled={
               sending ||
+              bindingProject ||
+              restoringSuggestion !== undefined ||
               (!busy && (savingApproval || reading > 0)) ||
               pendingSelectionKeys.includes(selectionKey)
             }
@@ -1942,19 +2017,13 @@ function App() {
             show={(mid) => show({ mid })}
           />
         ) : page === libraryPage ? (
-          <Library
-            {...shared}
-            attach={attach}
-            show={(mid) => show({ mid })}
-          />
+          <Library {...shared} attach={attach} show={(mid) => show({ mid })} />
         ) : (
           <Jobs
             {...shared}
             initial={quick}
             consumed={() => plan(null)}
             saved={() => {
-              drafts.current.delete(id || "new:" + folder);
-              write(empty());
               info("已创建定时任务");
             }}
           />
@@ -2057,9 +2126,13 @@ function App() {
       ) : pop === "code" ? (
         <CodePicker
           project={activeFolder}
+          bind={async (project) => {
+            await bindCurrentProject(project);
+          }}
+          binding={bindingProject}
           draft={{
             ...draft,
-            codeAgent: route?.agent ?? draft.codeAgent ?? true,
+            codeAgent: draft.codeAgent ?? true,
           }}
           close={close}
           done={(paths, codeAgent) => {
@@ -2087,15 +2160,11 @@ function App() {
             mode={pop.plans}
             close={close}
             done={async (k) => {
-              if (!pop.previous) {
-                drafts.current.delete(id || "new:" + folder);
-                write(empty());
-              }
               close();
               refresh();
               if (k !== id) {
                 const [next] = await api<Chat[]>("chat", { id: k });
-                if (next && idRef.current === id) switchTo(next, "", true);
+                if (next && idRef.current === id) switchTo(next);
               }
               info("已更新计划");
             }}
