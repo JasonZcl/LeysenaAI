@@ -153,6 +153,48 @@ CREATE TABLE IF NOT EXISTS agent_steps(
 CREATE TABLE IF NOT EXISTS agent_tasks(
  mid INTEGER PRIMARY KEY REFERENCES agent_runs(mid) ON DELETE CASCADE,task TEXT NOT NULL
 );
+-- Child agents have their own lifecycle; project tool steps are not children.
+CREATE TABLE IF NOT EXISTS agent_children(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ mid INTEGER NOT NULL REFERENCES agent_runs(mid) ON DELETE CASCADE,
+ name TEXT NOT NULL,task TEXT NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('running','done','failed','stopped','interrupted')),
+ steps INTEGER NOT NULL DEFAULT 0 CHECK(steps>=0),current_step TEXT NOT NULL DEFAULT '',
+ result TEXT NOT NULL DEFAULT '',started INTEGER NOT NULL,finished INTEGER,
+ CHECK((state='running' AND finished IS NULL) OR (state<>'running' AND finished IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS agent_children_parent ON agent_children(mid,id DESC);
+CREATE INDEX IF NOT EXISTS agent_children_active ON agent_children(mid,id) WHERE state='running';
+-- A side table keeps existing child CHECK constraints and historical rows
+-- intact. Only unfinished children can have a pending queue marker.
+CREATE TABLE IF NOT EXISTS agent_child_queue(
+ child INTEGER PRIMARY KEY REFERENCES agent_children(id) ON DELETE CASCADE
+);
+CREATE TRIGGER IF NOT EXISTS require_running_queued_child BEFORE INSERT ON agent_child_queue
+WHEN NOT EXISTS(
+ SELECT 1 FROM agent_children c JOIN messages m ON m.id=c.mid
+ WHERE c.id=NEW.child AND c.state='running' AND m.state='running'
+)
+BEGIN SELECT RAISE(ABORT,'任务已结束，不能加入子智能体队列'); END;
+CREATE TRIGGER IF NOT EXISTS clear_agent_child_queue AFTER UPDATE OF state ON agent_children
+WHEN NEW.state<>'running'
+BEGIN DELETE FROM agent_child_queue WHERE child=NEW.id; END;
+CREATE TRIGGER IF NOT EXISTS require_running_child_parent BEFORE INSERT ON agent_children
+WHEN NOT EXISTS(SELECT 1 FROM messages WHERE id=NEW.mid AND state='running')
+BEGIN SELECT RAISE(ABORT,'父任务已结束，不能派发子智能体'); END;
+CREATE TRIGGER IF NOT EXISTS settle_agent_children AFTER UPDATE OF state ON messages
+WHEN coalesce(NEW.state,'') NOT IN ('running','paused','waiting','queued','pending')
+BEGIN
+ UPDATE agent_children
+ SET state=CASE NEW.state WHEN 'failed' THEN 'failed' WHEN 'stopped' THEN 'stopped' ELSE 'interrupted' END,
+     finished=max(started,CAST((julianday('now')-2440587.5)*86400000 AS INTEGER))
+ WHERE mid=NEW.id AND state='running';
+END;
+-- Run this before startup restores the parent message states. A child that
+-- never reported completion must not become successful with its parent.
+UPDATE agent_children SET state='interrupted',
+ finished=max(started,CAST((julianday('now')-2440587.5)*86400000 AS INTEGER))
+ WHERE state='running';
 -- An explicit switch to ordinary chat terminates automatic project follow-ups.
 CREATE TABLE IF NOT EXISTS chat_only(
  mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE

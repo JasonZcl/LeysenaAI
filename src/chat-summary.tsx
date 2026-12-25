@@ -16,6 +16,8 @@ import {
   RefreshCw,
   Settings2,
   X,
+  UsersRound,
+  Clock3,
 } from "lucide-react";
 import {
   api,
@@ -27,6 +29,14 @@ import {
 } from "./core";
 import { ChangeNumbers, ChangeReview, ReviewPath } from "./change-review";
 import { reviewCounts, type GitSummary, type ReviewScope } from "./review-data";
+import {
+  subagents,
+  subagentStatus,
+  subagentCounts,
+  subagentDisplayOrder,
+  subagentResultPlaceholder,
+  type Subagent,
+} from "./subagents";
 import "./chat-summary.css";
 
 type Source = {
@@ -49,6 +59,7 @@ type Activity = {
   runs: ProjectTask[];
   paths: PathEntry[];
   changes: PathEntry[];
+  children?: Subagent[];
 };
 type Preview = { pictures: Picture[]; files: Attachment[] };
 type SummaryProps = {
@@ -65,6 +76,7 @@ type SummaryProps = {
 const sections = [
   { id: "changes", label: "更改" },
   { id: "agents", label: "项目任务" },
+  { id: "children", label: "子智能体" },
   { id: "sources", label: "来源" },
 ] as const;
 type SectionId = (typeof sections)[number]["id"];
@@ -154,7 +166,10 @@ export function useChatSummary(props: SummaryProps) {
           aria-expanded={open}
           aria-haspopup="dialog"
           aria-controls={open ? "chat-summary" : undefined}
-          onClick={() => setPopup(open ? undefined : key)}
+          onClick={() => {
+            if (!open) select(undefined);
+            setPopup(open ? undefined : key);
+          }}
         >
           <ListFilter aria-hidden="true" />
         </button>
@@ -299,6 +314,131 @@ function TaskRow({ run, paused }: { run: ProjectTask; paused: boolean }) {
   );
 }
 
+function ChildText({ text, kind }: { text: string; kind: "task" | "result" }) {
+  const [full, expand] = useState(false);
+  const limit = 6000;
+  return (
+    <>
+      <pre
+        data-child-task={kind === "task" || undefined}
+        data-child-result={kind === "result" || undefined}
+        dir="auto"
+      >
+        {full ? text : text.slice(0, limit)}
+        {!full && text.length > limit && "\n…"}
+      </pre>
+      {text.length > limit && (
+        <button className="summaryMore" onClick={() => expand(!full)}>
+          {full
+            ? "收起长内容"
+            : kind === "result"
+              ? "显示完整结果"
+              : "显示完整分工"}
+        </button>
+      )}
+    </>
+  );
+}
+
+function ChildRow({
+  child,
+  paused,
+  runningMid,
+}: {
+  child: Subagent;
+  paused: boolean;
+  runningMid?: number;
+}) {
+  const [open, setOpen] = useState(false);
+  const status = subagentStatus(child, paused, runningMid);
+  return (
+    <details
+      className="summaryChild"
+      data-child-id={child.id}
+      data-state={status.state}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary>
+        <span className="summaryChildIndicator" aria-hidden="true">
+          {status.state === "queued" ? (
+            <Clock3 className="summaryChildQueue" />
+          ) : (
+            <span className="summaryChildDot" />
+          )}
+        </span>
+        <span className="summaryChildName">
+          <strong title={child.name}>{child.name}</strong>
+          <span title={child.currentStep || child.task}>
+            {child.currentStep || child.task || "暂无分工说明"}
+          </span>
+        </span>
+        <span className="summaryChildMeta">
+          <span>{status.label}</span>
+          <small>{child.steps} 步</small>
+        </span>
+        <ChevronRight aria-hidden="true" />
+      </summary>
+      {open && (
+        <div className="summaryChildBody">
+          <small>分工</small>
+          <ChildText text={child.task || "未记录分工描述。"} kind="task" />
+          <small>结果</small>
+          <ChildText
+            text={child.result || subagentResultPlaceholder(child.state)}
+            kind="result"
+          />
+        </div>
+      )}
+    </details>
+  );
+}
+
+function ChildList({
+  children,
+  paused,
+  runningMid,
+}: {
+  children: Subagent[];
+  paused: boolean;
+  runningMid?: number;
+}) {
+  const [limit, show] = useState(6);
+  const ordered = subagentDisplayOrder(children);
+  return (
+    <>
+      <div className="summaryChildrenList" data-subagents-list>
+        {ordered.slice(0, limit).map((child) => (
+          <ChildRow
+            key={child.id}
+            child={child}
+            paused={paused}
+            runningMid={runningMid}
+          />
+        ))}
+      </div>
+      {limit < ordered.length && (
+        <button
+          className="summaryMore"
+          data-subagents-more
+          onClick={() => show((n) => n + 20)}
+        >
+          再显示 {Math.min(20, ordered.length - limit)} 项 · 共 {ordered.length}{" "}
+          项
+        </button>
+      )}
+      {limit > 6 && (
+        <button
+          className="summaryMore"
+          data-subagents-collapse
+          onClick={() => show(6)}
+        >
+          收起列表
+        </button>
+      )}
+    </>
+  );
+}
+
 function ChatSummary({
   id,
   project,
@@ -331,8 +471,9 @@ function ChatSummary({
   const bound = project?.kind === "project" && !!project.root;
   const showGit = bound && (!!selected || visible("changes"));
   const activityId =
-    project?.kind === "project" &&
-    (!!selected || hidden.length < sections.length)
+    visible("children") ||
+    (project?.kind === "project" &&
+      (!!selected || hidden.length < sections.length))
       ? id
       : "";
   const attachments = useSummaryQuery<Source[]>(
@@ -353,6 +494,8 @@ function ChatSummary({
   const runs = activity.data?.runs ?? [];
   const changes = activity.data?.changes ?? [];
   const paths = activity.data?.paths ?? [];
+  const children = subagents(activity.data?.children);
+  const childCounts = subagentCounts(children, paused, runningMid);
   const sources = attachments.data ?? [];
   const sourceCount = sources.length + paths.length;
   const observedRuns = useRef(new Set<number>());
@@ -364,7 +507,10 @@ function ChatSummary({
     else setSettings(false);
   }, [mount]);
   useEffect(() => {
-    observedRuns.current = new Set(activity.data?.runs.map((r) => r.mid) ?? []);
+    observedRuns.current = new Set([
+      ...(activity.data?.runs.map((r) => r.mid) ?? []),
+      ...subagents(activity.data?.children).map((child) => child.mid),
+    ]);
   }, [activity.data]);
 
   useEffect(() => {
@@ -389,7 +535,9 @@ function ChatSummary({
     void listen<{ mid: number }>("agent-event", ({ payload }) => {
       if (
         disposed ||
-        (payload.mid !== runningMid && !observedRuns.current.has(payload.mid))
+        (payload.mid !== runningMid &&
+          payload.mid !== lastMid &&
+          !observedRuns.current.has(payload.mid))
       )
         return;
       if (timer !== undefined) return;
@@ -422,7 +570,7 @@ function ChatSummary({
       window.clearTimeout(gitTimer);
       off?.();
     };
-  }, [activityId, runningMid]);
+  }, [activityId, runningMid, lastMid]);
 
   function toggleSection(key: SectionId) {
     const next = hidden.includes(key)
@@ -507,6 +655,7 @@ function ChatSummary({
             {sections.map(({ id: key, label }) => (
               <button
                 key={key}
+                data-summary-option={key}
                 className="summaryRow"
                 role="checkbox"
                 aria-checked={visible(key)}
@@ -596,7 +745,7 @@ function ChatSummary({
               </div>
             )}
             {visible("agents") && (runs.length > 0 || activity.error) && (
-              <div className="summaryGroup">
+              <div className="summaryGroup" data-summary-section="agents">
                 <div className="summaryGroupLabel">项目任务</div>
                 {activity.error && (
                   <p className="summaryHint isError">无法读取项目任务。</p>
@@ -634,6 +783,70 @@ function ChatSummary({
                     />
                   </details>
                 )}
+              </div>
+            )}
+            {visible("children") && (bound || children.length > 0) && (
+              <div className="summaryGroup" data-summary-section="children">
+                <div className="summaryGroupLabel">
+                  <UsersRound aria-hidden="true" />
+                  子智能体{" "}
+                  {children.length > 0 && <span>{children.length}</span>}
+                </div>
+                {activity.error && (
+                  <p className="summaryHint isError">
+                    无法读取子智能体，请刷新。
+                  </p>
+                )}
+                {!children.length && !activity.error && (
+                  <p className="summaryHint" data-children-empty>
+                    {activity.loading
+                      ? "正在读取子智能体…"
+                      : "模型分派子任务后，可在这里查看分工、进度与结果。"}
+                  </p>
+                )}
+                {!!children.length && (
+                  <div
+                    className="summaryChildCounts"
+                    aria-label="子智能体状态统计"
+                  >
+                    <span data-subagent-count="running">
+                      运行中 {childCounts.running}
+                    </span>
+                    <span data-subagent-count="queued">
+                      排队中 {childCounts.queued}
+                    </span>
+                    {childCounts.paused > 0 && (
+                      <span data-subagent-count="paused">
+                        已暂停 {childCounts.paused}
+                      </span>
+                    )}
+                    {childCounts.done > 0 && (
+                      <span data-subagent-count="done">
+                        已完成 {childCounts.done}
+                      </span>
+                    )}
+                    {childCounts.failed > 0 && (
+                      <span data-subagent-count="failed">
+                        失败 {childCounts.failed}
+                      </span>
+                    )}
+                    {childCounts.stopped > 0 && (
+                      <span data-subagent-count="stopped">
+                        已停止 {childCounts.stopped}
+                      </span>
+                    )}
+                    {childCounts.interrupted > 0 && (
+                      <span data-subagent-count="interrupted">
+                        已中断 {childCounts.interrupted}
+                      </span>
+                    )}
+                  </div>
+                )}
+                <ChildList
+                  children={children}
+                  paused={paused}
+                  runningMid={runningMid}
+                />
               </div>
             )}
             {visible("sources") && (

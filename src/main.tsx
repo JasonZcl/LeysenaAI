@@ -1037,7 +1037,8 @@ function App() {
   const shared = { meta, tick, refresh, close, info, open };
   const row = (m: Msg, i: number) => {
     const bot = !m.user;
-    const projectReply = bot && m.tool === "agent";
+    const projectReply =
+      bot && m.tool === "agent" && (m.state === "running" || !!m.projectMode);
     const previous = messages[i - 1];
     const suggestion = modelSuggestion(m, previous);
     const suggestionPending =
@@ -1119,7 +1120,11 @@ function App() {
           )}
           {projectReply ? (
             <ProjectRun
-              key={m.id}
+              key={JSON.stringify([
+                m.id,
+                chat?.folder,
+                m.projectMode === "web" ? chat?.profile : activeFolder?.root,
+              ])}
               mid={m.id}
               state={m.state}
               created={m.created}

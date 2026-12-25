@@ -23,6 +23,8 @@ import {
   RotateCcw,
   ShieldCheck,
   Terminal,
+  UsersRound,
+  Clock3,
   X,
 } from "lucide-react";
 import {
@@ -36,12 +38,21 @@ import { projectCommandResult, projectStepOutput } from "./actions";
 import {
   displayProjectPath,
   elapsedTime,
+  projectRefresh,
   projectStatus,
   projectStepProblem,
   type ProjectProgress,
 } from "./project-progress";
 import { confirm } from "./dialogs";
 import { PlainLinks } from "./web-links";
+import {
+  delegateChildren,
+  delegateTasks,
+  subagentStatus,
+  subagentCounts,
+  subagentDisplayOrder,
+  subagentResultPlaceholder,
+} from "./subagents";
 import "./project-run.css";
 
 type Run = {
@@ -104,6 +115,121 @@ function TextOutput({
       )}
     </>
   ) : null;
+}
+function DelegateResult({ result }: { result: string }) {
+  const [open, expand] = useState(false);
+  return (
+    <details
+      className="projectDelegateResult"
+      onToggle={(event) => expand(event.currentTarget.open)}
+    >
+      <summary>
+        <ChevronRight aria-hidden="true" />
+        查看结果
+      </summary>
+      {open && <TextOutput value={result} />}
+    </details>
+  );
+}
+function DelegateOutput({
+  step,
+  output,
+  paused,
+}: {
+  step: Step;
+  output: unknown;
+  paused: boolean;
+}) {
+  const [limit, show] = useState(6);
+  const tasks = delegateTasks(step.input);
+  const children = subagentDisplayOrder(delegateChildren(step.input, output));
+  const counts = subagentCounts(children, paused);
+  const total = children.length || tasks.length;
+  return (
+    <div className="projectDelegate" data-delegate-children>
+      {!children.length && tasks.length > 0 && step.state === "running" && (
+        <p className="projectRunHint">
+          共 {tasks.length} 项分工，在「会话摘要 → 子智能体」查看实时进度。
+        </p>
+      )}
+      {children.length > 0 && (
+        <div className="projectDelegateCounts">
+          {counts.done > 0 && <span>已完成 {counts.done}</span>}
+          {counts.failed > 0 && <span>失败 {counts.failed}</span>}
+          {counts.running > 0 && (
+            <span data-delegate-count="running">运行中 {counts.running}</span>
+          )}
+          {counts.queued > 0 && (
+            <span data-delegate-count="queued">排队中 {counts.queued}</span>
+          )}
+          {counts.paused > 0 && <span>已暂停 {counts.paused}</span>}
+          <span>共 {counts.total} 项</span>
+        </div>
+      )}
+      <div className="projectDelegateRows">
+        {children.length
+          ? children.slice(0, limit).map((child) => {
+              const status = subagentStatus(child, paused);
+              return (
+                <section
+                  key={child.id}
+                  data-delegate-child={child.id}
+                  data-state={status.state}
+                >
+                  <div className="projectDelegateHeading">
+                    {child.state === "queued" ? (
+                      <Clock3 aria-hidden="true" />
+                    ) : (
+                      <UsersRound aria-hidden="true" />
+                    )}
+                    <strong>{child.name}</strong>
+                    <small>
+                      {status.label} · {child.steps} 步
+                    </small>
+                  </div>
+                  {child.task && (
+                    <p className="projectDelegateTask">{child.task}</p>
+                  )}
+                  {child.result ? (
+                    <DelegateResult result={child.result} />
+                  ) : (
+                    <small className="projectRunHint">
+                      {subagentResultPlaceholder(child.state)}
+                    </small>
+                  )}
+                </section>
+              );
+            })
+          : tasks.slice(0, limit).map((task, index) => (
+              <section key={index} data-delegate-child={`pending-${index}`}>
+                <div className="projectDelegateHeading">
+                  <UsersRound aria-hidden="true" />
+                  <strong>{task.name}</strong>
+                </div>
+                <p className="projectDelegateTask">{task.task}</p>
+              </section>
+            ))}
+      </div>
+      {limit < total && (
+        <button
+          className="projectRunExpand"
+          data-delegate-more
+          onClick={() => show((n) => n + 20)}
+        >
+          再显示 {Math.min(20, total - limit)} 项 · 共 {total} 项
+        </button>
+      )}
+      {limit > 6 && (
+        <button className="projectRunExpand" onClick={() => show(6)}>
+          收起列表
+        </button>
+      )}
+      {!children.length && output != null && <TextOutput value={output} />}
+      {!children.length && !tasks.length && output == null && (
+        <p className="projectRunHint">尚无子任务记录。</p>
+      )}
+    </div>
+  );
 }
 function CommandPreview({ command }: { command: unknown }) {
   const [status, setStatus] = useState<
@@ -194,6 +320,16 @@ function FileOutput({ step, value }: { step: Step; value: unknown }) {
   const data = (value ?? {}) as Record<string, unknown>;
   const path = String(step.input?.path || ".");
   const reading = step.tool === "read_file";
+  if (step.tool === "read_reports") {
+    return typeof data.count === "number" ? (
+      <p className="projectRunHint">
+        已读取第 {String(data.page)} / {String(data.pages)} 页，共 {data.count}{" "}
+        份报告。可在本批分工记录中查看详情。
+      </p>
+    ) : (
+      <TextOutput value={value} />
+    );
+  }
   if (step.tool === "artifacts") {
     const labels: Record<string, string> = {
       extract: "解压到新目录",
@@ -429,7 +565,7 @@ export function ProjectRun({
   elapsed,
   children,
 }: ProjectRunProps) {
-  const [run, setRun] = useState<Run>();
+  const [run, setRun] = useState<Run | null>();
   const [view, setView] = useState<RunView>(
     () => recentViews.get(mid) || { expanded: false, details: {} },
   );
@@ -448,23 +584,26 @@ export function ProjectRun({
   const lock = useRef(false);
   useEffect(() => {
     let alive = true,
-      active = state === "running",
-      seq = 0,
-      reading = 0;
+      active = state === "running";
+    let eventTimer: number | undefined;
     let unlisten: (() => void) | undefined;
     // Keep the previous file previews local to this task while polling a call.
     let previous: Run | undefined;
-    const read = async () => {
-      const request = ++seq;
-      reading++;
+    const refresh = projectRefresh(async () => {
       try {
         const next = await api<Run | ProgressUpdate | null>("agentStatus", {
           mid,
           knownCall: previous?.progress?.call,
           fromSeq: previous?.active ? previous.steps.at(-1)?.seq : undefined,
         });
-        if (!alive || request !== seq) return;
-        if (!next) throw Error("这条消息没有可用的项目操作记录。");
+        if (!alive) return;
+        if (!next) {
+          previous = undefined;
+          active = false;
+          setRun(null);
+          setError("");
+          return;
+        }
         if (next.unchanged) {
           if (!previous || previous.progress?.call !== next.progress.call) {
             previous = undefined;
@@ -497,15 +636,17 @@ export function ProjectRun({
         setRun(previous);
         setError("");
       } catch (reason) {
-        if (alive && request === seq) setError(String(reason));
-      } finally {
-        reading--;
+        if (alive) setError(String(reason));
       }
-    };
-    reload.current = read;
-    void read();
+    });
+    reload.current = refresh.request;
+    void refresh.request();
     void listen<{ mid: number }>("agent-event", ({ payload }) => {
-      if (payload.mid === mid) void read();
+      if (!alive || payload.mid !== mid || eventTimer !== undefined) return;
+      eventTimer = window.setTimeout(() => {
+        eventTimer = undefined;
+        void refresh.request();
+      }, 100);
     })
       .then((off) => {
         if (alive) unlisten = off;
@@ -515,12 +656,13 @@ export function ProjectRun({
         if (alive) setError(String(reason));
       });
     const timer = window.setInterval(() => {
-      if (active && !reading) void read();
+      if (active && refresh.idle()) void refresh.request();
     }, 2000);
     return () => {
       alive = false;
-      seq++;
+      refresh.dispose();
       unlisten?.();
+      window.clearTimeout(eventTimer);
       window.clearInterval(timer);
     };
   }, [mid, state]);
@@ -803,8 +945,10 @@ export function ProjectRun({
             details: { ...prev.details, [step.id]: !open },
           }));
     const browser = step.tool === "browser" ? browserPanel(step) : null;
+    const delegate = step.tool === "delegate";
     const command =
       !browser &&
+      !delegate &&
       (step.tool === "run_command" || typeof step.input?.command === "string");
     const changes = step.changes || [];
     const output = projectStepOutput(step.output);
@@ -813,6 +957,7 @@ export function ProjectRun({
       <div
         className="projectRunStep"
         data-agent-step={step.id}
+        data-tool={step.tool}
         data-state={step.state}
         key={step.id}
         data-open={open}
@@ -829,6 +974,8 @@ export function ProjectRun({
             <AlertCircle />
           ) : browser ? (
             <ShieldCheck />
+          ) : delegate ? (
+            <UsersRound />
           ) : command ? (
             <Terminal />
           ) : step.state === "done" ? (
@@ -837,7 +984,9 @@ export function ProjectRun({
             <Code2 />
           )}
           <span className="stepTitle">
-            {step.title || browser?.name || step.tool}
+            {step.title ||
+              browser?.name ||
+              (delegate ? "子智能体协作" : step.tool)}
             {problem && (
               <span className="projectRunProblem">
                 {!command &&
@@ -856,6 +1005,12 @@ export function ProjectRun({
           <div className="projectRunStepBody">
             {browser ? (
               browser.body
+            ) : delegate ? (
+              <DelegateOutput
+                step={step}
+                output={output}
+                paused={!!progress?.paused}
+              />
             ) : command ? (
               <>
                 <small>
@@ -906,11 +1061,13 @@ export function ProjectRun({
                         : `允许本次${browser.name}`
                       : command
                         ? "允许本次命令"
-                        : "允许本次修改"}
+                        : delegate
+                          ? "允许本次分工"
+                          : "允许本次修改"}
                 </button>
               </div>
             )}
-            {!active && step.canUndo === true && !command && (
+            {!active && step.canUndo === true && !command && !delegate && (
               <div className="projectRunActions">
                 <button
                   type="button"
@@ -932,6 +1089,7 @@ export function ProjectRun({
       </div>
     );
   }
+  if (run === null) return <>{children}</>;
   return (
     <>
       <section

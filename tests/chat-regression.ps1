@@ -8,7 +8,7 @@ try {
     $binary = '.\src-tauri\target\smoke\release\leysenaai.exe'
     # Each run has a fresh database and browser profile. The mock shares a
     # local port, so these scenarios must run sequentially.
-    foreach ($scenario in @('project-images', 'web-export', 'project-continue', 'project-manual', 'browser-links', 'agent-tabs', '')) {
+    foreach ($scenario in @('project-images', 'web-export', 'project-continue', 'project-manual', 'browser-links', 'agent-tabs', 'subagents', '')) {
         $env:LEYSENA_SMOKE_PREVIEW = $scenario
         $label = if ($scenario) { $scenario } else { 'full' }
         Write-Output "Running $label"

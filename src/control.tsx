@@ -3,6 +3,10 @@ import { WebsiteUsage, ApiLimits } from "./website";
 import { confirm } from "./dialogs";
 import { approvalMode, approvalChoices, type ApprovalMode } from "./approval";
 import { authorizeFullAccess } from "./ApprovalMenu";
+import {
+  parseSubagentConcurrency,
+  formatSubagentConcurrency,
+} from "./subagents";
 import { api, presets, type Profile } from "./core";
 import { type Shared, Modal } from "./views";
 import { toolLabels, type Tools } from "./tools";
@@ -371,6 +375,8 @@ export function Control({
     [budgets, limit] = useState<MapOf<Budget>>({}),
     [billing, bill] = useState<Billing>({}),
     [service, services] = useState<MapOf<Balance>>({});
+  const [concurrencyText, setConcurrencyText] = useState("");
+  const concurrency = parseSubagentConcurrency(concurrencyText);
   const [proxy, change] = useState<Proxy>({
       mode: "system",
       url: "",
@@ -444,7 +450,8 @@ export function Control({
       get<Proxy>("proxy"),
       get<Billing>("billing"),
       get<MapOf<Balance>>("services"),
-    ]).then(([t, a, r, c, b, n, m, s]) => {
+      get<number | null>("subagentConcurrency"),
+    ]).then(([t, a, r, c, b, n, m, s, concurrent]) => {
       if (t) routes(t);
       approve(approvalMode(a));
       setSavedApproval(approvalMode(a));
@@ -459,6 +466,7 @@ export function Control({
       if (n) change(n);
       if (m) bill(m);
       if (s) services(s);
+      setConcurrencyText(formatSubagentConcurrency(concurrent));
       enable(true);
     });
   }, []);
@@ -579,12 +587,14 @@ export function Control({
                   <Provider
                     profiles={ps}
                     id={tools[k]?.id || ""}
+                    disabled={pending}
                     follow
                     choose={(v) =>
                       routes({ ...tools, [k]: { id: v, model: "" } })
                     }
                   />
                   <input
+                    disabled={pending}
                     value={tools[k]?.model || ""}
                     placeholder="模型 ID（可选）"
                     onChange={(e) =>
@@ -599,6 +609,7 @@ export function Control({
               <h3>操作权限</h3>
               <select
                 aria-label="默认操作权限"
+                disabled={pending}
                 value={approval}
                 onChange={(e) => approve(approvalMode(e.target.value))}
               >
@@ -621,8 +632,56 @@ export function Control({
                       : "沿用旧版自动修改，允许自动写入和删除项目文件，终端命令仍需逐条批准。"}
                 权限适用于所有项目和连接，可在输入框旁切换。只读和预览任务仍保留限制。
               </small>
+              <h3>子智能体并发数</h3>
+              <div className="row subagentConcurrencySetting">
+                <input
+                  data-subagent-concurrency
+                  aria-label="子智能体并发数"
+                  aria-describedby={
+                    "subagent-concurrency-help" +
+                    (concurrency.error ? " subagent-concurrency-error" : "")
+                  }
+                  aria-invalid={!!concurrency.error}
+                  inputMode="numeric"
+                  placeholder="自动"
+                  value={concurrencyText}
+                  disabled={pending}
+                  onChange={(event) => {
+                    setConcurrencyText(event.target.value);
+                    note("");
+                  }}
+                />
+                <button
+                  type="button"
+                  data-subagent-concurrency-reset
+                  disabled={pending || !concurrencyText}
+                  onClick={() => {
+                    setConcurrencyText("");
+                    note("");
+                  }}
+                >
+                  恢复自动
+                </button>
+              </div>
+              {concurrency.error && (
+                <small
+                  id="subagent-concurrency-error"
+                  role="alert"
+                  className="danger"
+                >
+                  {concurrency.error}
+                </small>
+              )}
+              <small id="subagent-concurrency-help">
+                自动按本机可用逻辑处理器数安排并发，也可填写正整数。此设置限制每个会话同时运行的数量，超出时排队，不限制任务总数。保存后从下一批分工生效。
+              </small>
+              <small>每个子任务都会消耗模型额度；API 按服务商规则计费。</small>
               <div className="bar">
                 {button(async () => {
+                  if (concurrency.value === undefined) {
+                    note(concurrency.error);
+                    return;
+                  }
                   const changed = approval !== savedApproval;
                   if (
                     changed &&
@@ -640,11 +699,20 @@ export function Control({
                     ))
                   )
                     return;
-                  await save("tools", tools);
+                  await api("saveToolSettings", {
+                    tools,
+                    subagentConcurrency: concurrency.value,
+                    ...(changed ? { approval } : {}),
+                  });
                   if (changed) {
-                    await save("approval", approval);
                     setSavedApproval(approval);
+                    window.dispatchEvent(
+                      new CustomEvent("approval-changed", { detail: approval }),
+                    );
                   }
+                  setConcurrencyText(
+                    formatSubagentConcurrency(concurrency.value),
+                  );
                   saved();
                 })}
               </div>

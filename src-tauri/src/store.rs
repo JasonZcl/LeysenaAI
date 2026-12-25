@@ -65,9 +65,10 @@ pub fn setup(db: &Connection) -> Result<()> {
  CREATE TABLE IF NOT EXISTS snippets(id INTEGER PRIMARY KEY AUTOINCREMENT,mid INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,ordinal INTEGER,filename TEXT,body TEXT,title TEXT,category TEXT,favorite INTEGER,trashed INTEGER,UNIQUE(mid,ordinal));
  CREATE TABLE IF NOT EXISTS cloud(profile TEXT,container TEXT,file TEXT,data BLOB,PRIMARY KEY(profile,container,file));
  CREATE TABLE IF NOT EXISTS archive(mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,name TEXT,data BLOB);
- UPDATE messages SET state='stopped',notice='上次运行被中断' WHERE state='running';
  ").map_err(err)?;
     db.execute_batch(include_str!("upgrade.sql")).map_err(err)?;
+    db.execute("UPDATE messages SET state='stopped',notice='上次运行被中断' WHERE state='running'", [])
+        .map_err(err)?;
     crate::stock::migrate_legacy(db)?;
     crate::snippets::upgrade(db)?;
     sync_artifact_folders(db)
@@ -105,11 +106,7 @@ pub(crate) fn import_artifact_folders(db: &Connection, index: &V) -> Result<()> 
 }
 pub fn list(db: &Connection, sql: &str, p: impl Params) -> Result<V> {
     let mut stmt = db.prepare(sql).map_err(err)?;
-    let keys = stmt
-        .column_names()
-        .iter()
-        .map(|s| s.to_string())
-        .collect::<Vec<_>>();
+    let keys = stmt.column_names().map(str::to_owned).collect::<Vec<_>>();
     let mut rows = stmt.query(p).map_err(err)?;
     let mut data = Vec::new();
     while let Some(row) = rows.next().map_err(err)? {
@@ -221,8 +218,9 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     match op {
   "taskCleanup" | "saveTaskCleanup" | "cleanTasks" | "pinTask" => return crate::task_center::handle(db, a),
   "pref"=>return pref(db,key),
+  "saveToolSettings"=>return save_tool_settings(db,a),
   "savePref"=>{
-     if !matches!(key,"tools"|"prices"|"budgets"|"currency"|"billing"|"approval"|"services")||a["value"].to_string().len()>128000{return Err("设置无效".into())}
+     if !matches!(key,"tools"|"prices"|"budgets"|"currency"|"billing"|"approval"|"services"|"subagentConcurrency")||a["value"].to_string().len()>PREF_LIMIT{return Err("设置无效".into())}
      save_pref(db,key,&a["value"])?;return Ok(V::Null)
   }
   "choices"=>return list(db,"SELECT c.id,c.title||coalesce(' · '||f.name,'')||coalesce(' · '||g.name,'') title FROM chats c LEFT JOIN folders f ON f.id=c.folder LEFT JOIN groups s ON s.chat=c.id LEFT JOIN folders g ON g.id=s.folder WHERE instr(lower(c.title),lower(?1)) OR instr(lower(f.name),lower(?1)) OR instr(lower(g.name),lower(?1)) ORDER BY c.updated DESC LIMIT 300",[term]),
@@ -627,7 +625,9 @@ pub fn pref(db: &Connection, key: &str) -> Result<V> {
         .unwrap_or(V::Null);
     // Never interpret an unrecognized value from an older or damaged database
     // as permission to skip approval. Missing preferences keep the ask default.
-    if key == "approval" && !valid_approval(&value) {
+    if key == "approval" && !valid_approval(&value)
+        || key == "subagentConcurrency" && !valid_concurrency(&value)
+    {
         return Ok(V::Null);
     }
     Ok(value)
@@ -638,7 +638,33 @@ fn valid_approval(value: &V) -> bool {
         Some("ask" | "assist" | "full" | "fullAccess")
     )
 }
+fn valid_concurrency(value: &V) -> bool {
+    // Zero selects the automatic policy. This value is never an allocation
+    // size or a constraint on the number of items the model may submit.
+    value.as_u64().is_some_and(|v| v <= i32::MAX as u64)
+}
+const PREF_LIMIT: usize = 128_000;
+
+fn save_tool_settings(db: &mut Connection, a: &V) -> Result<V> {
+    let tools = &a["tools"];
+    if !tools.is_object() || tools.to_string().len() > PREF_LIMIT {
+        return Err("工具服务设置无效".into());
+    }
+    let tx = db.transaction().map_err(err)?;
+    save_pref(&tx, "tools", tools)?;
+    // The composer may have changed this preference since the panel opened.
+    if let Some(approval) = a.get("approval") {
+        save_pref(&tx, "approval", approval)?;
+    }
+    save_pref(&tx, "subagentConcurrency", &a["subagentConcurrency"])?;
+    tx.commit().map_err(err)?;
+    Ok(V::Null)
+}
+
 pub fn save_pref(db: &Connection, key: &str, value: &V) -> Result<()> {
+    if key == "subagentConcurrency" && !valid_concurrency(value) {
+        return Err("子智能体并发数应为正整数，自动模式使用 0".into());
+    }
     if key == "approval" && !valid_approval(value) {
         return Err("无效的操作权限".into());
     }
@@ -648,6 +674,64 @@ pub fn save_pref(db: &Connection, key: &str, value: &V) -> Result<()> {
     )
     .map_err(err)?;
     Ok(())
+}
+
+#[test]
+fn tool_settings_commit_together_and_preserve_unchanged_approval() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    let mut settings = json!({
+        "op":"saveToolSettings", "tools":{"search":{"id":"first"}},
+        "approval":"assist", "subagentConcurrency":5
+    });
+    query(&mut db, &settings).unwrap();
+    assert_eq!(pref(&db, "approval").unwrap(), "assist");
+    save_pref(&db, "approval", &json!("ask")).unwrap();
+    settings.as_object_mut().unwrap().remove("approval");
+    settings["subagentConcurrency"] = json!(0);
+    query(&mut db, &settings).unwrap();
+    assert_eq!(pref(&db, "approval").unwrap(), "ask");
+    assert_eq!(pref(&db, "subagentConcurrency").unwrap(), 0);
+
+    db.execute_batch(
+        "CREATE TRIGGER reject_concurrency BEFORE INSERT ON prefs
+         WHEN NEW.name='subagentConcurrency'
+         BEGIN SELECT RAISE(ABORT,'写入失败'); END;",
+    )
+    .unwrap();
+    settings["approval"] = json!("fullAccess");
+    settings["tools"]["search"]["id"] = json!("second");
+    settings["subagentConcurrency"] = json!(7);
+    assert!(query(&mut db, &settings).unwrap_err().contains("写入失败"));
+    assert_eq!(pref(&db, "tools").unwrap()["search"]["id"], "first");
+    assert_eq!(pref(&db, "approval").unwrap(), "ask");
+    assert_eq!(pref(&db, "subagentConcurrency").unwrap(), 0);
+}
+
+#[test]
+fn subagent_concurrency_uses_a_persistent_integer_or_automatic() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    let key = "subagentConcurrency";
+    assert_eq!(pref(&db, key).unwrap(), V::Null);
+    for value in [0, 1, 7, 57, i32::MAX] {
+        query(&mut db, &json!({"op":"savePref","id":key,"value":value})).unwrap();
+        assert_eq!(pref(&db, key).unwrap(), value);
+    }
+    for bad in [
+        V::Null,
+        json!(-1),
+        json!(0.5),
+        json!("8"),
+        json!(false),
+        json!(2147483648u64),
+    ] {
+        assert!(query(&mut db, &json!({"op":"savePref","id":key,"value":bad})).is_err());
+        assert_eq!(pref(&db, key).unwrap(), i32::MAX);
+    }
+    db.execute("UPDATE prefs SET value='-1' WHERE name=?", [key])
+        .unwrap();
+    assert_eq!(pref(&db, key).unwrap(), V::Null);
 }
 
 #[test]

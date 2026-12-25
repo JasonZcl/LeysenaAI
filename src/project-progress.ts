@@ -7,6 +7,35 @@ export type ProjectProgress = {
   paused: boolean;
 };
 
+// Many children can report at once. Keep just one status request in flight
+// and read once more after a burst so the last state is never lost.
+export function projectRefresh(read: () => Promise<void>) {
+  let current: Promise<void> | undefined;
+  let again = false;
+  let disposed = false;
+  async function drain() {
+    try {
+      do {
+        again = false;
+        await read();
+      } while (!disposed && again);
+    } finally {
+      current = undefined;
+    }
+  }
+  return {
+    request() {
+      if (disposed) return Promise.resolve();
+      if (current) again = true;
+      return (current ??= drain());
+    },
+    idle: () => !current,
+    dispose() {
+      disposed = true;
+    },
+  };
+}
+
 // Windows extended paths must retain their original spelling in API requests.
 export function displayProjectPath(root: string) {
   if (/^\\\\\?\\UNC\\/i.test(root)) return "\\\\" + root.slice(8);

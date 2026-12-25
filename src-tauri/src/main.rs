@@ -2,6 +2,7 @@
 mod account;
 mod acp;
 mod agent;
+mod agent_children;
 mod agent_protocol;
 mod appearance;
 mod auto_project;

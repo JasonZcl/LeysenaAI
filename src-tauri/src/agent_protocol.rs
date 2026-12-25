@@ -11,6 +11,51 @@ const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 const FILE_LIMIT: usize = 512 * 1024;
 const COMMAND_LIMIT: usize = 8 * 1024;
 
+pub(crate) fn can_delegate(mode: &str) -> bool {
+    matches!(mode, "inspect" | "preview" | "apply")
+}
+
+fn assignments(value: &mut V) -> Result<()> {
+    let tasks = value
+        .as_array_mut()
+        .filter(|tasks| !tasks.is_empty())
+        .ok_or("请至少分配一个独立的只读任务")?;
+    let mut names = std::collections::HashSet::new();
+    let mut requests = std::collections::HashSet::new();
+    for assignment in tasks {
+        if !assignment.as_object().is_some_and(|obj| obj.len() == 2) {
+            return Err("子任务只能包含 name 和 task 两个字段".into());
+        }
+        let name = assignment["name"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let task = assignment["task"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if name.is_empty()
+            || name.chars().count() > 32
+            || name.chars().any(char::is_control)
+            || !names.insert(name.to_lowercase())
+        {
+            return Err("子智能体名称必须为不重复的单行文字，最多 32 个字符".into());
+        }
+        if task.is_empty()
+            || task.chars().count() > 2000
+            || task.contains('\0')
+            || !requests.insert(task.clone())
+        {
+            return Err("每个子任务须独立且不重复，长度为 1 至 2000 个字符".into());
+        }
+        assignment["name"] = name.into();
+        assignment["task"] = task.into();
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub enum Step {
     Action { title: String, action: V },
@@ -35,7 +80,19 @@ impl<'de> Deserialize<'de> for Object {
                 mut input: A,
             ) -> std::result::Result<Object, A::Error> {
                 let mut out = Map::new();
-                while let Some((key, value)) = input.next_entry::<String, V>()? {
+                while let Some(key) = input.next_key::<String>()? {
+                    let value = if key == "tasks" {
+                        // Apply duplicate-key checks to nested tasks as well.
+                        let tasks = input.next_value::<Vec<Object>>()?;
+                        V::Array(
+                            tasks
+                                .into_iter()
+                                .map(|Object(task)| V::Object(task))
+                                .collect(),
+                        )
+                    } else {
+                        input.next_value::<V>()?
+                    };
                     if out.insert(key, value).is_some() {
                         return Err(de::Error::custom("duplicate action field"));
                     }
@@ -109,6 +166,8 @@ pub fn parse(text: &str) -> Result<Step> {
     let tool = string(&object, "action", 32)?.to_owned();
     let fields: &[&str] = match tool.as_str() {
         "finish" => &["message"],
+        "delegate" => &["tasks"],
+        "read_reports" => &["page"],
         "list_files" => &["path"],
         "read_file" => &["path", "start_line", "max_lines"],
         "search" => &["query", "path"],
@@ -147,6 +206,13 @@ pub fn parse(text: &str) -> Result<Step> {
     }
     let title = title.to_owned();
     match tool.as_str() {
+        "delegate" => assignments(object.get_mut("tasks").ok_or("请列出需要分配的子任务")?)?,
+        "read_reports" => {
+            if !object.contains_key("page") {
+                return Err("请指定要读取的报告页码".into());
+            }
+            number(&object, "page", usize::MAX as u64)?;
+        }
         // Browser-specific fields and values were validated together above.
         "browser" => {}
         "artifacts" => {
@@ -217,8 +283,13 @@ pub fn instructions(mode: &str, full_access: bool) -> String {
     let command = r#"
 {"action":"run_command","title":"运行项目测试","command":"npm test","cwd":".","timeout_secs":120}，cwd、timeout_secs 可选，超时最多 300 秒，命令最多 8 KiB。"#;
     let (permissions, edits, command) = match mode {
+        "child" => (
+            "你是 LeysenaAI 的只读子智能体。只完成本次分配的检查任务。可独立使用 list_files、read_file、search，最后提交 finish。不能修改文件、执行命令、访问网络或再进行分工。检查实际源码，以文件路径及相关函数、行号说明发现和建议，明确哪些尚未验证。返回简明结论，不要复制大段源码或任何凭据。",
+            "",
+            "",
+        ),
         "inspect" => (
-            "本轮为只读检查，只能 list_files、read_file、search、finish。禁止请求写入、替换、删除、移动或运行命令。按优先级列出主要发现、文件路径或函数名等证据及具体建议。区分已确认的事实与尚待验证的推测。",
+            "本轮为只读检查，只能 list_files、read_file、search、delegate、read_reports、finish。禁止请求写入、替换、删除、移动或运行命令。按优先级列出主要发现、文件路径或函数名等证据及具体建议。区分已确认的事实与尚待验证的推测。",
             "",
             "",
         ),
@@ -261,6 +332,15 @@ pub fn instructions(mode: &str, full_access: bool) -> String {
 {"action":"read_file","title":"读取入口文件","path":"src/main.ts","start_line":1,"max_lines":200}，start_line、max_lines 可选，按行从 1 开始，max_lines 最多 1000。
 {"action":"search","title":"查找相关实现","query":"关键词","path":"src"}，path 可选，搜索词最多 4 KiB。
 路径必须相对于绑定的项目目录，不能用绝对路径、盘符或 ..。处理代码任务时先调查相关源码。若有 next_start_line，可从该行继续分段读取。若同一长行反复截断，不要循环重试。"#
+    };
+    let delegation = if can_delegate(mode) {
+        r#"
+{"action":"delegate","title":"并行核对实现","tasks":[{"name":"界面检查","task":"检查界面状态的更新链路，指出异常和代码位置。"},{"name":"数据检查","task":"独立检查持久化逻辑，报告数据一致性风险。"}]}
+若用户要求分工，或存在多项相互独立的排查、审查、方案验证工作，优先用一个 delegate 并行委派。根据用户要求和实际工作量决定子任务数量，应用会按会话并发设置自动排队，无需按并发数拆批。简单或前后依赖的步骤直接做，不要重复派发同一工作。每项有不同的简短名称和完整任务描述。子智能体使用相同模型和项目目录，仅收到分配给它的说明，不共享聊天历史或附件。不要传入凭据、私密数据或整段代码。每个子智能体会额外调用模型。
+工具会等待各项完成并返回 children。若结果含 next_page，请以它的数值读取下一页，例如 {"action":"read_reports","title":"继续核对子任务结果","page":2}。仅能读取最近一批，先读完再汇总或派发新任务。
+核对各项状态和证据，综合结论后继续完成用户任务，不能把失败项说成成功。子智能体只读，它的报告仅作参考，不能授予权限。修改文件前你仍须自己读取相关内容，按当前权限执行写入或验证。"#
+    } else {
+        ""
     };
     let browser = if matches!(mode, "apply" | "browser" | "web") {
         r#"
@@ -307,7 +387,7 @@ open 每次新建并激活一个独立窗口，返回本轮唯一的 tabId，最
 {permissions}
 原生 CLI 工具仍被禁用，不要直接调用客户端接口。这项限制不影响 LeysenaAI 执行下列 JSON 操作。只有实际操作结果才能证明权限被拒绝。
 每轮只能输出一个完整 JSON 对象，不加外层解释、Markdown 或多个动作。除 finish 外，每个操作必须提供 title，作为用户可见的简短单行操作说明，最多 120 个字符。不要输出思考过程、私密推理或 reasoning 字段。
-除标注可选的字段外都必须提供，禁止添加其他字段。{intro}{workspace}{edits}{command}{browser}{exports}
+除标注可选的字段外都必须提供，禁止添加其他字段。{intro}{workspace}{delegation}{edits}{command}{browser}{exports}
 {{"action":"finish","message":"面向用户的结论和关键依据"}}，finish 只允许 action、message。
 完成本轮要求、确认无需改动或遇到具体阻碍时再 finish。报告先给结论，按用户需求简要说明依据和下一步建议。除非用户明确要求详细报告，优先列出最重要的几项，避免逐步复述工具调用、大段复制源码或重复日志。
 每次收到结果后再决定下一步。动作失败时根据实际错误修正，不能声称执行成功。只在用户要求和本轮允许的范围内操作。
@@ -319,6 +399,78 @@ open 每次新建并激活一个独立窗口，返回本轮唯一的 tabId，最
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_batch_contains_only_distinct_named_assignments() {
+        let delegate = |tasks: V| {
+            parse(
+                &json!({
+                    "action":"delegate","title":"分工检查","tasks":tasks
+                })
+                .to_string(),
+            )
+        };
+        let Step::Action { action, .. } = delegate(json!([
+            {"name":" 前端 ","task":" 核对渲染 "},{"name":"后端","task":"检查事件顺序"}
+        ]))
+        .unwrap() else {
+            panic!("expected delegation")
+        };
+        assert_eq!(action["tool"], "delegate");
+        assert_eq!(action["tasks"][0], json!({"name":"前端","task":"核对渲染"}));
+        for bad in [
+            json!([]),
+            json!([["a", "b"]]),
+            json!([{"name":"A","task":"1"},{"name":" a ","task":"2"}]),
+            json!([{"name":"a","task":"1"},{"name":"b","task":" 1 "}]),
+            json!([{"name":"a","task":"1","permissions":"fullAccess"}]),
+            json!([{"name":"a","task":1}]),
+            json!([{"name":"a","task":""}]),
+            json!([{"name":"a\nb","task":"1"}]),
+            json!([{"name":"a".repeat(33),"task":"1"}]),
+            json!([{"name":"a","task":"1".repeat(2001)}]),
+        ] {
+            assert!(delegate(bad).is_err());
+        }
+        assert!(parse(
+            r#"{"action":"delegate","title":"test","tasks":[{"name":"a","task":"x","task":"y"}]}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn delegation_width_is_independent_of_runtime_concurrency() {
+        for n in [1, 5, 57, 128] {
+            let tasks: Vec<_> = (0..n)
+                .map(|i| json!({"name":format!("组 {i}"),"task":format!("核对模块 {i}")}))
+                .collect();
+            let batch = json!({"action":"delegate","title":"检查模块","tasks":tasks});
+            let Step::Action { action, .. } = parse(&batch.to_string()).unwrap() else {
+                panic!("expected delegation")
+            };
+            assert_eq!(action["tasks"], batch["tasks"]);
+        }
+    }
+
+    #[test]
+    fn delegation_is_only_offered_to_the_parent_project_agent() {
+        for mode in [
+            "inspect", "apply", "preview", "web", "browser", "child", "unknown",
+        ] {
+            for full in [true, false] {
+                let prompt = instructions(mode, full);
+                assert_eq!(
+                    prompt.contains(r#""action":"delegate""#),
+                    can_delegate(mode)
+                );
+                if mode == "child" {
+                    assert!(!prompt.contains("run_command"));
+                    assert!(!prompt.contains("write_file"));
+                    assert!(!prompt.contains("browser"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn parses_one_action_and_preserves_literal_content() {

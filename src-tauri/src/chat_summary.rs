@@ -73,6 +73,21 @@ pub(super) fn activity(db: &Connection, chat: &str) -> Result<V> {
         ),
         [chat],
     )?;
+    // Restrict by the indexed parent ids before sorting. Large queues in other
+    // chats must not cause a global child-table scan during summary refreshes.
+    let children = list(
+        db,
+        &format!(
+            "{BOUND_RUNS}
+            SELECT c.id,c.mid,c.name,c.task,
+                   CASE WHEN q.child IS NOT NULL AND c.state='running' THEN 'queued' ELSE c.state END AS state,
+                   c.steps,c.current_step AS currentStep,
+                   c.result,c.started,c.finished
+            FROM agent_children c LEFT JOIN agent_child_queue q ON q.child=c.id
+            WHERE c.mid IN (SELECT mid FROM bound) ORDER BY c.id DESC"
+        ),
+        [chat],
+    )?;
     let paths = list(
         db,
         &format!(
@@ -105,7 +120,7 @@ pub(super) fn activity(db: &Connection, chat: &str) -> Result<V> {
         ),
         [chat],
     )?;
-    Ok(json!({"runs":runs,"paths":paths,"changes":changes}))
+    Ok(json!({"runs":runs,"paths":paths,"changes":changes,"children":children}))
 }
 
 pub(super) fn file_diff(db: &Connection, chat: &str, path: &str) -> Result<V> {
@@ -259,6 +274,62 @@ mod tests {
     }
 
     #[test]
+    fn activity_returns_real_child_lifecycles_in_reverse_order_for_this_chat() {
+        let db = workspace();
+        let done = crate::agent_children::start(&db, 2, "检查入口", "核对项目入口").unwrap();
+        crate::agent_children::progress(&db, done, 2, "检查导入").unwrap();
+        crate::agent_children::finish(&db, done, "done", 3, "入口正常").unwrap();
+        let running = crate::agent_children::start(&db, 2, "检查测试", "核对现有测试").unwrap();
+        crate::agent_children::progress(&db, running, 1, "读取测试文件").unwrap();
+        db.execute("UPDATE messages SET state='running' WHERE id=4", [])
+            .unwrap();
+        crate::agent_children::start(&db, 4, "其他会话的检查", "不得泄露到会话 A").unwrap();
+        let data = activity(&db, "a").unwrap();
+        let children = data["children"].as_array().unwrap();
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0]["id"], running);
+        assert_eq!(children[0]["mid"], 2);
+        assert_eq!(children[0]["name"], "检查测试");
+        assert_eq!(children[0]["task"], "核对现有测试");
+        assert_eq!(children[0]["state"], "running");
+        assert_eq!(children[0]["steps"], 1);
+        assert_eq!(children[0]["currentStep"], "读取测试文件");
+        assert_eq!(children[0]["result"], "");
+        assert!(children[0]["started"].is_i64());
+        assert!(children[0].get("finished").is_some_and(V::is_null));
+        assert_eq!(children[1]["id"], done);
+        assert_eq!(children[1]["state"], "done");
+        assert_eq!(children[1]["steps"], 3);
+        assert_eq!(children[1]["result"], "入口正常");
+        assert!(children[1]["finished"].is_i64());
+        assert_eq!(children[0].as_object().unwrap().len(), 10);
+        assert!(!data.to_string().contains("不得泄露"));
+        assert_eq!(data["runs"][0]["steps"], 0);
+    }
+
+    #[test]
+    fn activity_distinguishes_queued_children_and_actual_activation_time() {
+        let db = workspace();
+        let id = crate::agent_children::enqueue(&db, 2, "检查入口", "等待并发空位").unwrap();
+        db.execute("UPDATE agent_children SET started=1 WHERE id=?", [id]).unwrap();
+        let queued = activity(&db, "a").unwrap();
+        assert_eq!(queued["children"][0]["id"], id);
+        assert_eq!(queued["children"][0]["state"], "queued");
+        assert_eq!(queued["children"][0]["started"], 1);
+        assert_eq!(queued["children"][0]["finished"], V::Null);
+        assert_eq!(queued["children"][0]["steps"], 0);
+        let before = crate::store::now();
+        crate::agent_children::activate(&db, id).unwrap();
+        let running = activity(&db, "a").unwrap();
+        assert_eq!(running["children"][0]["state"], "running");
+        assert!(running["children"][0]["started"].as_i64().unwrap() >= before);
+        crate::agent_children::settle(&db, 2, "stopped").unwrap();
+        let stopped = activity(&db, "a").unwrap();
+        assert_eq!(stopped["children"][0]["state"], "stopped");
+        assert!(stopped["children"][0]["finished"].is_i64());
+    }
+
+    #[test]
     fn changes_keep_distinct_paths_and_exclude_undone_or_unapplied_edits() {
         let db = workspace();
         db.execute_batch(
@@ -376,6 +447,8 @@ mod tests {
     #[test]
     fn moving_a_chat_or_rebinding_a_directory_invalidates_old_run_records() {
         let db = workspace();
+        let child = crate::agent_children::start(&db, 2, "检查源码", "核对旧目录").unwrap();
+        crate::agent_children::finish(&db, child, "done", 1, "旧目录检查完成").unwrap();
         db.execute_batch(
             r#"INSERT INTO code_context VALUES(2,'p','apply','["old.ts"]');
                INSERT INTO agent_steps(mid,seq,title,tool,state,input,output,changes) VALUES
@@ -387,7 +460,8 @@ mod tests {
         assert_eq!(original["runs"].as_array().unwrap().len(), 1);
         assert_eq!(original["paths"].as_array().unwrap().len(), 1);
         assert_eq!(original["changes"].as_array().unwrap().len(), 1);
-        let empty = json!({"runs":[],"paths":[],"changes":[]});
+        assert_eq!(original["children"].as_array().unwrap().len(), 1);
+        let empty = json!({"runs":[],"paths":[],"changes":[],"children":[]});
         // Rebinding must remain blocked while a project task is running.
         assert!(db
             .execute("UPDATE projects SET root='new-root' WHERE id='p'", [])

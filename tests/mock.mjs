@@ -1,6 +1,7 @@
 import http from "node:http";
 import { exportPage, webExportModel } from "./mock-web-export.mjs";
 import { mockAgentTabs } from "./mock-agent-tabs.mjs";
+import { mockSubagents, subagentProbe } from "./mock-subagents.mjs";
 import {
   boundBuild,
   delivery,
@@ -12,6 +13,8 @@ import {
   repackageTask,
 } from "./mock-project-decision.mjs";
 const server = http.createServer((req, res) => {
+  if (req.method === "HEAD" && req.url.startsWith("/subagents/"))
+    return subagentProbe(req.url.slice("/subagents/".length), res);
   if (req.url.startsWith("/web-export/")) return exportPage(req, res);
   // Local-only browser fixture. No external resources, form submissions or
   // real accounts are involved. The page exposes only synthetic test data.
@@ -205,6 +208,7 @@ const server = http.createServer((req, res) => {
   req.on("data", (t) => (bytes += t));
   req.on("end", () => {
     const data = JSON.parse(bytes);
+    if (data.model === "subagents") return mockSubagents(data, res);
     if (mockProjectDecision(data, res)) return;
     if (data.model === "agent-tabs") return mockAgentTabs(data, res);
     if (data.model === "web-exports") return webExportModel(data, res);

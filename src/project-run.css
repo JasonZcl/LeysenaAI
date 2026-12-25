@@ -313,6 +313,118 @@
   padding: 2px 15px 13px;
   overflow-wrap: anywhere;
 }
+.projectDelegate {
+  display: grid;
+  gap: 8px;
+  padding-top: 7px;
+  min-width: 0;
+}
+.projectDelegateRows {
+  display: grid;
+  gap: 8px;
+  max-height: min(55vh, 440px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.projectDelegateCounts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.projectDelegateRows > section {
+  padding: 9px 11px;
+  border-left: 2px solid var(--line);
+  border-radius: 0 8px 8px 0;
+  background: color-mix(in srgb, var(--muted) 5%, transparent);
+  min-width: 0;
+}
+.projectDelegateHeading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+.projectDelegateHeading > svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--muted);
+}
+.projectDelegateHeading > strong {
+  font-weight: 550;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.projectDelegateHeading > small {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.projectDelegate [data-state="failed"] {
+  border-left-color: var(--danger);
+}
+.projectDelegate [data-state="running"] {
+  border-left-color: var(--accent);
+}
+.projectDelegate [data-state="queued"] {
+  border-left-color: #b88632;
+  border-left-style: dashed;
+}
+.projectDelegate [data-state="queued"] .projectDelegateHeading > svg {
+  color: #b88632;
+}
+:root[data-mode="dark"] .projectDelegate [data-state="queued"] {
+  border-left-color: #d4a35e;
+}
+:root[data-mode="dark"]
+  .projectDelegate
+  [data-state="queued"]
+  .projectDelegateHeading
+  > svg {
+  color: #d4a35e;
+}
+.projectDelegateTask {
+  margin: 5px 0 2px;
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.65;
+}
+.projectDelegateResult {
+  margin-top: 7px;
+}
+.projectDelegateResult > summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  list-style: none;
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+}
+.projectDelegateResult > summary::-webkit-details-marker {
+  display: none;
+}
+.projectDelegateResult > summary > svg {
+  width: 12px;
+  height: 12px;
+}
+.projectDelegateResult[open] > summary > svg {
+  transform: rotate(90deg);
+}
+.projectDelegateResult .projectRunOutput {
+  font-family: inherit;
+  unicode-bidi: plaintext;
+}
 .projectRunOutput {
   margin: 9px 0;
   padding: 11px 12px;

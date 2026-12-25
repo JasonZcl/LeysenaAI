@@ -236,6 +236,12 @@ export async function run() {
       !button("使用 API 密钥连接");
     await wait(() => cleanChat() && !!button("模型连接"), "home");
     await report("home");
+    if (previewMode === "subagents") {
+      const { checkSubagents } = await import("./smoke-subagents");
+      await checkSubagents({ wait, button, set, settingsPage, closeSettings });
+      await report("ok");
+      return;
+    }
     if (previewMode === "web-export") {
       const { checkWebExport } = await import("./smoke-web-export");
       await checkWebExport({ wait, button, set });

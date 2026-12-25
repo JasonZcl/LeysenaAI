@@ -139,6 +139,17 @@
   margin-top: 26px;
   max-width: 420px;
 }
+.subagentConcurrencySetting {
+  flex-wrap: wrap;
+}
+.subagentConcurrencySetting input {
+  flex: 0 1 180px;
+  width: 180px;
+  min-width: 0;
+}
+.subagentConcurrencySetting input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
 .appSettingsShortcuts p {
   display: flex;
   justify-content: space-between;

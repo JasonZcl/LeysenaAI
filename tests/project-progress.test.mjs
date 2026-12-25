@@ -3,9 +3,34 @@ import assert from "node:assert/strict";
 import {
   displayProjectPath,
   elapsedTime,
+  projectRefresh,
   projectStatus,
   projectStepProblem,
 } from "../src/project-progress.ts";
+
+test("project status coalesces concurrent child events and drains the last update", async () => {
+  const reads = [];
+  const refresh = projectRefresh(
+    () => new Promise((resolve) => reads.push(resolve)),
+  );
+  const initial = refresh.request();
+  for (let n = 0; n < 1000; n++) assert.equal(refresh.request(), initial);
+  assert.equal(reads.length, 1);
+  assert.equal(refresh.idle(), false);
+  reads[0]();
+  await Promise.resolve();
+  assert.equal(reads.length, 2);
+  reads[1]();
+  await initial;
+  assert.equal(refresh.idle(), true);
+  const last = refresh.request();
+  refresh.request();
+  refresh.dispose();
+  reads[2]();
+  await last;
+  await refresh.request();
+  assert.equal(reads.length, 3);
+});
 
 const request = {
   phase: "waiting",
@@ -25,8 +50,8 @@ test("turn time is readable across minutes, hours and clock corrections", () => 
 
 test("project paths display drive and UNC paths without changing normal paths", () => {
   assert.equal(
-    displayProjectPath("\\\\?\\E:\\Jason\\MyGit\\LeysenaAI"),
-    "E:\\Jason\\MyGit\\LeysenaAI",
+    displayProjectPath("\\\\?\\E:\\work\\demo\\app"),
+    "E:\\work\\demo\\app",
   );
   assert.equal(displayProjectPath("\\\\?\\c:\\项目"), "c:\\项目");
   for (const unc of ["UNC", "unc"]) {
