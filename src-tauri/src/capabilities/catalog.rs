@@ -32,8 +32,8 @@ fn compact(choice: &V) -> V {
         "declared":options["effortSource"] == "catalog"})
 }
 
-fn unpack(data: &V) -> Controls<'_> {
-    let efforts: Vec<_> = data["levels"]
+fn unpack<'a>(p: &Profile, model: &str, data: &'a V) -> Controls<'a> {
+    let mut efforts: Vec<_> = data["levels"]
         .as_array()
         .into_iter()
         .flatten()
@@ -41,6 +41,12 @@ fn unpack(data: &V) -> Controls<'_> {
         .filter(|id| crate::model::valid_option(id))
         .take(32)
         .collect();
+    // Older builds cached speculative options. Only keep fallback values
+    // that still exist in the current rules, including when offline.
+    if provider(p) == Provider::Unknown && data["declared"] != true && !efforts.is_empty() {
+        let fallback = super::gateway_rules(p, model);
+        efforts.retain(|level| fallback.efforts.contains(level));
+    }
     let default = data["default"].as_str().filter(|id| efforts.contains(id));
     Controls {
         efforts,
@@ -80,7 +86,8 @@ pub fn finish(
         let mut restored = false;
         for model in models {
             if let Some(data) = lookup(db, id, text(model, "model"))? {
-                render(model, provider(p) == Provider::Unknown, &unpack(&data));
+                let controls = unpack(p, text(model, "model"), &data);
+                render(model, provider(p) == Provider::Unknown, &controls);
                 restored = true;
             }
         }
@@ -123,5 +130,5 @@ pub fn bind(db: &Connection, id: &str, p: &mut Profile) -> Result<()> {
 pub(super) fn bound(p: &Profile) -> Option<Controls<'_>> {
     let entry = &p.options["_catalog"];
     (entry["model"] == p.model && entry["protocol"] == p.protocol && entry["url"] == p.url)
-        .then(|| unpack(&entry["controls"]))
+        .then(|| unpack(p, &p.model, &entry["controls"]))
 }

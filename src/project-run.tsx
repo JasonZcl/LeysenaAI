@@ -817,6 +817,18 @@ export function ProjectRun({
               role="status"
               data-agent-phase={progress?.phase}
             >
+              {progress?.phase === "waiting" &&
+                !progress.paused &&
+                !progress.retry &&
+                status?.metrics && (
+                  <img
+                    className="projectWaitLogo"
+                    src="/logo.png"
+                    width={18}
+                    height={18}
+                    alt=""
+                  />
+                )}
               {status?.label}
             </span>
           )}

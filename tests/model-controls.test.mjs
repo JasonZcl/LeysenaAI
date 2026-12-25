@@ -97,8 +97,24 @@ test("native catalog defaults and an effort-only reset preserve the speed choice
     serviceTier: "fast",
   });
   assert.equal(next.gatewayOptions, false);
-  const reset = editGeneration(next, native, { reasoningEffort: "" });
-  assert.equal(modelControls(native, reset).summary, "Fast · medium");
+  const controls = modelControls(native, next);
+  assert.equal(controls.effortValues[0], "");
+  assert.equal(controls.effortValues[controls.effortIndex], "max");
+  const explicit = editGeneration(next, native, { reasoningEffort: "medium" });
+  const explicitControls = modelControls(native, explicit);
+  assert.equal(
+    explicitControls.effortValues[explicitControls.effortIndex],
+    "medium",
+  );
+  assert.notEqual(explicitControls.effortIndex, 0);
+  const reset = editGeneration(next, native, {
+    reasoningEffort: controls.effortValues[0],
+  });
+  const restored = modelControls(native, reset);
+  assert.equal(reset.reasoningEffort, "");
+  assert.equal(reset.serviceTier, "fast");
+  assert.equal(restored.effortIndex, 0);
+  assert.equal(restored.summary, "Fast · medium");
 });
 
 test("a refreshed gateway exposes new levels without changing a saved max or Fast", () => {
@@ -157,6 +173,37 @@ test("single optional levels remain selectable and clearable", () => {
     assert.equal(reset.gatewayOptions, false);
     assert.equal(modelControls(model, reset).effortLabel, "Default");
   }
+});
+
+test("stale fallback options cannot offer Ultra unless the gateway lists it", () => {
+  const options = {
+    ...choices,
+    supportedReasoningEfforts: [
+      ...choices.supportedReasoningEfforts,
+      { reasoningEffort: "ultra" },
+    ],
+  };
+  const fallback = {
+    ...plain,
+    compatibility: { ...options, effortSource: "fallback" },
+  };
+  assert.deepEqual(
+    modelControls(fallback, draft).effortValues,
+    modelControls(gateway, draft).effortValues,
+  );
+  const saved = editGeneration(draft, fallback, {
+    reasoningEffort: "max",
+    serviceTier: "fast",
+  });
+  assert.equal(modelControls(fallback, saved).summary, "Fast · max");
+  const catalog = {
+    ...plain,
+    compatibility: { ...options, effortSource: "catalog" },
+  };
+  const selected = editGeneration(saved, catalog, { reasoningEffort: "ultra" });
+  assert.equal(modelControls(catalog, selected).summary, "Fast · ultra");
+  assert.equal(modelControls(fallback, selected).incompatible, true);
+  assert.equal(modelControls(fallback, selected).summary, "");
 });
 
 test("a native catalog narrowing never presents a replacement as selected", () => {

@@ -180,7 +180,9 @@ export async function checkWorkspace(
       document.activeElement === address(),
     "command-browser",
   );
-  click("关闭浏览器");
+  if (document.querySelector('.browserToolbar [aria-label="关闭浏览器"]'))
+    throw Error("browser toolbar should not have a close button");
+  click("关闭标签页");
   await wait(
     () => !document.querySelector(".browserPane"),
     "empty-browser-close",
@@ -327,7 +329,7 @@ export async function checkWorkspace(
   await wait(() => loaded(target), "browser-back");
   click("前进");
   await wait(() => loaded(first) && tabs().length === 1, "browser-forward");
-  click("关闭浏览器");
+  click("关闭标签页");
   await wait(() => !document.querySelector(".browserPane"), "browser-close");
   link("bot")!.click();
   await wait(() => loaded(target), "browser-reopen");
@@ -393,7 +395,14 @@ export async function checkWorkspace(
   if ((await popups()) !== 0) throw Error("hidden webview opened a popup");
   tabs()[count].click();
   await wait(() => loaded(pages[0]), "first-popup-preserved");
-  click("关闭浏览器");
+  for (let remaining = tabs().length; remaining > 1; remaining--) {
+    click("关闭标签页");
+    await wait(
+      () => tabs().length === remaining - 1,
+      `browser-close-to-${remaining - 1}-tabs`,
+    );
+  }
+  click("关闭标签页");
   await wait(() => !document.querySelector(".browserPane"), "browser-done");
 }
 
@@ -535,6 +544,62 @@ export async function checkProjectImages({
   const plain = await completed("ordinary-images", 8, "已收到图片");
   if (plain.tool) throw Error("ordinary image task used project tools");
   await wait(atBottom, "image-attachments-cleared-at-bottom");
+  const imageMessage = () =>
+    [...document.querySelectorAll<HTMLElement>("article.user .bubble")].find(
+      (bubble) =>
+        bubble.querySelector(".plain")?.textContent === "只描述这两张截图",
+    );
+  await wait(() => {
+    const bubble = imageMessage();
+    if (!bubble) return false;
+    const images = [...bubble.querySelectorAll<HTMLImageElement>(
+      ".messagePictures .messageThumb img",
+    )];
+    return (
+      images.length === 2 &&
+      images.every((img) => img.complete && img.naturalWidth > 0) &&
+      images.map((img) => img.alt).join(",") === "图一.png,图二.png" &&
+      !bubble.querySelector(".chip")
+    );
+  }, "sent-images-inline-and-ordered");
+  const bubble = imageMessage()!;
+  const thumbs = bubble.querySelectorAll<HTMLButtonElement>(
+    ".messagePictures button.messageThumb",
+  );
+  const textBox = bubble.querySelector(".plain")!.getBoundingClientRect();
+  const thumbBox = thumbs[1].getBoundingClientRect();
+  if (
+    thumbBox.width <= 0 ||
+    thumbBox.height <= 0 ||
+    thumbBox.bottom > textBox.top + 1 ||
+    Math.abs(thumbBox.right - textBox.right) > 2
+  )
+    throw Error("sent image thumbnails must align above the user bubble");
+  const selectedImage = thumbs[1].querySelector("img")!.src;
+  thumbs[1].click();
+  await wait(() => {
+    const previews = document.querySelectorAll<HTMLImageElement>(
+      ".preview .previewImg",
+    );
+    return (
+      previews.length === 1 &&
+      previews[0].src === selectedImage &&
+      previews[0].complete &&
+      previews[0].naturalWidth > 0
+    );
+  }, "sent-image-click-preview");
+  document.dispatchEvent(
+    new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+    }),
+  );
+  await wait(
+    () => !document.querySelector(".preview .previewImg"),
+    "sent-image-preview-closed",
+  );
+  await wait(atBottom, "sent-image-preview-scroll-preserved");
   // Synthetic wheel events don't move the native scroll position.
   panel().dispatchEvent(new WheelEvent("wheel", { deltaY: -120 }));
   panel().scrollTop -= 120;

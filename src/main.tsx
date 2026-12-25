@@ -6,11 +6,13 @@ import {
   requireCodeContext,
   type CodeContext,
 } from "./actions";
+import { projectCommandIntent } from "./project-command";
 import { ProjectRun } from "./project-run";
 import { displayProjectPath } from "./project-progress";
 import { ChatStreams } from "./chat-stream";
 import { chatListComponents, useChatScroll } from "./chat-scroll";
 import { useChatSummary } from "./chat-summary";
+import { MessagePictures } from "./MessagePictures";
 import { StreamingBody } from "./streaming-body";
 import { BrowserShell, useBrowserPane } from "./browser-pane";
 import { CommandMenu } from "./command-menu";
@@ -61,7 +63,6 @@ import {
   Clock3,
   Copy,
   FileText,
-  Files,
   FolderClosed,
   Globe,
   House,
@@ -117,10 +118,11 @@ import "./composer-controls.css";
 const nav = [
   ["工作台", House],
   ["任务中心", ListChecks],
-  ["成果库", Files],
   ["资料库", BookOpen],
   ["定时任务", Clock3],
 ] as const;
+const libraryPage = 2;
+const jobsPage = 3;
 const logo = "/logo.png";
 const mod = navigator.platform.includes("Mac") ? "⌘" : "Ctrl+";
 const compactWindow = window.matchMedia("(max-width: 1079px)");
@@ -302,7 +304,7 @@ function App() {
     if (tool === "browser" && !activeFolder?.root)
       return info("请先进入已绑定代码目录的项目，再使用独立浏览器。");
     if (tool === "schedule") {
-      go(4);
+      go(jobsPage);
       return;
     }
     write((prev) => ({
@@ -617,7 +619,7 @@ function App() {
     ];
     const savedFile = () => {
       refresh();
-      info("已保存到成果库，可按分析文件筛选");
+      info("已保存到资料库 · 生成成果，可按分析文件筛选");
     };
     window.addEventListener("analysis-saved", savedFile);
     const fail = (e: PromiseRejectionEvent) => {
@@ -839,7 +841,7 @@ function App() {
         fixedModel: profile.model,
         project: activeFolder?.kind === "project" ? activeFolder.id : "",
       });
-      go(4);
+      go(jobsPage);
       return;
     }
     if (!profile) {
@@ -1028,7 +1030,11 @@ function App() {
       m.workflow == null &&
       !!activeFolder?.root &&
       previous?.user === 1 &&
-      previous.pictures > 0 &&
+      (previous.pictures > 0 ||
+        (m.resumeKind === "chat" &&
+          m.state === "done" &&
+          (m.id === lastMessage?.id ||
+            projectCommandIntent(previous.body) === "execute"))) &&
       previous.id + 1 === m.id;
     const content =
       bot && m.state === "done" ? (
@@ -1075,30 +1081,30 @@ function App() {
               )}
             </div>
           )}
-          {!!m.user && (m.pictures > 0 || m.filenames !== "[]") && (
+          {!!m.user && m.pictures > 0 && (
+            <MessagePictures
+              key={`${id}:${m.id}`}
+              mid={m.id}
+              count={m.pictures}
+              onPreview={show}
+            />
+          )}
+          {!!m.user && m.filenames !== "[]" && (
             <button
+              type="button"
               className="chip"
               onClick={async () => {
                 const version = visit.current;
-                const [r] = await api<{ files: string; images: string }[]>(
-                  "attachments",
-                  { mid: m.id },
-                );
+                const [r] = await api<{ files: string }[]>("attachments", {
+                  mid: m.id,
+                });
                 if (visit.current !== version || idRef.current !== id) return;
                 if (!r) return info("原消息已移除");
-                show({
-                  pictures: JSON.parse(r.images),
-                  files: JSON.parse(r.files),
-                });
+                show({ pictures: [], files: JSON.parse(r.files) });
               }}
             >
               <Paperclip />
-              {[
-                ...JSON.parse(m.filenames),
-                m.pictures > 0 ? m.pictures + " 张图片" : "",
-              ]
-                .filter(Boolean)
-                .join(" · ")}
+              {JSON.parse(m.filenames).filter(Boolean).join(" · ")}
             </button>
           )}
           {projectReply ? (
@@ -1222,7 +1228,7 @@ function App() {
                     disabled={busy || sending || !!reading}
                     title={
                       reuseInProject
-                        ? "将原问题和图片带入项目编程，确认后再发送"
+                        ? "将原消息和附件带入项目编程，核对后再发送"
                         : "重新编辑"
                     }
                     onClick={async () => {
@@ -1524,7 +1530,7 @@ function App() {
             project={activeFolder?.kind === "project"}
             browserAvailable={!!activeFolder?.root}
             attach={attachFiles}
-            library={() => go(3)}
+            library={() => go(libraryPage)}
             select={selectTool}
             workflow={workflow}
           />
@@ -1928,16 +1934,19 @@ function App() {
             )}
             {composer}
           </>
-        ) : page === 1 || page === 2 ? (
+        ) : page === 1 ? (
           <Tasks
-            key={page}
             {...shared}
             start={() => home()}
-            artifacts={page === 2}
+            artifacts={false}
             show={(mid) => show({ mid })}
           />
-        ) : page === 3 ? (
-          <Library {...shared} attach={attach} />
+        ) : page === libraryPage ? (
+          <Library
+            {...shared}
+            attach={attach}
+            show={(mid) => show({ mid })}
+          />
         ) : (
           <Jobs
             {...shared}

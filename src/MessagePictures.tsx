@@ -1,0 +1,92 @@
+import React, { useEffect, useState } from "react";
+import { Image as ImageIcon, RefreshCw } from "lucide-react";
+import { api, type Attachment, type Picture } from "./core";
+
+type Props = {
+  mid: number;
+  count: number;
+  onPreview: (preview: { pictures: Picture[]; files: Attachment[] }) => void;
+};
+
+// Keep image data local to the mounted message, not in the entire chat history.
+export const MessagePictures = React.memo(function MessagePictures({
+  mid,
+  count,
+  onPreview,
+}: Props) {
+  const [pictures, setPictures] = useState<(Picture | null)[]>();
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    async function load() {
+      try {
+        const [row] = await api<{ images: string }[]>("attachments", { mid });
+        if (!active) return;
+        const images = JSON.parse(row?.images ?? "[]");
+        setPictures(Array.isArray(images) ? images : []);
+      } catch {
+        if (active) setPictures([]);
+      }
+    }
+    void load();
+    return () => {
+      active = false;
+    };
+  }, [mid, attempt]);
+
+  return (
+    <div className="messagePictures" role="group" aria-label="消息图片" aria-busy={!pictures}>
+      {Array.from({ length: count }, (_, index) => {
+        const picture = pictures?.[index];
+        const name = picture?.name || `图片 ${index + 1}`;
+        if (!pictures) {
+          return (
+            <span className="messageThumb" key={index} aria-hidden="true">
+              <ImageIcon />
+            </span>
+          );
+        }
+        if (!picture?.data || !picture.mediaType) {
+          return (
+            <button
+              key={index}
+              type="button"
+              className="messageThumb retryThumb"
+              title="图片加载失败，点击重试"
+              aria-label={`重新加载${name}`}
+              onClick={() => {
+                setPictures(undefined);
+                setAttempt((value) => value + 1);
+              }}
+            >
+              <RefreshCw /> 重试
+            </button>
+          );
+        }
+        return (
+          <button
+            key={index}
+            type="button"
+            className="messageThumb"
+            title={name}
+            aria-label={`查看大图：${name}`}
+            onClick={() => onPreview({ pictures: [picture], files: [] })}
+          >
+            <img
+              src={`data:${picture.mediaType};base64,${picture.data}`}
+              alt={name}
+              loading="lazy"
+              decoding="async"
+              onError={() =>
+                setPictures((items) =>
+                  items?.map((item, i) => (i === index ? null : item)),
+                )
+              }
+            />
+          </button>
+        );
+      })}
+    </div>
+  );
+});

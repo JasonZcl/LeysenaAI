@@ -66,16 +66,11 @@
   gap: 4px;
   min-width: 0;
 }
-.modelQuickPopover .modelQuickRefresh,
-.modelQuickPopover .modelQuickReset {
+.modelQuickPopover .modelQuickRefresh {
   width: 28px;
   height: 28px;
   flex: 0 0 auto;
   color: var(--muted);
-}
-.modelQuickReset svg {
-  width: 14px;
-  height: 14px;
 }
 .modelQuickPopover .modelQuickSpeed {
   width: 30px;

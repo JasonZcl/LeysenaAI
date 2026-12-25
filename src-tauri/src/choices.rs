@@ -164,6 +164,12 @@ mod tests {
         p.protocol = "responses".into();
         register(&db, "a", &p);
         register(&db, "b", &p);
+        refresh(
+            &db,
+            "b",
+            &p,
+            json!({"id":p.model, "supported_reasoning_efforts":["max"]}),
+        );
         let old = catalog::begin(&db, "a").unwrap();
         let mut result = refresh(
             &db,
@@ -451,11 +457,120 @@ mod tests {
             assert_eq!(choice["model"], profile.model);
             assert_eq!(choice["supportedReasoningEfforts"], json!([]));
             assert_eq!(choice["compatibility"]["serviceTiers"][0]["id"], "fast");
+            assert_eq!(choice["compatibility"]["effortSource"], "fallback");
             assert_eq!(
                 choice["compatibility"]["supportedReasoningEfforts"][4]["reasoningEffort"],
                 "max"
             );
+            assert_eq!(
+                choice["compatibility"]["supportedReasoningEfforts"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                5
+            );
             assert!(!catalog.to_string().contains("private error"));
+        }
+    }
+
+    #[test]
+    fn upgrade_repairs_only_speculative_ultra_in_chats_and_schedules() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        store::setup(&db).unwrap();
+        let mut p = profile();
+        p.protocol = "responses".into();
+        p.model = "gpt-6.3-astra".into();
+        for (id, declared, effort) in [
+            ("old", false, "ultra"),
+            ("supported", true, "ultra"),
+            ("selected", false, "high"),
+        ] {
+            register(&db, id, &p);
+            let data = json!({"gpt-6.3-astra":{"declared":declared,"levels":["low","medium","high","xhigh","max","ultra"],"fast":true}});
+            let options=json!({"model":p.model,"gatewayOptions":true,"reasoningEffort":effort,"serviceTier":"fast"}).to_string();
+            db.execute(
+                "INSERT INTO model_capabilities VALUES(?1,'t',?2)",
+                [id, &data.to_string()],
+            )
+            .unwrap();
+            db.execute("INSERT INTO chats(id,profile) VALUES(?1,?1)", [id])
+                .unwrap();
+            db.execute("INSERT INTO jobs(id,profile) VALUES(?1,?1)", [id])
+                .unwrap();
+            db.execute("INSERT INTO chat_options VALUES(?1,?2)", [id, &options])
+                .unwrap();
+            db.execute(
+                "INSERT INTO job_context(job,options) VALUES(?1,?2)",
+                [id, &options],
+            )
+            .unwrap();
+        }
+        store::setup(&db).unwrap();
+        store::setup(&db).unwrap();
+        for (id, level) in [("old", "max"), ("supported", "ultra"), ("selected", "high")] {
+            for sql in [
+                "SELECT options FROM chat_options WHERE chat=?",
+                "SELECT options FROM job_context WHERE job=?",
+            ] {
+                let raw: String = db.query_row(sql, [id], |row| row.get(0)).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<V>(&raw).unwrap(),
+                    json!({"model":p.model,"gatewayOptions":true,"reasoningEffort":level,"serviceTier":"fast"})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn offline_gateway_only_keeps_ultra_if_explicitly_advertised() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        store::setup(&db).unwrap();
+        let mut p = profile();
+        p.protocol = "responses".into();
+        p.model = "gpt-6.3-astra".into();
+        register(&db, "gateway", &p);
+        for (declared, levels, allowed) in [
+            (
+                false,
+                json!(["low", "medium", "high", "xhigh", "max", "ultra"]),
+                false,
+            ),
+            (true, json!(["max", "ultra"]), true),
+            (
+                true,
+                json!(["low", "medium", "high", "xhigh", "max"]),
+                false,
+            ),
+            (false, json!([]), false),
+        ] {
+            let ticket = catalog::begin(&db, "gateway").unwrap();
+            let old = json!({"gpt-6.3-astra":{"declared":declared,"default":null,"fast":true,"levels":levels}});
+            db.execute(
+                "UPDATE model_capabilities SET controls=?1 WHERE profile='gateway'",
+                [old.to_string()],
+            )
+            .unwrap();
+            let mut result = api_choices(&p, &p.model, Err("unavailable".into()));
+            catalog::finish(&db, "gateway", &ticket, &p, &mut result, false).unwrap();
+            let options = &result["models"][0]["compatibility"]["supportedReasoningEfforts"];
+            assert_eq!(
+                options
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["reasoningEffort"] == "ultra"),
+                allowed
+            );
+            p.select(
+                "",
+                &json!({"gatewayOptions":true,"reasoningEffort":"ultra","serviceTier":"fast"}),
+            )
+            .unwrap();
+            catalog::bind(&db, "gateway", &mut p).unwrap();
+            assert_eq!(capabilities::validate(&p).is_ok(), allowed);
+            let request = p.payload(&[], "").1;
+            assert_eq!(request["reasoning"]["effort"] == "ultra", allowed);
+            assert_eq!(request["service_tier"], "fast");
         }
     }
 

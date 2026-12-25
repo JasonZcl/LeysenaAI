@@ -179,6 +179,43 @@ fn upgrading_a_preview_keeps_chats_and_job_ownership() {
     );
 }
 #[test]
+fn library_feed_merges_before_paging_and_preserves_source_ids() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO chats(id,title) VALUES('c','项目例会');
+         INSERT INTO messages(id,chat,user,body,created,model,state,workflow) VALUES
+           (1,'c',0,'Alpha 成果正文',100,'demo','done',1),
+           (2,'c',0,'Alpha 已回收',300,'demo','done',1),
+           (3,'c',0,'Alpha 普通回复',400,'demo','done',NULL);
+         INSERT INTO library VALUES('1','资料.txt','Alpha 资料正文',100);
+         WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<49)
+         INSERT INTO library SELECT printf('d%02d',i),'其他资料','内容',200 FROM seq;",
+    )
+    .unwrap();
+    query(&mut db, &json!({"op":"organize","ids":[2],"trashed":true})).unwrap();
+
+    let first = query(&mut db, &json!({"op":"libraryFeed"})).unwrap();
+    let next = query(&mut db, &json!({"op":"libraryFeed","offset":50})).unwrap();
+    assert_eq!(first.as_array().unwrap().len(), 50);
+    assert_eq!(first[0]["id"], "d49");
+    assert_eq!(first[48]["id"], "d01");
+    assert_eq!(first[49]["entryType"], "artifact");
+    assert_eq!(first[49]["id"], 1);
+    assert_eq!(next.as_array().unwrap().len(), 1);
+    assert_eq!(next[0]["entryType"], "document");
+    assert_eq!(next[0]["id"], "1");
+
+    let matches = query(&mut db, &json!({"op":"libraryFeed","q":" alpha "})).unwrap();
+    assert_eq!(matches, json!([first[49], next[0]]));
+    let trash = query(&mut db, &json!({"op":"artifacts","trash":true})).unwrap();
+    assert_eq!(trash[0]["id"], 2);
+    let docs = query(&mut db, &json!({"op":"library","q":"alpha"})).unwrap();
+    assert_eq!(docs.as_array().unwrap().len(), 1);
+    assert_eq!(docs[0]["id"], "1");
+}
+
+#[test]
 fn filters_and_recycle_do_not_delete_chat_text() {
     let mut db = Connection::open_in_memory().unwrap();
     setup(&db).unwrap();

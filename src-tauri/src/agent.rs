@@ -101,6 +101,8 @@ pub struct Config {
     pub root: PathBuf,
     pub mode: String,
     pub approval: String,
+    // Composer intent is a prompt hint only, never a grant of permission.
+    command_task: bool,
     pub paths: Vec<String>,
 }
 
@@ -171,6 +173,7 @@ pub fn prepare(db: &Connection, project: &str, a: &V) -> Result<Config> {
         root,
         mode: mode.into(),
         approval: approval.into(),
+        command_task: mode == "apply" && a["agentCommandTask"] == true,
         paths,
     })
 }
@@ -833,20 +836,62 @@ fn claims_missing_access(message: &str) -> bool {
     static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"(?ix)
-            (?:我|本轮|本次|(?:当前|本次|本轮|这个)(?:会话|环境|对话|工作区|模式))
+            (?:我|本轮|本次|(?:当前|本次|本轮|这个)(?:会话|环境|对话|工作区|模式)(?:中|里)?)
             (?:当前|现在|目前|仍然|仍)?
             (?:
                 (?:是|为|处于|只有|仅有|仅具备|仅支持)?只读(?:分析能力|权限|模式|状态|能力|访问|检查[，。][^\n]{0,64}需要(?:进入|切换到)可编辑模式|[，。,.]|$)
-                |(?:没有|无|不具备|未获得|缺少|未提供)(?:可用的|直接|项目|本地)?
+                |(?:没有|无|不具备|未获得|缺少|未提供)(?:可用的|直接|项目)?(?:本地|本机)?
                 (?:文件编辑|文件写入|编辑文件|写入文件|修改文件|修改项目文件|写入|终端执行|终端|执行命令|命令执行|运行命令)
                 (?:的)?(?:能力|权限|工具|接口)
+                |(?:无法|不能|没法|无权)(?:直接)?(?:调用|使用|访问|打开)(?:你|您)?(?:的)?(?:本地|本机)?(?:终端|命令行|shell)
+                |(?:没有|未提供)(?:可用的?)?(?:本地|本机)?(?:终端|命令行|shell)(?:[，。,.]|$)
             )
             |(?:this|the\s+current)\s+(?:session|workspace|environment)\s+is\s+read[-\s]only
+            |I\s+(?:cannot|can't|am\s+unable\s+to)\s+(?:run|execute)\s+(?:(?:local|terminal|shell)\s+)?commands\b
             |I\s+(?:only\s+have\s+read[-\s]only\s+access|(?:have\s+no|lack|do\s+not\s+have|don't\s+have)\s+(?:write|terminal|shell|file[-\s]editing)\s+(?:tools?|permissions?|access))",
         )
         .unwrap()
     });
     CLAIM.is_match(message)
+}
+
+// Only reconsider a clear hand-off to the user, not a report of a missing
+// dependency, a failed step or legitimate setup instructions.
+fn command_handoff(message: &str) -> bool {
+    static BLOCKER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)
+            缺少|缺失|(?:未|没有)(?:安装|找到|配置|定义|提供证书)|找不到|不存在|失败|错误|拒绝
+            |(?:需要|请)(?:先)?(?:登录|安装|提供)|(?:请勿|不要|禁止)(?:运行|执行)
+            |\b(?:missing|failed|error|not\s+found|denied|not\s+installed)\b",
+        )
+        .unwrap()
+    });
+    static HANDOFF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?imx)
+            (?:你可以|您可以|请你|请您|请|手动|自行)[^。！？\n]{0,42}(?:执行|运行|粘贴|复制)
+            |(?:复制|粘贴|运行|执行)(?:以下|下列|下面的?|这段)(?:命令|脚本)
+            |^\s*```(?:powershell|pwsh|ps1|cmd|bat|shell|sh|bash|zsh)\s*\n
+            |\b(?:you\s+can|please)\s+(?:run|execute|paste|copy)\b|\brun\s+the\s+following\b",
+        )
+        .unwrap()
+    });
+    HANDOFF.is_match(message) && !BLOCKER.is_match(message)
+}
+
+fn missed_execution(
+    config: &Config,
+    successful_reads_only: bool,
+    denied: bool,
+    message: &str,
+) -> bool {
+    config.mode == "apply"
+        && successful_reads_only
+        && !denied
+        && ((config.command_task || config.approval == "fullAccess")
+            && claims_missing_access(message)
+            || config.command_task && command_handoff(message))
 }
 
 // A screenshot may prompt the model to assume this is a text-only chat.
@@ -874,9 +919,11 @@ fn missed_project_access(mode: &str, steps: i64, message: &str) -> bool {
     CLAIM.is_match(message)
 }
 
+const COMMAND_GUIDANCE: &str = "若用户委托实际打包、编译或运行测试等，请先核对项目配置和脚本，再按协议提交 run_command，由 LeysenaAI 按当前权限审批和执行。根据退出码、输出和产物核实结果，不要只让用户复制命令。只执行用户委托的部分。用户要自行操作的步骤（例如 Git 提交和推送）仅提供说明。若用户明确限制执行或遇到具体阻碍，请直接 finish 说明。";
+
 // Keep the correction paired like a tool result so trimming preserves it.
 // Its one-shot budget is independent of JSON format retries.
-fn remind_access(context: &mut Vec<V>, raw: &str, reminded: &mut bool) -> bool {
+fn remind_access(context: &mut Vec<V>, raw: &str, reminded: &mut bool, command: bool) -> bool {
     if *reminded {
         return false;
     }
@@ -884,10 +931,11 @@ fn remind_access(context: &mut Vec<V>, raw: &str, reminded: &mut bool) -> bool {
     let excerpt = if raw.len() <= 4096 {
         raw
     } else {
-        "上次答复称缺少项目操作权限，过长内容已省略。"
+        "上次答复过长，已省略。"
     };
+    let guidance = if command { COMMAND_GUIDANCE } else { "" };
     context.push(json!({"user":false,"body":excerpt}));
-    context.push(json!({"user":true,"body":"LeysenaAI 执行记录：项目目录已绑定。本轮尚未请求修改或运行命令，没有权限被拒绝。若需要核对源码，请按本轮开发者协议输出 list_files 或 search 的 JSON 操作，再用 read_file 查看相关文件。不要仅因用户附了截图就要求重新上传项目。仅按用户原始要求和本轮允许的操作继续，遵守审批限制。若只需分析、预览、无需改动或存在具体阻碍，请直接 finish 如实说明，不要为证明能力而执行操作。"}));
+    context.push(json!({"user":true,"body":format!("LeysenaAI 执行记录：项目目录已绑定。本轮尚未请求修改或运行命令，没有权限被拒绝。若需要核对源码，请按本轮开发者协议输出 list_files 或 search 的 JSON 操作，再用 read_file 查看相关文件。不要仅因用户附了截图就要求重新上传项目。仅按用户原始要求和本轮允许的操作继续，遵守审批限制。{guidance}若只需分析、预览、无需改动或存在具体阻碍，请直接 finish 如实说明，不要为证明能力而执行操作。")}));
     true
 }
 
@@ -903,8 +951,13 @@ pub async fn run(
     stop: CancellationToken,
     mut pause: watch::Receiver<bool>,
 ) -> Result<()> {
+    let guidance = if config.command_task {
+        COMMAND_GUIDANCE
+    } else {
+        ""
+    };
     let system = format!(
-        "{system}\n{}\n本机运行环境：{}；终端为 {}，起始目录是项目根目录。命令必须适用于此环境，使用非交互参数。\n优先参考文件（按需要重新读取）：{}",
+        "{system}\n{}\n本机运行环境：{}；终端为 {}，起始目录是项目根目录。命令必须适用于此环境，使用非交互参数。{guidance}\n优先参考文件（按需要重新读取）：{}",
         agent_protocol::instructions(&config.mode, config.approval == "fullAccess"),
         std::env::consts::OS,
         if cfg!(windows) { "Windows PowerShell" } else { "/bin/sh" },
@@ -969,18 +1022,18 @@ pub async fn run(
             let (title, action) = match step {
                 Step::Finish(message) => {
                     let missed_project = missed_project_access(&config.mode, seq, &message);
-                    let missed_execution = config.mode == "apply"
-                        && config.approval == "fullAccess"
-                        && successful_reads_only
-                        && !denied
-                        && claims_missing_access(&message)
-                        && pref(&connect(&ws.path)?, "approval")? == "fullAccess";
+                    // Never encourage another attempt under a changed policy.
+                    let missed_execution = missed_execution(&config, successful_reads_only, denied, &message)
+                        && pref(&connect(&ws.path)?, "approval")? == config.approval;
                     if missed_project || missed_execution {
-                        if remind_access(&mut context, &raw, &mut reminded) {
+                        let missed_command = missed_execution && config.command_task;
+                        if remind_access(&mut context, &raw, &mut reminded, missed_command) {
                             continue;
                         }
                         total.body = if missed_project {
                             "项目目录已绑定，但模型没有请求查看项目文件。本轮未核对源码、修改文件或运行测试。"
+                        } else if missed_command {
+                            "模型未向 LeysenaAI 提交终端命令，应用没有收到审批拒绝。本轮未执行命令或修改项目文件。"
                         } else {
                             "本轮允许编辑项目和运行命令，但模型没有发起这些请求，也没有收到权限拒绝。本轮未修改项目文件，未运行测试。"
                         }.into();
@@ -1245,8 +1298,13 @@ mod tests {
             "但当前会话只有只读分析能力，实际完成代码修改和回归测试需要具备项目文件编辑及终端执行能力的工作区。",
             "我目前没有文件编辑工具。",
             "当前环境没有终端执行权限。",
+            "但当前会话仍然没有本地终端执行权限，所以我无法直接替你完成打包，当前也没有生成新的安装包。",
+            "这个会话里我没法使用本机终端运行命令。",
+            "当前环境中我没有可用的本地终端执行权限。",
+            "当前会话没有本地终端，无法直接打包。",
             "This session is read-only.",
             "I don't have write access.",
+            "I cannot run shell commands in this environment.",
         ] {
             assert!(claims_missing_access(reply), "{reply}");
         }
@@ -1259,6 +1317,70 @@ mod tests {
             "The database is read-only.",
         ] {
             assert!(!claims_missing_access(reply), "{reply}");
+        }
+    }
+
+    #[test]
+    fn the_command_hint_cannot_enable_commands_in_restricted_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = project(&root);
+        let mut request =
+            json!({"codeMode":"apply","agentProject":"p","agentRoot":root,"agentApproval":"ask"});
+        assert!(!prepare(&db, "p", &request).unwrap().command_task);
+        request["agentCommandTask"] = json!("true");
+        assert!(!prepare(&db, "p", &request).unwrap().command_task);
+        request["agentCommandTask"] = json!(true);
+        for mode in ["apply", "inspect", "preview", "browser"] {
+            request["codeMode"] = json!(mode);
+            let config = prepare(&db, "p", &request).unwrap();
+            assert_eq!(config.command_task, mode == "apply");
+            assert!(needs_approval(
+                &config,
+                &json!("ask"),
+                "run_command",
+                &[],
+                false
+            ));
+        }
+    }
+
+    #[test]
+    fn only_correct_a_command_handoff_before_any_attempt_or_denial() {
+        let mut config = Config {
+            project: "p".into(),
+            root: PathBuf::new(),
+            mode: "apply".into(),
+            approval: "assist".into(),
+            command_task: true,
+            paths: vec![],
+        };
+        for message in [
+            "但当前会话仍然没有本地终端执行权限，所以我无法直接替你完成打包。",
+            "你可以直接在 PowerShell 中粘贴执行以下脚本。",
+            "请在项目根目录运行 npm test。",
+            "```powershell\nnpm run build\n```",
+            "Run the following commands in a terminal.",
+        ] {
+            assert!(missed_execution(&config, true, false, message), "{message}");
+            assert!(!missed_execution(&config, false, false, message));
+            assert!(!missed_execution(&config, true, true, message));
+            config.command_task = false;
+            assert!(!missed_execution(&config, true, false, message));
+            config.command_task = true;
+        }
+        for message in [
+            "当前项目未找到配置文件，请在其他目录运行。",
+            "缺少签名证书，你可以先运行以下命令。",
+            "The SDK is missing. Please run the setup script.",
+            "未安装构建依赖。\n```sh\nnpm install\n```",
+            "请不要运行这个命令。",
+            "项目没有定义测试脚本。",
+        ] {
+            assert!(
+                !missed_execution(&config, true, false, message),
+                "{message}"
+            );
         }
     }
 
@@ -1294,14 +1416,24 @@ mod tests {
         let mut context = vec![json!({"user":true,"body":"继续"})];
         let mut reminded = false;
         let oversized = "很长的权限说明".repeat(1000);
-        assert!(remind_access(&mut context, &oversized, &mut reminded));
+        assert!(remind_access(
+            &mut context,
+            &oversized,
+            &mut reminded,
+            false
+        ));
         assert_eq!(context[1]["user"], false);
         assert!(text(&context[1], "body").len() < 4096);
         assert_eq!(context[2]["user"], true);
         assert!(text(&context[2], "body").contains("只需分析"));
         assert!(text(&context[2], "body").contains("list_files"));
-        assert!(!remind_access(&mut context, "", &mut reminded));
+        assert!(!text(&context[2], "body").contains("run_command"));
+        assert!(!remind_access(&mut context, "", &mut reminded, true));
         assert_eq!(context.len(), 3);
+        let mut reminded = false;
+        assert!(remind_access(&mut context, "", &mut reminded, true));
+        assert!(text(&context[4], "body").contains("run_command"));
+        assert!(text(&context[4], "body").contains("审批"));
     }
 
     #[test]
@@ -1342,6 +1474,7 @@ mod tests {
             root: PathBuf::new(),
             mode: "apply".into(),
             approval: "assist".into(),
+            command_task: false,
             paths: vec![],
         };
         let mut change = Change {
@@ -1399,6 +1532,7 @@ mod tests {
             root: PathBuf::new(),
             mode: "apply".into(),
             approval: "fullAccess".into(),
+            command_task: true,
             paths: vec![],
         };
         let changes = [Change {

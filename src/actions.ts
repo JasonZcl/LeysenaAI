@@ -1,6 +1,10 @@
 import type { ApprovalMode } from "./approval";
 import type { Draft, Msg } from "./core";
 import { detect } from "./intent.ts";
+import {
+  projectCommandIntent,
+  withoutApprovalRequests,
+} from "./project-command.ts";
 
 export type CodeMode = "inspect" | "preview" | "apply" | "browser";
 function readOnlyCode(text: string) {
@@ -50,7 +54,7 @@ function fullAccessReadOnly(text: string) {
       request,
     );
   const alsoEdit =
-    /(?:并且?|然后|再|直接|顺便|帮我|[，,。；;？?\n])\s*(?:请|帮我|直接)?(?:改|修改|优化|修复|解决|处理|修好|搞定|修正|实现|运行)|\band\s+(?:fix|resolve|correct|implement|update)\b/i.test(
+    /(?:并且?|然后|再|直接|顺便|帮我|[，,。；;？?\n])\s*(?:请|帮我|直接)?(?:改|修改|优化|修复|解决|处理|修好|搞定|修正|实现|运行|(?:重新)?(?:打包|构建|编译))|\band\s+(?:fix|resolve|correct|implement|update)\b/i.test(
       request,
     );
   return (question || review) && !alsoEdit;
@@ -65,13 +69,9 @@ function fullAccessPreview(text: string) {
 // "不用再问我，直接改" negates a confirmation, not the edit. A preliminary
 // inspection is also different from an instruction to *only* inspect.
 function projectDirective(text: string) {
-  return text
+  return withoutApprovalRequests(text)
     .replace(
-      /(?:不用|不必|无需|不要|不需要|别)(?:再|重复|反复|每次|先|一直)*(?:问我|询问我?|让我确认|我确认|确认|审批)/g,
-      "",
-    )
-    .replace(
-      /先(?=(?:检查|分析|排查|看看|看一下|阅读)[^。！？?\n]{0,30}(?:然后|接着|再|并且?|之后|后)\s*(?:帮我|直接)?(?:改|修改|修复|解决|优化|处理|实现|运行|测试))/g,
+      /先(?=(?:检查|分析|排查|看看|看一下|阅读)[^。！？?\n]{0,30}(?:然后|接着|再|并且?|之后|后)\s*(?:帮我|直接)?(?:改|修改|修复|解决|优化|处理|实现|运行|测试|重新打包|打包|构建|编译))/g,
       "",
     )
     .replace(
@@ -95,7 +95,10 @@ export function projectCodeMode(
     text = request;
   }
   if (approval === "fullAccess") text = projectDirective(text);
+  const command = projectCommandIntent(text);
   if (
+    command === "advice" ||
+    command === "inspect" ||
     (approval === "fullAccess" && fullAccessReadOnly(text)) ||
     readOnlyCode(text) ||
     /\b(?:without|not\s+yet)\s+(?:running|executing|installing|uninstalling|building|compiling|deleting|removing|renaming|moving|committing|pushing|pulling|merging|deploying|starting|testing)\b/i.test(
@@ -117,7 +120,8 @@ export function projectCodeMode(
     return "preview";
   if (
     mode === "apply" ||
-    /删除|移除|运行|执行|安装|卸载|构建|编译|打包|重命名|移动|提交|推送|拉取|合并|部署|启动|\b(?:run|execute|install|uninstall|build|compile|delete|remove|rename|move|commit|push|pull|merge|deploy|start)\b|^(?:(?:请|帮我|继续)\s*)?测试(?:一下|项目|代码|功能|接口|\s|$)|^\s*(?:npm|pnpm|yarn|bun|cargo|dotnet|pytest|make|cmake|mvn|gradle|pip|uv)\s+(?:run\s+)?(?:test|check|build|install|add|remove|restore|publish)\b/i.test(
+    command === "execute" ||
+    /删除|移除|运行|执行|安装|卸载|构建|编译|打包|重命名|移动|提交|推送|拉取|合并|部署|启动|\b(?:run|execute|install|uninstall|build|compile|delete|remove|rename|move|commit|push|pull|merge|deploy|start)\b|^(?:(?:请|帮我|继续)\s*)?测试(?:一下|项目|代码|功能|接口|\s|$)/i.test(
       text,
     )
   )
@@ -380,6 +384,7 @@ function projectFeedback(body: string, ongoing: boolean) {
 }
 function wantsProjectWork(text: string) {
   return (
+    projectCommandIntent(text) === "execute" ||
     featureChange(text) ||
     issueFix(text) ||
     /(?:先|请|帮我)?(?:检查|分析|排查|定位)[^。！？?\n]{0,30}(?:然后|接着|再|并且?|之后|后)\s*(?:帮我|直接)?(?:修改|修复|解决|优化|修好)|\b(?:fix|improve|add|remove|update|implement)\b.{0,36}\b(?:buttons?|features?|menus?|UI|sidebar|export|import)\b/i.test(
@@ -388,7 +393,7 @@ function wantsProjectWork(text: string) {
     /(?:这个|当前|本|整个)?项目(?:里|中|的|有|还|需|能|代|编|$)|(?:处理|检查|运行|构建|启动|打包|测试|完善|优化|修复|分析|改进)(?:这个|本|当前|整个)?项目|运行测试|跑(?:一下)?测试|安装依赖|测试失败|报错|闪退|没反应|不起作用|有\s*bug|\b(?:bug|broken|failing tests?|run (?:the )?tests?|build (?:the )?project)\b/i.test(
       text,
     ) ||
-    /(?:直接|帮我|继续|接着|快点|赶紧|开始|抓紧|请你)(?:帮我|把它|全部|都|直接|继续|先|再|做完|快点)*(?:干完|搞定|改好|修改|改|优化|完善|修复|实现|执行|写回|处理完|操作)(?:[吧啊了下！!。，,\s]*$|.{0,16}阶段)|(?:按钮|侧栏|菜单|界面|页面).{0,12}(?:换成|改成|卡住|没用|失效|不显示)|^\s*(?:npm|pnpm|yarn|bun|cargo|dotnet|pytest|make|cmake|mvn|gradle|pip|uv)\s+(?:run\s+)?(?:test|check|build|install|add|remove|restore|publish)\b/i.test(
+    /(?:直接|帮我|继续|接着|快点|赶紧|开始|抓紧|请你)(?:帮我|把它|全部|都|直接|继续|先|再|做完|快点)*(?:干完|搞定|改好|修改|改|优化|完善|修复|实现|执行|写回|处理完|操作)(?:[吧啊了下！!。，,\s]*$|.{0,16}阶段)|(?:按钮|侧栏|菜单|界面|页面).{0,12}(?:换成|改成|卡住|没用|失效|不显示)/i.test(
       text,
     )
   );
@@ -487,6 +492,7 @@ export function codeRoute(
         followup(body),
     };
   if (!bound || tool || codeAgent === false || draft.workflow != null) return;
+  if (projectCommandIntent(body) === "advice") return;
   const feedback = projectFeedback(body, lastTool === "agent");
   if (contentRequest(draft, feedback)) return;
   // Only an existing project-agent context or the user's full-access
@@ -500,7 +506,8 @@ export function codeRoute(
     return { agent: true, inherit: lastTool === "agent" };
   if (wantsPage(body)) return;
   if (
-    continuesCodeTask(lastTool, tool, codeAgent, body) ||
+    (!draft.paths?.length &&
+      continuesCodeTask(lastTool, tool, codeAgent, body)) ||
     (lastTool === "agent" && !draft.paths?.length && feedback)
   )
     return { agent: lastTool === "agent", inherit: true };
@@ -512,7 +519,7 @@ export function codeRoute(
   ) {
     const inherit =
       lastTool === "code" &&
-      /上[面次轮述]|前[面一]|刚才|这些|那[些个]|这\s*\d+\s*[项个]|继续|接着|报告|方案|直接帮我/.test(
+      /上[面次轮述]|前[面一]|刚才|这些|那[些个]|这\s*\d+\s*[项个]|继续|接着|报告|方案|直接帮我|按(?:照)?(?:这个|此|刚才)/.test(
         body,
       );
     return { agent: true, inherit };
@@ -520,9 +527,8 @@ export function codeRoute(
   if (code) return { agent: false, inherit: false };
 }
 
-// Earlier versions sometimes routed an implementation request with screenshots
-// to ordinary chat. Walk back only over consecutive, empty continuations. The
-// first substantive user request decides the scope, never the assistant's text.
+// Recover a misrouted request only from consecutive user turns leading back
+// to a verified project run. Never infer instructions from the assistant.
 export function interruptedProjectTask(
   draft: CodeDraft,
   approval: ApprovalMode | undefined,
@@ -539,6 +545,7 @@ export function interruptedProjectTask(
     draft.images?.length
   )
     return;
+  let repeatedBuild: Msg | undefined;
   for (let i = messages.length - 1; i >= 2; i -= 2) {
     const reply = messages[i];
     const request = messages[i - 1];
@@ -562,12 +569,16 @@ export function interruptedProjectTask(
       continue;
     }
     const anchor = messages[i - 2];
+    const build =
+      projectCommandIntent(request.body) === "execute" &&
+      /打包|构建|编译|安装包|\b(?:re)?build\b/i.test(request.body);
+    const edit =
+      (projectFeedback(request.body, true) || wantsCode(request.body)) &&
+      (codeMode(request.body) === "apply" || issueFix(request.body));
     if (
       reply.resumeKind !== "chat" ||
       anchor.state !== "done" ||
-      (anchor.resumeKind !== "project" && anchor.resumeKind !== "inspection") ||
-      !(projectFeedback(request.body, true) || wantsCode(request.body)) ||
-      !(codeMode(request.body) === "apply" || issueFix(request.body))
+      (!build && (repeatedBuild || !edit))
     )
       return;
     const original = {
@@ -581,8 +592,23 @@ export function interruptedProjectTask(
       route?.agent &&
       !wantsProjectBrowser(request.body) &&
       resolveCodeMode(request.body, approval, true) === "apply"
-    )
-      return { anchorId: anchor.id, request, mode: "apply" as const };
+    ) {
+      if (anchor.resumeKind === "project" || anchor.resumeKind === "inspection")
+        return {
+          anchorId: anchor.id,
+          request: repeatedBuild ?? request,
+          mode: "apply" as const,
+        };
+      if (
+        !repeatedBuild &&
+        build &&
+        anchor.resumeKind === "chat" &&
+        /按(?:照)?(?:这个|此|上面|之前|刚才).{0,12}打包/.test(request.body)
+      ) {
+        repeatedBuild = request;
+        continue;
+      }
+    }
     return;
   }
 }

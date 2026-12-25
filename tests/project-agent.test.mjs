@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { projectCommandIntent } from "../src/project-command.ts";
 import {
   codeContinuation,
   continuesCodeTask,
@@ -161,6 +162,161 @@ test("bound full-access chat starts real project actions without a tool click", 
         body,
       );
     }
+  }
+});
+
+const firstBuild =
+  "你打包直接打这个目录下面，按照版本号打包E:\\workspace\\app\\release";
+const repeatBuild = "你重新按照这个打包吧";
+
+test("build and terminal requests take the same route in the composer and sender", () => {
+  for (const body of [
+    firstBuild,
+    repeatBuild,
+    "帮我重新打包",
+    "不用再问我直接打包",
+    "重新打包一份给我",
+    "帮我在本地打包一个 Windows 安装包",
+    "修复后重新打包测试",
+    "重新打包最新版",
+    "打一个安装包",
+    "执行一下上面的打包命令",
+    "打包",
+    "打个包吧",
+    "重新构建",
+    "请把这个项目打包到 release 下面",
+    "按版本号打包到这个文件夹",
+    "重新生成安装包",
+    "帮我出个安装包",
+    "重新编译",
+    "先检查一下然后重新打包",
+    "帮我重新打包，我打算上传代码，你告诉我git命令，我自己来",
+    "把测试跑一遍，运行打包脚本",
+    "跑一下单元测试",
+    "启动开发服务",
+    "执行上面的命令",
+    "npm run build:desktop",
+    "please rebuild the app",
+    "package this project",
+    "cargo check",
+  ]) {
+    assert.equal(projectCommandIntent(body), "execute", body);
+    for (const lastTool of [undefined, "", "code", "agent"]) {
+      const route = codeRoute(
+        { body, workflow: null },
+        "fullAccess",
+        true,
+        lastTool,
+      );
+      assert.equal(route?.agent, true, body);
+      for (const previous of ["inspect", "preview", "browser", undefined])
+        assert.equal(
+          resolveCodeMode(body, "fullAccess", true, previous),
+          "apply",
+          body,
+        );
+    }
+  }
+  const draft = { body: repeatBuild, workflow: null };
+  assert.equal(codeRoute(draft, "fullAccess", true, "code").inherit, true);
+  assert.equal(codeRoute(draft, "fullAccess", false, "agent"), undefined);
+  for (const policy of ["ask", "assist", "full", undefined]) {
+    assert.equal(codeRoute(draft, policy, true), undefined);
+    assert.equal(codeRoute(draft, policy, true, "agent").agent, true);
+    assert.equal(projectCodeMode(repeatBuild, policy), "apply");
+  }
+  for (const choice of [
+    { paths: ["src/main.ts"] },
+    { codeAgent: false },
+    { tool: "web" },
+    { workflow: 2 },
+  ])
+    assert.equal(
+      codeRoute({ ...draft, ...choice }, "fullAccess", true, "agent"),
+      undefined,
+    );
+});
+
+test("advice, status checks and unrelated packing never delegate a build", () => {
+  for (const body of [
+    "我打算上传代码，你告诉我git命令，我自己来",
+    "只给我打包命令",
+    "把打包命令发给我",
+    "不要重新打包",
+    "先别再打包了",
+    "打包好了没有",
+    "打包成功了",
+    "如何重新打包",
+    "怎么构建项目？",
+    "打包好了吗？",
+    "你会不会重新打包",
+    "是否可以打包",
+    "Don't rebuild the app",
+    "show me the commands to build the project",
+  ]) {
+    assert.notEqual(projectCommandIntent(body), "execute", body);
+    assert.equal(projectCodeMode(body, "fullAccess"), "inspect", body);
+    for (const last of ["agent", undefined]) {
+      const route = codeRoute(
+        { body, workflow: null },
+        "fullAccess",
+        true,
+        last,
+      );
+      if (route)
+        assert.equal(
+          resolveCodeMode(body, "fullAccess", route.agent),
+          "inspect",
+          body,
+        );
+    }
+  }
+  for (const body of [
+    "请把这些照片打包",
+    "请把这几个文件打包",
+    "帮我把附件打包成 zip",
+    "帮我打包行李",
+    "外卖重新打包吧",
+    "构建一份商业计划",
+    "翻译“你重新按照这个打包吧”",
+    "看看 https://example.test/?q=重新打包",
+    "解释一下打包",
+    "我已经打包了",
+  ])
+    assert.equal(
+      codeRoute({ body, workflow: null }, "fullAccess", true, "agent"),
+      undefined,
+      body,
+    );
+  assert.equal(projectCodeMode("先给我方案再打包", "fullAccess"), "preview");
+  assert.equal(projectCodeMode("只检查，不要打包", "fullAccess"), "inspect");
+});
+
+test("continue can recover old misrouted packaging turns only with a verified project anchor", () => {
+  const messages = interruptedHistory(firstBuild);
+  messages[1].pictures = 0;
+  messages[3].body = repeatBuild;
+  const draft = { body: "继续", workflow: null };
+  const recover = (rows) => interruptedProjectTask(draft, "fullAccess", rows);
+  assert.equal(recover(messages.slice(0, 3)).request.body, firstBuild);
+  for (const length of [5, 7, 9]) {
+    const found = recover(messages.slice(0, length));
+    assert.equal(found?.request.body, repeatBuild);
+    assert.equal(found.anchorId, 2);
+    assert.equal(found.mode, "apply");
+  }
+  for (const [i, patch] of [
+    [0, { resumeKind: null }],
+    [1, { body: "运行测试" }],
+    [1, { body: "无关的对话" }],
+    [1, { body: "不要打包" }],
+    [2, { resumeKind: null }],
+    [3, { body: "告诉我打包命令，我自己来" }],
+    [4, { resumeKind: null }],
+  ]) {
+    const rows = structuredClone(messages);
+    Object.assign(rows[i], patch);
+    assert.equal(recover(rows), undefined);
   }
 });
 

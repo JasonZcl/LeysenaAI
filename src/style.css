@@ -573,6 +573,65 @@ article {
   flex: 0 1 auto;
   max-width: 82%;
 }
+.user .messagePictures {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: flex-end;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.user .messageThumb {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  box-sizing: border-box;
+  width: 104px;
+  max-width: 100%;
+  height: 104px;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--shade);
+  color: var(--muted);
+  transition: border-color 0.15s ease;
+}
+.user button.messageThumb:not(.retryThumb) {
+  cursor: zoom-in;
+}
+.user button.messageThumb:hover,
+.user button.messageThumb:focus-visible {
+  border-color: var(--accent);
+}
+.user .messageThumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.user .retryThumb {
+  gap: 4px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.user .bubble > .chip {
+  display: flex;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 0 6px auto;
+  white-space: normal;
+}
+.user .messagePictures ~ .plain {
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: 100%;
+  margin-left: auto;
+}
+.user .messagePictures ~ .plain:empty {
+  display: none;
+}
 .user .plain {
   padding: 10px 17px;
   background: color-mix(in srgb, #557beb 13%, var(--bg));
@@ -729,15 +788,47 @@ pre {
   width: auto;
   padding: 6px 9px;
 }
+.libraryPage .libraryTabs {
+  margin-bottom: 16px;
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+.libraryTabs button {
+  padding: 8px 14px;
+  border-radius: 9px;
+}
+.libraryPage .libraryToolbar {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+.libraryToolbar > .grow {
+  display: none;
+}
+.libraryPage .libraryToolbar input[type="search"] {
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+}
+.libraryToolbar:focus-within {
+  border-color: var(--accent);
+}
+.libraryResults > .toolbar {
+  min-height: 0;
+  padding-bottom: 0;
+  border-bottom: 0;
+}
 .docgrid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(230px, 100%), 1fr));
   gap: 14px;
 }
 .docgrid button {
   display: flex;
   flex-direction: column;
   align-items: start;
+  min-width: 0;
   white-space: normal;
   text-align: left;
   padding: 18px;
@@ -747,21 +838,44 @@ pre {
   border-radius: 14px;
 }
 .docgrid span {
+  max-width: 100%;
   color: var(--muted);
   font-size: 13px;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
-.docgrid button:hover {
+.docgrid button:hover,
+.docgrid button:focus-visible {
   border-color: var(--accent);
 }
-.docgrid svg {
-  width: 23px;
-  height: 23px;
+.librarySource {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
   color: var(--accent);
+}
+.librarySource svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: currentColor;
+}
+.docgrid [data-source="artifact"] .librarySource {
+  background: var(--active);
+  padding: 3px 7px;
+  border-radius: 6px;
+}
+.libraryDate {
+  margin-top: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+.libraryPage .docgrid + button {
+  margin-top: 16px;
 }
 .task {
   display: flex;

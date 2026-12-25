@@ -1,11 +1,13 @@
 import {
   automaticCandidate,
   codeRoute,
+  followup,
   resolveCodeMode,
   declinesWeb,
   wantsPage,
   type CodeMode,
 } from "./actions";
+import { projectCommandIntent } from "./project-command";
 import { track } from "./activity";
 import { slashQuery } from "./composer-input";
 import { approvalMode, automaticWrite, type ApprovalMode } from "./approval";
@@ -178,6 +180,12 @@ export async function prepare(
     transient: [] as Attachment[],
     codeMode: intent || "",
     agent,
+    agentCommandTask:
+      agent &&
+      intent === "apply" &&
+      projectCommandIntent(
+        d.previousRequest && followup(d.body) ? d.previousRequest : d.body,
+      ) === "execute",
     agentProject: agent ? project?.id : undefined,
     agentRoot: agent ? project?.root : undefined,
     agentApproval: mode,

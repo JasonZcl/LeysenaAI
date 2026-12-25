@@ -64,8 +64,15 @@
   transform: rotate(90deg);
 }
 .projectLiveStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   color: var(--text);
   white-space: normal;
+}
+.projectWaitLogo {
+  flex: none;
+  object-fit: contain;
 }
 .projectRunSpinner {
   color: var(--accent);

@@ -580,7 +580,6 @@ function BrowserPane({
             () => workspace.expand(!full),
           )}
         {workspace && button("收起浏览器", <PanelRightClose />, workspace.hide)}
-        {button("关闭浏览器", <X />, close)}
       </div>
       {(invalid || group.limitReached || error) && (
         <div className="browserError" role="alert">

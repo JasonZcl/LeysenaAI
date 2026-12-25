@@ -6,14 +6,7 @@ import {
   type CSSProperties,
 } from "react";
 import { createPortal } from "react-dom";
-import {
-  ArrowLeft,
-  Check,
-  ChevronDown,
-  RefreshCw,
-  RotateCcw,
-  Zap,
-} from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, RefreshCw, Zap } from "lucide-react";
 import { api, type Profile } from "./core";
 import {
   modelCatalogConnection,
@@ -64,11 +57,12 @@ function QuickModelOptions({
     "right",
   );
   const [view, setView] = useState<"controls" | "models" | "speed">("controls");
-  const initial = peekModelCatalog(profile, value.model)?.value;
-  const [catalog, setCatalog] = useState<Catalog>(initial || { models: [] });
+  const [catalog, setCatalog] = useState<Catalog>(
+    () => peekModelCatalog(profile, value.model)?.value ?? { models: [] },
+  );
   const [catalogModel, setCatalogModel] = useState(value.model);
   const [activeModel, setActiveModel] = useState<ModelChoice | undefined>(
-    initial?.models.find((item) => item.model === value.model),
+    () => catalog.models.find((item) => item.model === value.model),
   );
   const [draft, setDraft] = useState(value);
   const draftRef = useRef(value),
@@ -109,24 +103,34 @@ function QuickModelOptions({
     value.gatewayOptions,
   ]);
 
+  const reading = useRef(false);
+  function showCatalog(model: string, next: Catalog) {
+    setCatalog(next);
+    setCatalogModel(model);
+    if (model === draftRef.current.model)
+      setActiveModel(next.models.find((item) => item.model === model));
+  }
   async function reload(model = draftRef.current.model, force = false) {
     const sequence = ++request.current;
     const cached = peekModelCatalog(profile, model);
     if (cached) {
-      setCatalog(cached.value);
-      setCatalogModel(model);
-      if (model === draftRef.current.model)
-        setActiveModel(
-          cached.value.models.find((item) => item.model === model),
-        );
+      showCatalog(model, cached.value);
       if (cached.fresh && !cached.updating && !force) {
+        reading.current = false;
         setLoading(false);
         setError("");
         return cached.value;
       }
     }
-    setLoading(true);
-    setError("");
+    // A usable snapshot stays interactive during automatic revalidation.
+    // Cold reads, manual model lookups and explicit refreshes retain feedback.
+    const background =
+      !force &&
+      model === draftRef.current.model &&
+      !!cached?.value.models.length;
+    reading.current = true;
+    setLoading(!background);
+    if (!background) setError("");
     try {
       const result = await readModelCatalog(
         profile,
@@ -135,29 +139,31 @@ function QuickModelOptions({
         force,
       );
       if (!mounted.current || sequence !== request.current) return;
-      setCatalog(result);
-      setCatalogModel(model);
-      if (model === draftRef.current.model)
-        setActiveModel(result.models.find((item) => item.model === model));
+      showCatalog(model, result);
       return result;
     } catch (cause) {
-      if (mounted.current && sequence === request.current)
+      if (!background && mounted.current && sequence === request.current)
         setError(String(cause));
     } finally {
-      if (mounted.current && sequence === request.current) setLoading(false);
+      if (mounted.current && sequence === request.current) {
+        reading.current = false;
+        setLoading(false);
+      }
     }
   }
+  function revalidateIfIdle() {
+    if (!reading.current && !working.current) void reload();
+  }
   useEffect(() => {
-    // Warm the current connection before the user opens its controls. The shared
-    // cache survives switching chats, and in-flight reads are joined on open.
+    // Prefetch independently of the popover's visibility.
     void reload(value.model);
   }, [value.model]);
   useEffect(() => {
-    if (open) void reload();
+    if (open) revalidateIfIdle();
   }, [open]);
   useEffect(() => {
     const resume = () => {
-      if (document.visibilityState === "visible") void reload();
+      if (document.visibilityState === "visible") revalidateIfIdle();
     };
     window.addEventListener("focus", resume);
     document.addEventListener("visibilitychange", resume);
@@ -532,28 +538,6 @@ function QuickModelOptions({
                     )}
                     <ChevronDown />
                   </button>
-                  {!selected?.compatibility &&
-                    !!draft.reasoningEffort &&
-                    hasEffort && (
-                      <button
-                        type="button"
-                        className="modelQuickReset"
-                        aria-label="恢复默认思考强度"
-                        title="恢复默认思考强度"
-                        disabled={blocked}
-                        onClick={() =>
-                          selected &&
-                          void apply(
-                            editGeneration(draftRef.current, selected, {
-                              reasoningEffort: "",
-                            }),
-                            selected,
-                          )
-                        }
-                      >
-                        <RotateCcw />
-                      </button>
-                    )}
                   {refresh}
                 </header>
                 {hasEffort && (

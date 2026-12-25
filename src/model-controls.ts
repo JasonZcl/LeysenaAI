@@ -25,7 +25,14 @@ export function modelControls(
   draft: Selection,
 ) {
   const options = selected?.compatibility ?? selected;
-  const efforts = options?.supportedReasoningEfforts || [];
+  const supplied = options?.supportedReasoningEfforts || [];
+  // Older gateway snapshots could list Ultra without provider confirmation.
+  const efforts =
+    selected?.compatibility?.effortSource === "fallback"
+      ? supplied.filter(
+          (option) => option.reasoningEffort.toLowerCase() !== "ultra",
+        )
+      : supplied;
   // Keep the provider's order and exact request IDs, including new levels.
   const levels = [
     ...new Set(efforts.map((option) => option.reasoningEffort).filter(Boolean)),
@@ -38,10 +45,11 @@ export function modelControls(
   const knownDefault = levels.includes(defaultEffort);
   const explicitOnlyLevel =
     levels.length === 1 && levels[0] === draft.reasoningEffort;
-  const effortValues = [
-    ...((!knownDefault || explicitOnlyLevel) && levels.length ? [""] : []),
-    ...levels,
-  ];
+  // The slider is also the way to clear an override. Keep the implicit
+  // default distinct from explicitly sending the provider's default level.
+  const canClearEffort =
+    levels.length > 1 || (levels.length === 1 && (!knownDefault || explicitOnlyLevel));
+  const effortValues = canClearEffort ? ["", ...levels] : levels;
   const defaultTier = options?.defaultServiceTier || "default";
   const speeds = [
     { value: "", label: "Default", description: "使用默认速度" },
@@ -82,7 +90,11 @@ export function modelControls(
     effortValues,
     effortValue,
     effortLabel: effortValue || "Default",
-    effortIndex: Math.max(0, effortValues.indexOf(effortValue)),
+    // Position the thumb on the saved choice, not the provider's effective level.
+    effortIndex: Math.max(
+      0,
+      effortValues.indexOf(incompatible ? "" : draft.reasoningEffort),
+    ),
     speeds,
     speedValue,
     speed,

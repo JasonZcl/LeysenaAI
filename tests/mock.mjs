@@ -65,6 +65,45 @@ const server = http.createServer((req, res) => {
     res.end("item,quantity\nA,18");
     return;
   }
+  if (req.url === "/id-only/v1/models") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(
+      JSON.stringify({
+        data: [{ id: "gpt-6.3-astra", name: "GPT-6.3 Astra" }],
+      }),
+    );
+  }
+  if (req.url === "/id-only/v1/responses" && req.method === "POST") {
+    let bytes = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => (bytes += chunk));
+    req.on("end", () => {
+      const data = JSON.parse(bytes);
+      if (
+        data.model !== "gpt-6.3-astra" ||
+        data.reasoning?.effort !== "max" ||
+        data.service_tier !== "fast" ||
+        "reasoning_effort" in data ||
+        "gatewayOptions" in data
+      ) {
+        res.writeHead(400);
+        return res.end();
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          status: "completed",
+          output: [
+            {
+              type: "message",
+              content: [{ type: "output_text", text: "收到兼容档位 max" }],
+            },
+          ],
+        }),
+      );
+    });
+    return;
+  }
   if (req.url === "/v1/models" || req.url === "/v1/api/balance") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(
@@ -259,7 +298,11 @@ const server = http.createServer((req, res) => {
       );
     }
     const directTask = "你直接帮我干完，代码这些你直接操作";
+    const packageTask = "你打包直接打这个目录下面，按照版本号打包";
+    const repackageTask = "你重新按照这个打包吧";
     const agentMarkers = [
+      repackageTask,
+      packageTask,
       directTask,
       "独立浏览器交互验证",
       "项目代理完整验证",
@@ -273,7 +316,9 @@ const server = http.createServer((req, res) => {
         (message) =>
           message.role === "user" &&
           typeof message.content === "string" &&
-          message.content.startsWith(marker),
+          (message.content.startsWith(marker) ||
+            (marker === repackageTask &&
+              message.content.includes("\n本次要求：" + marker))),
       ),
     );
     const agentMarker =
@@ -391,7 +436,54 @@ const server = http.createServer((req, res) => {
         return res.end();
       }
       let action = scenarios[agentMarker]?.[actions.length];
-      if (agentMarker === "独立浏览器交互验证") {
+      if (agentMarker === packageTask || agentMarker === repackageTask) {
+        const repeat = agentMarker === repackageTask;
+        // The follow-up contains no path. Require the previous user's actual
+        // versioning instruction, not just an assistant summary or a guess.
+        const hasTarget = data.messages.some(
+          (message) =>
+            message.role === "user" &&
+            typeof message.content === "string" &&
+            message.content.startsWith(packageTask + "\n") &&
+            /[\\/]code[\\/]release(?:\s|$)/.test(message.content),
+        );
+        if (
+          hasTarget &&
+          data.messages[0].content.includes("run_command") &&
+          data.messages[0].content.includes("根据退出码、输出和产物核实结果")
+        ) {
+          if (repeat && !actions.length) {
+            action = {
+              action: "finish",
+              message:
+                "但当前会话仍然没有本地终端执行权限，所以我无法直接替你完成打包，当前也没有生成新的安装包。",
+            };
+          } else if (
+            (!repeat && !actions.length) ||
+            (repeat &&
+              actions.length === 1 &&
+              current.includes("尚未请求修改或运行命令"))
+          ) {
+            // Exercise the real terminal without building or writing anything.
+            action = {
+              action: "run_command",
+              title: "核对临时打包项目",
+              command:
+                "node -e \"if(require('node:fs').readFileSync('demo.rs','utf8')!=='before')process.exit(1);console.log('release-fixture-verified')\"",
+              timeout_secs: 10,
+            };
+          } else if (
+            actions.at(-1)?.action === "run_command" &&
+            current.includes('"exit_code":0') &&
+            current.includes("release-fixture-verified")
+          ) {
+            action = {
+              action: "finish",
+              message: repeat ? "已沿用上一轮的打包目录" : "已核对打包目录",
+            };
+          }
+        }
+      } else if (agentMarker === "独立浏览器交互验证") {
         const browser = (op, params = {}) => ({
           action: "browser",
           title: "验证网页操作 · " + op,

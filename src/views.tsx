@@ -1164,22 +1164,65 @@ export function ChatEdit({
     </Modal>
   );
 }
+const librarySections = [
+  ["all", "全部"],
+  ["documents", "导入资料"],
+  ["artifacts", "生成成果"],
+  ["favorites", "我的收藏"],
+] as const;
+type LibrarySection = (typeof librarySections)[number][0];
+
 export function Library({
-  tick,
-  refresh,
-  info,
   attach,
-}: Shared & { attach: (v: Attachment) => void }) {
+  show,
+  ...shared
+}: Shared & {
+  attach: (v: Attachment) => void;
+  show: (id: number) => void;
+}) {
+  const { tick, refresh, info } = shared;
+  const [section, setSection] = useState<LibrarySection>("all");
   const [q, search] = useState(""),
     [doc, select] = useState<(Attachment & { id: string }) | null>(null),
     [busy, wait] = useState(false);
-  const { rows, more, load } = useRows<Doc>("library", { q }, tick);
+  async function previewDocument(d: Doc) {
+    const [item] = await api<(Attachment & { id: string })[]>("document", {
+      id: d.id,
+    });
+    if (!item) {
+      info("这份资料已不存在，请刷新后重试");
+      refresh();
+      return;
+    }
+    select(item);
+  }
   return (
-    <div className="page">
-      <div className="toolbar">
+    <div className="page libraryPage">
+      <div className="tabs libraryTabs" role="group" aria-label="资料分类">
+        {librarySections.map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            className={section === key ? "active" : ""}
+            aria-pressed={section === key}
+            onClick={() => setSection(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="toolbar libraryToolbar">
         <Search />
         <input
-          placeholder="搜索标题或正文"
+          type="search"
+          aria-label="搜索资料和成果"
+          placeholder={
+            section === "all"
+              ? "搜索资料、成果、正文或会话"
+              : section === "documents"
+                ? "搜索资料名称或正文"
+                : "搜索成果、正文、会话或模型"
+          }
           value={q}
           onChange={(e) => search(e.target.value)}
         />
@@ -1209,6 +1252,10 @@ export function Library({
                       await api("addDoc", doc);
                       count++;
                     }
+                    if (count > 0) {
+                      search("");
+                      setSection("documents");
+                    }
                     info("已导入 " + count + " 份资料");
                   },
                   true,
@@ -1221,33 +1268,24 @@ export function Library({
           />
         </label>
       </div>
-      <div className="docgrid">
-        {rows.map((d) => (
-          <button
-            key={d.id}
-            onClick={async () =>
-              select(
-                (await api<(Attachment & { id: string })[]>("document", d))[0],
-              )
-            }
-          >
-            <FileText />
-            <b>{d.name}</b>
-            <span>{d.preview}</span>
-            <small>
-              {when(d.created)} · {d.length} 字
-            </small>
-          </button>
-        ))}
-      </div>
-      {!rows.length && (
-        <Empty
-          icon={<Folder />}
-          title={q ? "没有匹配的资料" : "资料库还是空的"}
-          body="导入 Word、Excel、PPT、PDF、文本或 CSV，在对话中引用正文。"
+      {section === "all" || section === "documents" ? (
+        <LibraryGrid
+          section={section}
+          tick={tick}
+          q={q}
+          onDocument={previewDocument}
+          onArtifact={show}
+        />
+      ) : (
+        <Tasks
+          key={section}
+          {...shared}
+          artifacts
+          show={show}
+          libraryQuery={q}
+          favoritesOnly={section === "favorites"}
         />
       )}
-      {more && <button onClick={load}>加载更多</button>}
       {doc && (
         <Modal title="资料预览" close={() => select(null)} wide>
           <input
@@ -1287,8 +1325,7 @@ export function Library({
             <button
               className="primary"
               onClick={() => {
-                attach({ name: doc.name, text: doc.text });
-                select(null);
+                attach(doc);
               }}
             >
               <Paperclip />
@@ -1300,6 +1337,98 @@ export function Library({
     </div>
   );
 }
+
+type LibraryEntry =
+  | (Doc & { entryType?: "document" })
+  | (Pick<Doc, "name" | "created" | "preview"> & {
+      entryType: "artifact";
+      id: number;
+      favorite: number;
+      tool: string | null;
+    });
+
+function LibraryGrid({
+  section,
+  tick,
+  q,
+  onDocument,
+  onArtifact,
+}: {
+  section: "all" | "documents";
+  tick: number;
+  q: string;
+  onDocument: (doc: Doc) => Promise<void>;
+  onArtifact: (mid: number) => void;
+}) {
+  const { rows, more, load, loading, error } = useRows<LibraryEntry>(
+    section === "all" ? "libraryFeed" : "library",
+    { q },
+    tick,
+  );
+  return (
+    <>
+      <div className="docgrid" aria-busy={loading}>
+        {rows.map((row) => {
+          const artifact = row.entryType === "artifact";
+          const source = !artifact
+            ? "导入资料"
+            : row.tool === "snippet"
+              ? "代码片段"
+              : row.tool === "analysisFile"
+                ? "分析文件"
+                : "生成成果";
+          return (
+            <button
+              key={`${row.entryType ?? "document"}:${row.id}`}
+              data-source={row.entryType ?? "document"}
+              title={row.name}
+              onClick={() => {
+                if (row.entryType === "artifact") onArtifact(row.id);
+                else void onDocument(row);
+              }}
+            >
+              <small className="librarySource">
+                {artifact && row.favorite ? <Bookmark /> : <FileText />}
+                {source}
+                {artifact && !!row.favorite && " · 已收藏"}
+              </small>
+              <b>{row.name || "未命名成果"}</b>
+              <span>{row.preview}</span>
+              <small className="libraryDate">
+                {when(row.created)}
+                {!artifact && ` · ${row.length} 字`}
+              </small>
+            </button>
+          );
+        })}
+      </div>
+      {!rows.length && !loading && (
+        <Empty
+          icon={<Folder />}
+          title={
+            error
+              ? "资料加载失败"
+              : q.trim()
+                ? "没有匹配的结果"
+                : section === "all"
+                  ? "资料库还是空的"
+                  : "还没有导入资料"
+          }
+          body={
+            error ||
+            (q.trim()
+              ? "试试其他关键词或切换分类。"
+              : section === "all"
+                ? "导入的资料、生成的文档和收藏的回复都会显示在这里。"
+                : "导入 Word、Excel、PPT、PDF、文本或 CSV，在对话中引用正文。")
+          }
+        />
+      )}
+      {more && <button onClick={load}>加载更多</button>}
+    </>
+  );
+}
+
 export function Empty({
   title,
   body,
@@ -1317,23 +1446,17 @@ export function Empty({
     </div>
   );
 }
-export function Tasks({
-  artifacts,
-  meta,
-  open,
-  tick,
-  show,
-  start,
-  refresh,
-  info,
-}: Shared & {
-  start: () => void;
-  artifacts: boolean;
-  show: (id: number) => void;
-}) {
-  const [q, search] = useState(""),
+
+type TaskViewProps = Shared & { show: (id: number) => void } & (
+  | { artifacts: false; start: () => void }
+  | { artifacts: true; libraryQuery: string; favoritesOnly: boolean }
+);
+
+export function Tasks(props: TaskViewProps) {
+  const { artifacts, meta, open, tick, show, refresh, info } = props;
+  const [taskQuery, search] = useState(""),
     [id, filter] = useState("");
-  const [kind, type] = useState(""),
+  const [filterKind, type] = useState(""),
     [category, categorize] = useState(""),
     [project, group] = useState(""),
     [trash, bin] = useState(false),
@@ -1346,6 +1469,9 @@ export function Tasks({
     [model, byModel] = useState(""),
     [chat, byChat] = useState(""),
     [chats, options] = useState<Chat[]>([]);
+  const q = props.artifacts ? props.libraryQuery : taskQuery;
+  const favoritesOnly = props.artifacts && props.favoritesOnly;
+  const kind = favoritesOnly ? "favorites" : filterKind;
   useEffect(() => {
     if (artifacts) {
       void api<{ category: string }[]>("categories").then((a) =>
@@ -1377,40 +1503,47 @@ export function Tasks({
     tick,
   );
   return (
-    <div className="page">
+    <div className={artifacts ? "libraryResults" : "page"}>
       <div className="toolbar">
-        <Search />
-        <input
-          value={q}
-          onChange={(e) => search(e.target.value)}
-          placeholder={
-            artifacts ? "搜索会话、模型或成果名称" : "搜索任务、模型或文件名"
-          }
-        />
-        <select value={kind} onChange={(e) => type(e.target.value)}>
-          <option value="">所有类型</option>
-          {artifacts ? (
-            <>
-              <option value="favorites">我的收藏</option>
-              <option value="snippet">代码片段</option>
-              <option value="analysisFile">分析文件</option>
-            </>
-          ) : (
-            <>
-              <option value="special">隐藏普通对话</option>
-              <option value="scheduled">定时任务</option>
-              <option value="files">含文件</option>
-            </>
-          )}
-          <option value="docs">文档</option>
-          {Object.entries(toolLabels)
-            .filter(([k]) => k !== "voice")
-            .map(([k, s]) => (
-              <option key={k} value={k}>
-                {s}
-              </option>
-            ))}
-        </select>
+        {!artifacts && (
+          <>
+            <Search />
+            <input
+              value={q}
+              onChange={(e) => search(e.target.value)}
+              placeholder="搜索任务、模型或文件名"
+            />
+          </>
+        )}
+        {!favoritesOnly && (
+          <select
+            aria-label={artifacts ? "成果类型" : "任务类型"}
+            value={kind}
+            onChange={(e) => type(e.target.value)}
+          >
+            <option value="">所有类型</option>
+            {artifacts ? (
+              <>
+                <option value="snippet">代码片段</option>
+                <option value="analysisFile">分析文件</option>
+              </>
+            ) : (
+              <>
+                <option value="special">隐藏普通对话</option>
+                <option value="scheduled">定时任务</option>
+                <option value="files">含文件</option>
+              </>
+            )}
+            <option value="docs">文档</option>
+            {Object.entries(toolLabels)
+              .filter(([k]) => k !== "voice")
+              .map(([k, s]) => (
+                <option key={k} value={k}>
+                  {s}
+                </option>
+              ))}
+          </select>
+        )}
         {artifacts ? (
           <>
             <button
@@ -1422,13 +1555,13 @@ export function Tasks({
               {batch ? "结束管理" : "批量管理"}
             </button>
             <button onClick={() => bin(!trash)}>
-              {trash ? "返回成果" : "回收站"}
+              {trash ? (favoritesOnly ? "返回收藏" : "返回成果") : "回收站"}
             </button>
             <button onClick={() => manageFolders(true)}>管理文件夹</button>
           </>
         ) : (
           <>
-            <button className="primary" onClick={start}>
+            <button className="primary" onClick={props.start}>
               新建任务
             </button>
             <TaskCleanupButton refresh={refresh} info={info} />

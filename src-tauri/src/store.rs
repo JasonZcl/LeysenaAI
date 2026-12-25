@@ -436,22 +436,36 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     AND (a.mid IS NULL OR (a.project=x.project AND EXISTS(
       SELECT 1 FROM projects p WHERE p.id=a.project AND p.root=a.root AND p.root<>'')))",params![mid,key]),
   "attachments"=>return list(db,"SELECT files,images FROM messages WHERE id=? AND user=1",[mid]),
-  "library"=>return list(db,"SELECT id,name,created,length(body) AS length,substr(body,1,90) AS preview FROM library WHERE ?1='' OR instr(lower(name),lower(?1)) OR instr(lower(body),lower(?1)) ORDER BY created DESC LIMIT 50 OFFSET ?2",params![term,offset]),
   "document"=>return list(db,"SELECT id,name,body AS text FROM library WHERE id=?",[key]),
   "versions" if mid< -1=>return list(db,"SELECT revision,body,created FROM snippet_versions WHERE snippet=-?1-1 ORDER BY revision DESC",[mid]),
   "versions"=>return list(db,"SELECT revision,body,created FROM edits WHERE message=? ORDER BY revision DESC",[mid]),
   "result" if mid< -1=>return list(db,"SELECT -s.id-1 AS id,m.chat,m.model,s.body,m.state,s.favorite,coalesce(nullif(s.title,''),s.filename) title,'snippet' tool,s.category,s.filename FROM snippets s JOIN messages m ON m.id=s.mid WHERE s.id=-?1-1",[mid]),
   "result"=>return list(db,"SELECT m.id,chat,model,workflow,body,state,favorite,(SELECT receipt FROM code_reviews WHERE mid=m.id) reviewId,x.title,x.tool,x.category,(SELECT name FROM archive WHERE mid=m.id) original FROM messages m LEFT JOIN extras x ON x.mid=m.id WHERE m.id=?",[mid]),
   "tasks"=>return list(db,include_str!("tasks.sql"),params![term,key,offset,text(a,"kind"),a["paused"].to_string(),text(a,"category"),text(a,"project"),a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX),text(a,"model"),text(a,"chat")]),
-  "artifacts"=>{
+  "library" | "libraryFeed" | "artifacts"=>{
+   let documents="SELECT id,name,created,length(body) AS length,substr(body,1,90) AS preview FROM library WHERE ?1='' OR instr(lower(name),lower(?1)) OR instr(lower(body),lower(?1))";
+   if op=="library" {
+    return list(db,&format!("{documents} ORDER BY created DESC,id DESC LIMIT 50 OFFSET ?2"),params![term,offset]);
+   }
    let extra=crate::snippets::LIBRARY;
-   let order="parent DESC";
    let cond="(m.favorite=1 OR (m.state='done' AND (m.workflow IS NOT NULL OR x.tool IN ('image','code','compute') OR x.downloads<>'[]' OR x.title<>'' OR x.category<>'' OR EXISTS(SELECT 1 FROM filed_artifacts WHERE mid=m.id) OR EXISTS(SELECT 1 FROM archive WHERE mid=m.id) OR EXISTS(SELECT 1 FROM edits WHERE message=m.id)))) AND coalesce(x.trashed,0)=?4";
-   return list(db,&format!("SELECT m.id AS id,m.chat,m.model,m.created,m.state,m.workflow,m.favorite,m.notice,m.elapsed,m.input,m.output,coalesce(nullif(x.title,''),c.title) title,x.category,x.tool,c.folder,substr(m.body,1,130) AS preview,(SELECT job FROM runs WHERE mid=m.id LIMIT 1) job,m.id AS parent FROM messages m JOIN chats c ON c.id=m.chat LEFT JOIN extras x ON x.mid=m.id WHERE m.user=0 AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=m.id AND kind IN ('delivery','note','revision')) AND {cond}
+   let artifacts=format!("SELECT m.id AS id,m.chat,m.model,m.created,m.state,m.workflow,m.favorite,m.notice,m.elapsed,m.input,m.output,coalesce(nullif(x.title,''),c.title) title,x.category,x.tool,c.folder,substr(m.body,1,130) AS preview,(SELECT job FROM runs WHERE mid=m.id LIMIT 1) job,m.id AS parent FROM messages m JOIN chats c ON c.id=m.chat LEFT JOIN extras x ON x.mid=m.id WHERE m.user=0 AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=m.id AND kind IN ('delivery','note','revision')) AND {cond}
     AND (?1='' OR instr(lower(c.title||m.model||coalesce(x.title,'')||m.body),lower(?1))) AND (?2='' OR CASE WHEN m.state='running' AND m.chat IN (SELECT value FROM json_each(?12)) THEN 'paused' ELSE m.state END=?2)
     AND (?5='' OR (?5='favorites' AND m.favorite=1) OR (?5='docs' AND m.workflow IS NOT NULL) OR (?5='scheduled' AND job IS NOT NULL) OR (?5='special' AND (m.workflow IS NOT NULL OR x.tool<>'' OR job IS NOT NULL)) OR x.tool=?5 AND ?5<>'favorites')
     AND (?6='' OR x.category=?6 COLLATE NOCASE) AND (?13=0 OR coalesce(x.category,'')='') AND (?7='' OR c.folder=?7) AND m.created>=?8 AND m.created<?9 AND (?10='' OR m.model=?10) AND (?11='' OR m.chat=?11)
-    {extra} ORDER BY {order},id DESC LIMIT 50 OFFSET ?3"),params![term,key,offset,a["trash"]==true,text(a,"kind"),text(a,"category"),text(a,"project"),a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX),text(a,"model"),text(a,"chat"),a["paused"].to_string(),a["unfiled"]==true])
+    {extra}");
+   // Merge before pagination so neither source can hide newer entries from the other.
+   // Keep the original tables and identifiers intact; only previews are returned.
+   let sql=if op=="libraryFeed" {
+    format!("WITH docs AS ({documents}), results AS ({artifacts})
+     SELECT 'document' AS entryType,id,name,created,length,preview,0 AS favorite,NULL AS tool,NULL AS parent FROM docs
+     UNION ALL
+     SELECT 'artifact',id,title,created,NULL,preview,favorite,tool,parent FROM results
+     ORDER BY created DESC,entryType ASC,parent DESC,id DESC LIMIT 50 OFFSET ?3")
+   } else {
+    format!("{artifacts} ORDER BY parent DESC,id DESC LIMIT 50 OFFSET ?3")
+   };
+   return list(db,&sql,params![term,key,offset,op=="artifacts" && a["trash"]==true,text(a,"kind"),text(a,"category"),text(a,"project"),a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX),text(a,"model"),text(a,"chat"),a["paused"].to_string(),a["unfiled"]==true])
   }
   "usage"=>return list(db,"SELECT model,count(*) AS calls,count(input) AS metered,sum(input) AS input,sum(output) AS output FROM messages WHERE user=0 AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=messages.id AND kind IN ('file','delivery')) AND created>=? GROUP BY model ORDER BY calls DESC",[a["since"].as_i64().unwrap_or(0)]),
   "setSelection"=>changed=set_chat_selection(db,a)?,

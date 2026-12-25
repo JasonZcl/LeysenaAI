@@ -37,6 +37,23 @@ END;
 CREATE TABLE IF NOT EXISTS chat_options(
  chat TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, options TEXT NOT NULL
 );
+-- Repair only the old six-level Responses gateway fallback. A provider's own
+-- list must survive upgrades, even when it contains the same six IDs.
+CREATE TEMP TABLE IF NOT EXISTS legacy_ultra_fallback AS
+ SELECT c.profile,m.key AS model FROM model_capabilities c
+ JOIN profiles p ON p.id=c.profile, json_each(c.controls) m
+ WHERE p.protocol='responses' AND lower(m.key)='gpt-6.3-astra'
+ AND json_extract(m.value,'$.declared')=0
+ AND json_extract(m.value,'$.levels')='["low","medium","high","xhigh","max","ultra"]';
+UPDATE chat_options SET options=json_set(options,'$.reasoningEffort','max')
+ FROM chats c JOIN legacy_ultra_fallback f ON f.profile=c.profile
+ WHERE chat_options.chat=c.id AND f.model=json_extract(options,'$.model')
+ AND json_extract(options,'$.gatewayOptions')=1 AND json_extract(options,'$.reasoningEffort')='ultra';
+UPDATE job_context SET options=json_set(options,'$.reasoningEffort','max')
+ FROM jobs j JOIN legacy_ultra_fallback f ON f.profile=j.profile
+ WHERE job_context.job=j.id AND f.model=json_extract(options,'$.model')
+ AND json_extract(options,'$.gatewayOptions')=1 AND json_extract(options,'$.reasoningEffort')='ultra';
+DROP TABLE temp.legacy_ultra_fallback;
 CREATE TABLE IF NOT EXISTS snippet_versions(
  snippet INTEGER REFERENCES snippets(id) ON DELETE CASCADE,revision INTEGER,body TEXT,created INTEGER,PRIMARY KEY(snippet,revision)
 );

@@ -1,6 +1,7 @@
 import { checkInterruptedTask, checkProjectImages, checkWorkspace } from "./smoke-workspace";
 import { checkAgentTabs } from "./smoke-agent-tabs";
 import { api, type Meta, type Msg, type Chat, readFile } from "./core";
+import { displayProjectPath } from "./project-progress";
 import type { CodeMode } from "./actions";
 import type { ApprovalMode } from "./approval";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -1031,13 +1032,22 @@ export async function run() {
       speedField()?.dataset.value !== "fast"
     )
       throw Error("dismissing quick options reverted applied values");
-    document
-      .querySelector<HTMLButtonElement>(
-        '.modelQuickPopover button[aria-label="恢复默认思考强度"]',
-      )!
-      .click();
+    if (
+      quickPopover()!.querySelector('button[aria-label="恢复默认思考强度"]') ||
+      !quickPopover()!.querySelector('button[aria-label="刷新可用模型"]')
+    )
+      throw Error("quick options must retain refresh without a reset arrow");
+    const resetSlider = effortField()!;
+    const resetLevels: string[] = JSON.parse(resetSlider.dataset.values || "[]");
+    const defaultIndex = resetLevels.indexOf("");
+    if (defaultIndex < 0) throw Error("slider has no default effort option");
+    set(resetSlider, String(defaultIndex));
+    resetSlider.dispatchEvent(new Event("change", { bubbles: true }));
     await sleep(60);
-    await wait(() => quickIdle(), "quick-effort-reset");
+    await wait(
+      () => quickIdle() && effortField()?.value === String(defaultIndex),
+      "quick-effort-reset",
+    );
     const [defaultEffortChat] = await api<Chat[]>("chat", {
       id: memberChat.id,
     });
@@ -1520,6 +1530,12 @@ export async function run() {
     )
       throw Error("resetting gateway options left overrides in the chat");
     await closeOptions();
+    const sparseGateway = await api<string>("saveProfile", {
+      name: "LLM",
+      url: "http://127.0.0.1:42971/id-only/v1",
+      protocol: "responses",
+      model: gatewayModel,
+    });
     await gatewayReply("网关恢复默认验证");
     await openOptions();
     await selectOption("模型", "offline-test");
@@ -1534,6 +1550,41 @@ export async function run() {
       "api-new-chat-default",
     );
     milestones.push("api-manual-model-isolated");
+    const connectionSelect = () =>
+      document.querySelector<HTMLSelectElement>('select[aria-label="选择连接"]')!;
+    changeSelect(connectionSelect(), sparseGateway);
+    await wait(
+      () => generationButton().dataset.model === gatewayModel,
+      "id-only-responses-connection",
+    );
+    await openOptions();
+    await selectOption("生成速度", "fast");
+    await selectOption("思考强度", "max");
+    if (
+      effortField()?.dataset.values !==
+        JSON.stringify(["", "low", "medium", "high", "xhigh", "max"]) ||
+      !generationButton().textContent?.includes("Fast · max") ||
+      quickPopover()!.textContent?.toLowerCase().includes("ultra") ||
+      quickPopover()!.scrollWidth > quickPopover()!.clientWidth ||
+      quickPopover()!.getBoundingClientRect().height > 155
+    ) {
+      throw Error("ID-only Responses gateway must keep max and omit ultra");
+    }
+    await closeOptions();
+    await send("验证兼容档位");
+    await wait(
+      () =>
+        !!document.querySelector(".bot .md")?.textContent?.includes("收到兼容档位 max") &&
+        !generationButton().disabled,
+      "id-only-responses-fast-max",
+    );
+    const sparseChat = (await api<Chat[]>("chats")).find((row) => row.profile === sparseGateway);
+    if (sparseChat?.reasoningEffort !== "max" || sparseChat.serviceTier !== "fast" || sparseChat.gatewayOptions !== 1)
+      throw Error("ID-only gateway selection was not saved");
+    document.querySelector<HTMLButtonElement>("button.new")!.click();
+    await wait(() => !document.querySelector(".bot .md"), "id-only-closed");
+    changeSelect(connectionSelect(), p.id);
+    await wait(() => generationButton().dataset.model === "offline-test", "id-only-returned");
     await send("本地验证");
     await wait(
       () =>
@@ -1672,16 +1723,30 @@ export async function run() {
       }
       milestones.push(ext);
     }
-    for (const label of [
-      "任务中心",
-      "成果库",
-      "资料库",
-      "定时任务",
-      "工作台",
-    ]) {
+    if (button("成果库")) throw Error("obsolete artifact navigation");
+    for (const label of ["任务中心", "资料库", "定时任务", "工作台"]) {
       button(label)!.click();
-      await sleep(160);
-      if (!document.querySelector("main")) throw Error("page " + label);
+      await wait(
+        () =>
+          label === "工作台"
+            ? !!document.querySelector(".composeTools")
+            : document.querySelector("main > .top > strong")?.textContent === label,
+        "navigation-" + label,
+      );
+      if (label === "资料库") {
+        await wait(
+          () => !!document.querySelector('.docgrid [data-source="document"]'),
+          "library-imported-document",
+        );
+        button("导入资料")!.click();
+        await wait(
+          () =>
+            button("导入资料")?.getAttribute("aria-pressed") === "true" &&
+            !!document.querySelector('.docgrid [data-source="document"]') &&
+            !document.querySelector('.docgrid [data-source="artifact"]'),
+          "library-documents-only",
+        );
+      }
     }
 
     async function finished(mid: number) {
@@ -1925,8 +1990,40 @@ export async function run() {
     if (favorites[0]?.id !== code) throw Error("snippet metadata");
     milestones.push("snippet-catalog");
 
-    button("成果库")!.click();
-    await wait(() => !!button("管理文件夹"), "artifact-folder-entry");
+    button("资料库")!.click();
+    await wait(
+      () =>
+        !!document.querySelector('.docgrid [data-source="document"]') &&
+        !!document.querySelector('.docgrid [data-source="artifact"]'),
+      "library-mixed-feed",
+    );
+    const librarySearch = document.querySelector<HTMLInputElement>(
+      '.libraryToolbar input[type="search"]',
+    )!;
+    set(librarySearch, snippets[0].title);
+    await wait(
+      () =>
+        document.querySelectorAll(".docgrid button").length === 1 &&
+        document.querySelector('.docgrid [data-source="artifact"] b')
+          ?.textContent === snippets[0].title,
+      "library-search-snippet",
+    );
+    button("我的收藏")!.click();
+    await wait(
+      () =>
+        librarySearch.value === snippets[0].title &&
+        document.querySelector(".libraryResults .taskbody b")?.textContent ===
+          snippets[0].title,
+      "library-favorite-snippet",
+    );
+    set(librarySearch, "");
+    button("生成成果")!.click();
+    await wait(
+      () =>
+        !!document.querySelector('select[aria-label="成果类型"]') &&
+        !!button("管理文件夹"),
+      "artifact-folder-entry",
+    );
     button("管理文件夹")!.click();
     await wait(() => !!button("创建文件夹"), "artifact-folder-create-editor");
     const folderName = "空文件夹冒烟";
@@ -1949,8 +2046,10 @@ export async function run() {
     )
       throw Error("empty artifact folder was not persisted");
     button("工作台")!.click();
-    await sleep(120);
-    button("成果库")!.click();
+    await wait(() => !!document.querySelector(".composeTools"), "leave-library");
+    button("资料库")!.click();
+    await wait(() => !!button("生成成果"), "library-reopen");
+    button("生成成果")!.click();
     await wait(
       () =>
         [...document.querySelectorAll(".filters option")].some(
@@ -2280,7 +2379,7 @@ export async function run() {
     });
     const byGroup = await api<Chat[]>("chats", { id: "test-group" });
     if (byGroup[0]?.folder !== "test-project") throw Error("project grouping");
-    const project = await api<{ mid: number }>("send", {
+    const project = await api<{ id: string; mid: number }>("send", {
       folder: "test-project",
       profile: p.id,
       body: "核对项目上下文",
@@ -2368,7 +2467,12 @@ export async function run() {
       tool: string;
       state: string;
       input: { tool: string; command?: string };
-      output: { exit_code?: number; error?: string; denied?: boolean } | null;
+      output: {
+        exit_code?: number;
+        output?: string;
+        error?: string;
+        denied?: boolean;
+      } | null;
       changes: { path: string }[];
     };
     type AgentStatus = { active: boolean; steps: AgentStep[] };
@@ -2535,6 +2639,59 @@ export async function run() {
     if ((await readOnly()).files[0].text !== "before")
       throw Error("selected file follow-up could not be undone");
     milestones.push("selected-files-preview-to-direct-edit-and-undo");
+    // Start from ordinary chat in the bound fixture. Both turns must route
+    // through the composer with no explicit tool selection or permission click.
+    const packagingFolder = button("项目一")!;
+    if (packagingFolder.getAttribute("aria-expanded") !== "true")
+      packagingFolder.click();
+    await wait(() => !!button("核对项目上下文"), "packaging-chat-ready");
+    button("核对项目上下文")!.click();
+    await wait(
+      () =>
+        connectionSelect()?.value === p.id &&
+        !!document.querySelector(".messages")?.textContent?.includes("核对项目上下文"),
+      "packaging-chat-open",
+    );
+    const releaseDir = displayProjectPath(codeRoot) + "\\release";
+    for (const [name, body, answer] of [
+      [
+        "package",
+        "你打包直接打这个目录下面，按照版本号打包\n" + releaseDir,
+        "已核对打包目录",
+      ],
+      ["repackage", "你重新按照这个打包吧", "已沿用上一轮的打包目录"],
+    ]) {
+      set(document.querySelector<HTMLTextAreaElement>("#prompt")!, body);
+      await wait(
+        () =>
+          !!document.querySelector('.projectAudience[data-task-mode="apply"]') &&
+          !!document.querySelector("#send:enabled"),
+        name + "-composer-apply",
+      );
+      document.querySelector<HTMLButtonElement>("#send")!.click();
+      await wait(async () => {
+        const rows = await api<Msg[]>("messages", { id: project.id });
+        if (rows.at(-2)?.body !== body) return false;
+        const reply = rows.at(-1)!;
+        if (reply.tool !== "agent" || reply.projectMode !== "apply")
+          throw Error(name + " bypassed the project agent");
+        if (reply.state === "running") return false;
+        if (reply.state !== "done" || !reply.body.includes(answer))
+          throw Error(name + ": " + (reply.notice || reply.body).slice(0, 160));
+        return !!document.querySelector(".messages")?.textContent?.includes(answer);
+      }, name + "-project-reply");
+      const reply = (await api<Msg[]>("messages", { id: project.id })).at(-1)!;
+      const { steps } = await api<AgentStatus>("agentStatus", { mid: reply.id });
+      if (
+        steps.length !== 1 ||
+        steps[0].tool !== "run_command" ||
+        steps[0].state !== "done" ||
+        steps[0].output?.exit_code !== 0 ||
+        steps[0].output?.output?.trim() !== "release-fixture-verified"
+      )
+        throw Error(name + " failed to verify the fixture in the terminal");
+      milestones.push(name + "-terminal-verified");
+    }
     const unattended = await api<{ id: string; mid: number }>("send", {
       ...(await prepareProject("fullAccess", directTask, "apply", "auto")),
       folder: req.id,
