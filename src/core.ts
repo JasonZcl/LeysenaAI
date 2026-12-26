@@ -110,6 +110,7 @@ export type Msg = {
   autoWorkflow?: number;
   fileMode?: "inspect" | "preview" | "apply";
   hasOlder?: boolean;
+  canRetry?: number;
   projectMode?: string;
   resumeKind?: "chat" | "inspection" | "project";
   reviewId?: string;

@@ -10,7 +10,7 @@ import { track } from "./activity";
 import { slashQuery } from "./composer-input";
 import { approvalMode, automaticWrite, type ApprovalMode } from "./approval";
 import { useEffect, useState, useRef } from "react";
-import { confirm } from "./dialogs";
+import { confirm, Modal } from "./dialogs";
 import { displayProjectPath } from "./project-progress";
 import { diffLines } from "diff";
 import {
@@ -23,7 +23,6 @@ import {
   type Msg,
   workflows,
 } from "./core";
-import { Modal } from "./views";
 import { Mic, ShieldCheck, FileCode2 } from "lucide-react";
 import "./project-run.css";
 export const toolLabels: Record<string, string> = {

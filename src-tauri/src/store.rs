@@ -405,12 +405,35 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
    }
   }
   "chat"=>return list(db,&format!("SELECT {CHAT_FIELDS} FROM chats c LEFT JOIN chat_options o ON o.chat=c.id WHERE c.id=?"),[key]),
+  "chatMatches"=>{
+   if term.is_empty(){return Ok(json!([]))}
+   if term.chars().count()>128 {return Err("搜索内容过长".into())}
+   return list(db,"SELECT id,user,created,substr(body,max(1,pos-24),min(24,pos-1)) AS prefix,
+    substr(body,pos,length(?2)) AS hit,substr(body,pos+length(?2),64) AS suffix
+    FROM (SELECT id,user,created,body,instr(lower(body),lower(?2)) AS pos
+      FROM messages WHERE chat=?1 AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=messages.id))
+    WHERE pos>0 ORDER BY id DESC LIMIT 50 OFFSET ?3",params![key,term,offset])
+  }
   "messages"=>{
-   let before=a["before"].as_i64().unwrap_or(i64::MAX);
+   let after=a["after"].as_i64();
+   // Bound a forward/centered page using visible IDs in this chat. IDs can be
+   // interleaved with other chats and hidden analysis results.
+   let before=if let Some(start)=after.or_else(||a["around"].as_i64()){
+    let (lower,step)=if after.is_some(){(start.saturating_add(1),40)}else{(start,20)};
+    db.query_row("SELECT id FROM messages WHERE chat=? AND id>=? AND NOT EXISTS(
+     SELECT 1 FROM analysis_files WHERE mid=messages.id) ORDER BY id LIMIT 1 OFFSET ?",
+     params![key,lower,step],|r|r.get::<_,i64>(0)).optional().map_err(err)?.unwrap_or(i64::MAX)
+   }else{a["before"].as_i64().unwrap_or(i64::MAX)};
    // One extra visible row distinguishes a full final page without another query.
    let mut page=list(db,"SELECT * FROM (SELECT id,user,body,created,model,state,notice,workflow,coalesce((SELECT m.favorite FROM message_scope s JOIN messages m ON m.id=s.source WHERE s.mid=messages.id AND s.kind='delivery'),favorite) favorite,input,output,elapsed,
     (SELECT source FROM message_scope WHERE mid=messages.id AND kind='delivery') source,
     (SELECT receipt FROM code_reviews WHERE mid=messages.id) reviewId,
+    CASE WHEN state='failed' AND user=0 THEN
+      EXISTS(SELECT 1 FROM extras x JOIN chats c ON c.id=messages.chat AND c.profile=x.profile
+        WHERE x.mid=messages.id AND x.tool='')
+      AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=messages.id)
+      AND NOT EXISTS(SELECT 1 FROM runs WHERE mid=messages.id)
+    ELSE 0 END canRetry,
     EXISTS(SELECT 1 FROM chat_only k JOIN messages r ON r.id=k.mid AND r.chat=messages.chat
        WHERE k.mid=messages.id+messages.user AND r.user=0) chatOnly,
     EXISTS(SELECT 1 FROM automatic_workflows w JOIN messages r ON r.id=w.mid AND r.chat=messages.chat
@@ -430,7 +453,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
       JOIN projects p ON p.id=c.folder AND p.root<>'' LEFT JOIN agent_runs a ON a.mid=x.mid
       LEFT JOIN agent_tasks t ON t.mid=x.mid WHERE x.mid=messages.id AND messages.user=0) resumeKind,
     (SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)) AS filenames, json_array_length(images) AS pictures,(SELECT tool FROM extras WHERE mid=messages.id) tool
-    FROM messages WHERE chat=? AND id<? AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=messages.id) ORDER BY id DESC LIMIT 41) ORDER BY id",params![key,before])?;
+    FROM messages WHERE chat=? AND id<? AND id>? AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=messages.id) ORDER BY id DESC LIMIT 41) ORDER BY id",params![key,before,after.unwrap_or(i64::MIN)])?;
    if let V::Array(rows)=&mut page {
     let more=rows.len()>40;
     if more { rows.remove(0); }
@@ -1184,5 +1207,57 @@ mod usage_tests {
         assert_eq!(unknown["reported"], 0);
         assert!(unknown["tokens"].is_null());
         assert!(unknown["cost"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod chat_timeline_tests {
+    use super::*;
+
+    #[test]
+    fn matches_and_context_stay_in_visible_chat_and_page_both_ways() {
+        let mut db = Connection::open_in_memory().unwrap();
+        setup(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO chats(id) VALUES ('a'),('b');
+             WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<230)
+             INSERT INTO messages(id,chat,body) SELECT i,CASE i%2 WHEN 0 THEN 'a' ELSE 'b' END,
+               '序号' || i || ' Ab%_中文' FROM seq;
+             INSERT INTO analysis_files VALUES (100,1,102);",
+        )
+        .unwrap();
+        let mut fetch = |args: V| {
+            let mut args = args;
+            args["id"] = json!("a");
+            query(&mut db, &args).unwrap()
+        };
+        let matches = fetch(json!({"op":"chatMatches","q":"ab%_中"}));
+        assert_eq!(matches.as_array().unwrap().len(), 50);
+        assert_eq!(matches[0]["prefix"], "序号230 ");
+        assert_eq!(matches[0]["hit"], "Ab%_中");
+        assert_eq!(matches[0]["suffix"], "文");
+        assert_eq!(fetch(json!({"op":"chatMatches","q":"序号102 "})), json!([]));
+        assert_eq!(fetch(json!({"op":"chatMatches","q":"%x"})), json!([]));
+        assert_eq!(
+            fetch(json!({"op":"chatMatches","q":"文","offset":100}))
+                .as_array()
+                .unwrap()
+                .len(),
+            14
+        );
+        let window = fetch(json!({"op":"messages","around":100}));
+        assert_eq!(window[0]["hasOlder"], true);
+        assert_eq!(window[20]["id"], 100);
+        assert_eq!(window[21]["id"], 104);
+        assert_eq!(window[39]["id"], 140);
+        let earlier = fetch(json!({"op":"messages","before":window[0]["id"]}));
+        assert_eq!(earlier[0]["hasOlder"], false);
+        assert_eq!(earlier[28]["id"], 58);
+        let next = fetch(json!({"op":"messages","after":140}));
+        assert_eq!(next[0]["id"], 142);
+        assert_eq!(next[39]["id"], 220);
+        let end = fetch(json!({"op":"messages","after":220}));
+        assert_eq!(end.as_array().unwrap().len(), 5);
+        assert_eq!(end[4]["id"], 230);
     }
 }

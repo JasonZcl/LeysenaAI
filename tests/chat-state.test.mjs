@@ -61,3 +61,13 @@ test("refreshing the latest page preserves the actual oldest-row boundary", () =
   assert.equal(refreshMessages(page(1, 80, false), exact), exact);
   assert.deepEqual(refreshMessages(exact, []), []);
 });
+
+test("a centered search window can overlap a live page without losing the target", () => {
+  const located = page(1, 31, false);
+  const live = page(22, 40, true);
+  const merged = refreshMessages(located, live);
+  assert.equal(merged[0].hasOlder, false);
+  assert.equal(merged[11].id, 12);
+  assert.equal(merged[21], live[0]);
+  assert.equal(merged.length, 61);
+});

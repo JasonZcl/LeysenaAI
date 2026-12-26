@@ -28,6 +28,7 @@ require("node:readline")
     const result = (data) => emit({ id, result: data });
     if (scenario) {
       fs.appendFileSync(path.join(root, "mock-methods"), `${method}\n`);
+      if (scenario === `hang-${method}`) return;
       const fail = (message) => emit({ id, error: { code: -32603, message } });
       if (method === "account/read") {
         if (params.refreshToken !== false) process.exit(12);

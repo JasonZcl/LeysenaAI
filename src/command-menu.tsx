@@ -9,8 +9,8 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { Modal } from "./dialogs";
-import type { Chat, Folder } from "./core";
-import { useRows } from "./views";
+import { when, type Chat, type Folder } from "./core";
+import { useRows } from "./use-rows";
 import { matchesCommand } from "./workspace-shortcuts";
 import "./command-menu.css";
 
@@ -22,7 +22,61 @@ export type Command = {
   run: () => void;
 };
 
-type Option = Command & { id: string; detail?: string; group: string };
+type Match = {
+  id: number;
+  user: number;
+  created: number;
+  prefix: string;
+  hit: string;
+  suffix: string;
+};
+type Option = Command & {
+  id: string;
+  detail?: string;
+  group: string;
+  match?: Match;
+};
+
+export function MessageSearch({
+  id,
+  close,
+  locate,
+}: {
+  id: string;
+  close: () => void;
+  locate: (mid: number) => void;
+}) {
+  const [value, setValue] = useState("");
+  const query = value.trim();
+  const { rows, more, load, loading, error } = useRows<Match>(
+    "chatMatches",
+    { id, q: query },
+    0,
+  );
+  const options: Option[] = rows.map((match) => ({
+    id: "message:" + match.id,
+    label: [match.prefix, match.hit, match.suffix].join(""),
+    group: "当前会话 · 从新到旧",
+    match,
+    detail: when(match.created),
+    icon: MessageSquare,
+    run: () => locate(match.id),
+  }));
+  if (more)
+    options.push({
+      id: "more",
+      label: "更多匹配消息",
+      icon: ChevronDown,
+      run: load,
+      group: options[0].group,
+    });
+  return (
+    <CommandPicker
+      {...{ value, setValue, options, close, loading, error }}
+      find
+    />
+  );
+}
 
 export function CommandMenu({
   commands,
@@ -40,9 +94,6 @@ export function CommandMenu({
   close: () => void;
 }) {
   const [value, setValue] = useState("");
-  const [choice, select] = useState("");
-  const listId = useId();
-  const list = useRef<HTMLDivElement>(null);
   const query = value.trim();
   // Keep the menu stable when a background task updates the sidebar.
   const { rows, more, load, loading, error } = useRows<Chat>(
@@ -95,6 +146,33 @@ export function CommandMenu({
       });
   }
 
+  return (
+    <CommandPicker {...{ value, setValue, options, close, loading, error }} />
+  );
+}
+
+function CommandPicker({
+  value,
+  setValue,
+  options,
+  close,
+  loading,
+  error,
+  find = false,
+}: {
+  value: string;
+  setValue: (value: string) => void;
+  options: Option[];
+  close: () => void;
+  loading: boolean;
+  error?: string;
+  find?: boolean;
+}) {
+  const [choice, select] = useState("");
+  const listId = useId();
+  const list = useRef<HTMLDivElement>(null);
+  const query = value.trim();
+  const label = find ? "在当前会话中查找" : "搜索会话、项目或命令";
   // Track the option by ID so an async search cannot move a keyboard selection.
   const index = Math.max(
     0,
@@ -117,18 +195,23 @@ export function CommandMenu({
   }
 
   return (
-    <Modal title="搜索与命令" className="commandMenu" close={close}>
+    <Modal
+      title={find ? label : "搜索与命令"}
+      className="commandMenu"
+      close={close}
+    >
       <div className="commandSearch">
         <Search aria-hidden="true" />
         <input
           type="text"
           role="combobox"
-          aria-label="搜索会话、项目或命令"
+          aria-label={label}
+          maxLength={find ? 128 : undefined}
           aria-controls={listId}
           aria-expanded="true"
           aria-autocomplete="list"
           aria-activedescendant={active && listId + "-" + index}
-          placeholder="搜索会话、项目或命令…"
+          placeholder={label + "…"}
           autoComplete="off"
           spellCheck={false}
           value={value}
@@ -167,7 +250,7 @@ export function CommandMenu({
         className="commandList"
       >
         {options.map(
-          ({ label, id, group, icon: Icon, detail, shortcut }, i) => (
+          ({ label, id, group, icon: Icon, detail, shortcut, match }, i) => (
             <div key={id} role="presentation">
               {options[i - 1]?.group !== group && (
                 <div className="commandGroup" role="presentation">
@@ -177,7 +260,7 @@ export function CommandMenu({
               <button
                 type="button"
                 role="option"
-              title={label}
+                title={label}
                 id={listId + "-" + i}
                 aria-selected={i === index}
                 tabIndex={-1}
@@ -185,8 +268,21 @@ export function CommandMenu({
                 onMouseMove={() => select(id)}
                 onClick={() => run(options[i])}
               >
-                <Icon aria-hidden="true" />
-                <span>{label}</span>
+                {match ? (
+                  <>
+                    <small>{match.user ? "你" : "AI"}</small>
+                    <span>
+                      {match.prefix}
+                      <mark>{match.hit}</mark>
+                      {match.suffix}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Icon aria-hidden="true" />
+                    <span>{label}</span>
+                  </>
+                )}
                 {detail && <small>{detail}</small>}
                 {shortcut && <kbd>{shortcut}</kbd>}
               </button>
@@ -195,11 +291,15 @@ export function CommandMenu({
         )}
         {loading || error || !active ? (
           <div className="commandStatus" role="status">
-            {loading
-              ? "正在搜索会话…"
-              : error
-                ? "会话加载失败，请重试"
-                : "没有匹配的会话、项目或命令"}
+            {find && !query
+              ? "输入文字，查找这段会话中的全部消息"
+              : loading
+                ? "正在搜索…"
+                : error
+                  ? "会话加载失败，请重试"
+                  : find
+                    ? "当前会话没有匹配的消息"
+                    : "没有匹配的会话、项目或命令"}
           </div>
         ) : null}
       </div>

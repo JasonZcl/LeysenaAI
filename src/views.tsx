@@ -26,9 +26,7 @@ import {
 } from "./organize";
 import { ResultPreview } from "./preview";
 import { confirm, Modal } from "./dialogs";
-export { Modal } from "./dialogs";
 import {
-  memo,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -54,7 +52,6 @@ import {
   Search,
   Folder,
   Check,
-  Copy,
 } from "lucide-react";
 import {
   api,
@@ -76,180 +73,9 @@ import {
   type Task,
   type Chat,
 } from "./core";
-import Markdown, { type Components, type ExtraProps } from "react-markdown";
-import remarkGfm from "remark-gfm";
-import { WebLink } from "./web-links";
-import { remarkWebLinks } from "./web-url";
-import { remarkReplyLabels } from "./reply-markdown";
-import "./chat-markdown.css";
+import { useRows } from "./use-rows";
+export { Message } from "./deferred-ui";
 
-function ChatCodeBlock({
-  node,
-  children,
-}: ExtraProps & { children?: ReactNode }) {
-  const block = useRef<HTMLPreElement>(null);
-  const [status, setStatus] = useState<
-    "idle" | "copying" | "copied" | "failed"
-  >("idle");
-  const code = node?.children[0];
-  const classes =
-    code?.type === "element" ? code.properties.className : undefined;
-  const language = Array.isArray(classes)
-    ? String(classes[0] || "").replace(/^language-/, "")
-    : "";
-
-  useEffect(() => {
-    if (status !== "copied" && status !== "failed") return;
-    const timer = window.setTimeout(() => setStatus("idle"), 2200);
-    return () => window.clearTimeout(timer);
-  }, [status]);
-
-  async function copyCode() {
-    if (!block.current || status === "copying") return;
-    setStatus("copying");
-    try {
-      // Markdown appends one newline to each nonempty code fence.
-      // Keep the user's indentation, blank lines and trailing spaces.
-      await copy((block.current.textContent || "").replace(/\n$/, ""));
-      setStatus("copied");
-    } catch {
-      setStatus("failed");
-    }
-  }
-
-  return (
-    <div className="chatCodeBlock">
-      <div className="chatCodeBar">
-        <span className="chatCodeLanguage" title={language || undefined}>
-          {language || "代码"}
-        </span>
-        <button
-          type="button"
-          className="chatCodeCopy"
-          data-status={status}
-          disabled={status === "copying"}
-          onClick={() => void copyCode()}
-        >
-          {status === "copied" ? (
-            <Check aria-hidden="true" />
-          ) : (
-            <Copy aria-hidden="true" />
-          )}
-          <span aria-live="polite">
-            {status === "copied"
-              ? "已复制"
-              : status === "failed"
-                ? "复制失败，重试"
-                : status === "copying"
-                  ? "复制中…"
-                  : "复制代码"}
-          </span>
-        </button>
-      </div>
-      <pre
-        ref={block}
-        tabIndex={0}
-        role="region"
-        aria-label={language || "代码"}
-      >
-        {children}
-      </pre>
-    </div>
-  );
-}
-
-const chatBlocks: Components = {
-  pre: ChatCodeBlock,
-  table: ({ children }) => (
-    <div
-      className="chatTableScroll"
-      tabIndex={0}
-      role="region"
-      aria-label="表格"
-    >
-      <table>{children}</table>
-    </div>
-  ),
-};
-
-export const Message = memo(function Message({
-  body,
-  chat = false,
-}: {
-  body: string;
-  chat?: boolean;
-}) {
-  return (
-    <div className="md">
-      <Markdown
-        remarkPlugins={[remarkGfm, remarkReplyLabels, remarkWebLinks]}
-        components={{
-          ...(chat && chatBlocks),
-          img: ({ alt }) => <span>{alt || "图片"}</span>,
-          a: WebLink,
-        }}
-      >
-        {body}
-      </Markdown>
-    </div>
-  );
-});
-export function useRows<T>(op: string, params: object, tick: number) {
-  const p = JSON.stringify(params);
-  const key = op + ":" + p;
-  const [page, setPage] = useState<{
-    key: string;
-    tick: number;
-    rows: T[];
-    more: boolean;
-    error?: string;
-  }>();
-  const [requested, setRequested] = useState(0);
-  const current = page?.key === key ? page : undefined;
-  const offset = current?.tick === tick ? requested : 0;
-  useEffect(() => {
-    setRequested(0);
-  }, [key, tick]);
-  useEffect(() => {
-    let live = true;
-    const args = JSON.parse(p);
-    const timer = setTimeout(
-      async () => {
-        try {
-          const result = await api<T[]>(op, { ...args, offset });
-          if (!live) return;
-          setPage((prev) => ({
-            key,
-            tick,
-            rows:
-              offset && prev?.key === key
-                ? [...prev.rows.slice(0, offset), ...result]
-                : result,
-            more: result.length === 50,
-          }));
-        } catch (error) {
-          if (!live) return;
-          setPage({ key, tick, rows: [], more: false, error: String(error) });
-          throw error;
-        }
-      },
-      args.q ? 150 : 0,
-    );
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [op, key, p, tick, offset]);
-  // Never offer stale results for a different query, even during debounce.
-  const rows = current?.rows ?? [];
-  return {
-    rows,
-    more: current?.more && current.tick === tick && rows.length > offset,
-    load: () => setRequested(rows.length),
-    loading: !current || current.tick !== tick,
-    error: current?.error,
-  };
-}
 export type Shared = {
   meta: Meta;
   refresh: () => void;

@@ -1,7 +1,6 @@
 import { api, type Job, when, repeats } from "./core";
 import { useState } from "react";
-import { Modal } from "./views";
-import { confirm } from "./dialogs";
+import { confirm, Modal } from "./dialogs";
 import { scheduleCandidates } from "./intent";
 export { scheduleDraft } from "./timing";
 export function BindJobs({

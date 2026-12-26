@@ -544,6 +544,14 @@ pub async fn chat(
     .await
 }
 
+// A local app-server should acknowledge each startup RPC promptly. The
+// longer generation deadline still applies after turn/start is accepted.
+const START_ACK: Duration = Duration::from_secs(if cfg!(all(test, feature = "smoke")) {
+    2
+} else {
+    30
+});
+
 // A project can keep its isolated transport warm. No prompts, model choices or
 // authorization checks are shared between steps or between sibling tasks.
 pub(super) async fn chat_with_session(
@@ -564,7 +572,9 @@ pub(super) async fn chat_with_session(
         if expected.is_empty() || text(&account, "email") != expected {
             return Err("ChatGPT 账号已变化，请在模型中心重新绑定".to_owned());
         }
-        let choices = session.model_choices().await?;
+        let choices = timeout(START_ACK, session.model_choices())
+            .await
+            .map_err(|_| "读取会员模型列表超时，本轮消息尚未提交，请检查连接后重试。")??;
         let choice = choices.iter().find(|m| text(m, "model") == model)
             .ok_or("此账号当前不可用所选模型，请在聊天框重新选择")?;
         let mut turn = turn_options(choice, options)?;
@@ -574,11 +584,14 @@ pub(super) async fn chat_with_session(
         } else {
             crate::agent_protocol::CLIENT_TEXT_RULES
         };
-        let result = session.request("thread/start", json!({
+        let start = session.request("thread/start", json!({
             "model":model, "sandbox":"read-only", "approvalPolicy":"never", "ephemeral":true,
             "config":{"web_search":if search{"live"}else{"disabled"},"features.shell_tool":false},
             "developerInstructions":format!("{instruction}{system}")
-        })).await?;
+        }));
+        let result = timeout(START_ACK, start)
+            .await
+            .map_err(|_| "创建会员会话超时，本轮消息尚未提交，请检查连接后重试。")??;
         let thread = text(&result["thread"], "id");
         if thread.is_empty() {
             return Err("Codex 未返回有效的会话编号".into());
@@ -602,7 +615,11 @@ pub(super) async fn chat_with_session(
         if session.generation != generation(home) {
             return Err("ChatGPT 登录状态已变更，请重试".into());
         }
-        session.request("turn/start",turn).await?;
+        // The server may already have accepted this turn. Drop this session
+        // on timeout and never resubmit a potentially billable operation.
+        timeout(START_ACK, session.request("turn/start",turn))
+            .await
+            .map_err(|_| "等待会员服务确认请求超时，无法确定是否已受理，未自动重发。")??;
         loop {
             let event = session.read().await?;
             let params = &event["params"];

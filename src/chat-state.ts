@@ -40,6 +40,11 @@ export function isSubmittedDraft(
 // The older-page flag belongs to the oldest visible row. Refreshing only the
 // tail must not reopen pagination after the reader reached the beginning.
 export function refreshMessages(previous: Msg[], recent: Msg[]) {
-  if (previous.length <= 40 || !recent[0]?.hasOlder) return recent;
+  if (
+    !previous.length ||
+    !recent[0]?.hasOlder ||
+    previous[0].id >= recent[0].id
+  )
+    return recent;
   return [...previous.filter((row) => row.id < recent[0].id), ...recent];
 }

@@ -148,6 +148,31 @@ async fn network_error_starting_a_turn_never_resends_the_request() {
 }
 
 #[tokio::test]
+async fn unresponsive_startup_stages_are_bounded_and_never_replayed() {
+    async fn check(stage: &str, message: &str, threads: usize, turns: usize) {
+        let profile = Profile::new(&format!("hang-{stage}"));
+        let mut slot = None;
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            profile.step(EMAIL, "pending", Some(&mut slot)),
+        )
+        .await
+        .expect("startup must fail before the generation deadline")
+        .unwrap_err();
+        assert!(error.contains(message), "{stage}: {error}");
+        assert!(slot.is_none());
+        profile.assert_calls(1, threads, turns);
+        let log = fs::read_to_string(profile.home.join("mock-methods")).unwrap();
+        assert_eq!(log.lines().filter(|&m| m == stage).count(), 1);
+    }
+    tokio::join!(
+        check("model/list", "模型列表超时", 0, 0),
+        check("thread/start", "会话超时", 1, 0),
+        check("turn/start", "未自动重发", 1, 1),
+    );
+}
+
+#[tokio::test]
 async fn concurrent_children_sharing_one_profile_recover_without_mixing_replies() {
     let profile = Profile::new("transient");
     let (first, second, third) = tokio::join!(

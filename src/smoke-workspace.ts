@@ -744,7 +744,9 @@ export async function checkProjectImages({
     body: otherTitle,
   });
   await wait(() => !!button("未绑定目录项目"), "unbound-project-ready");
-  if (!button(otherTitle)) button("未绑定目录项目")!.click();
+  // Expansion can be restored before the asynchronous chat list arrives.
+  const otherFolder = button("未绑定目录项目")!;
+  if (otherFolder.getAttribute("aria-expanded") !== "true") otherFolder.click();
   await wait(() => {
     const chat = button(otherTitle);
     if (!chat) return false;

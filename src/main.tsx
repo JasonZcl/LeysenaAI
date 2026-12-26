@@ -12,15 +12,15 @@ import { ChatStreams } from "./chat-stream";
 import {
   isSubmittedDraft,
   leaveComposer,
-  refreshMessages,
   type SavedDraft,
 } from "./chat-state";
-import { chatListComponents, useChatScroll } from "./chat-scroll";
+import type { Reading } from "./chat-scroll";
+import type { TimelineHandle } from "./chat-timeline";
 import { useChatSummary } from "./chat-summary";
 import { MessagePictures } from "./MessagePictures";
 import { StreamingBody } from "./streaming-body";
 import { BrowserShell, useBrowserPane } from "./browser-pane";
-import { CommandMenu } from "./command-menu";
+import { CommandMenu, MessageSearch } from "./command-menu";
 import { workspaceShortcut } from "./workspace-shortcuts";
 import { PlainLinks } from "./web-links";
 import { connectionEvent } from "./connection-events";
@@ -31,7 +31,7 @@ import { ComposerAdd } from "./ComposerAdd";
 import { PromptHistory, promptKey, readAttachments } from "./composer-input";
 import { peekModelCatalog } from "./model-catalog-cache";
 import { modelControls } from "./model-controls";
-import { AppSettings, type Appearance } from "./AppSettings";
+import type { Appearance } from "./AppSettings";
 import { UsageQuick } from "./UsageQuick";
 import { StartupGate } from "./Startup";
 import { BindJobs, scheduleDraft } from "./schedule";
@@ -47,17 +47,25 @@ import {
   registerReview,
   toolLabels,
 } from "./tools";
-import { useBudget } from "./control";
+import { useBudget } from "./budget";
+import { useRows } from "./use-rows";
+import { ActivityIcon, folderActivity, SidebarEntry } from "./SidebarEntry";
+import {
+  folderPreview,
+  sidebarActivity,
+  type ActiveChat,
+  type ChatState,
+} from "./sidebar-activity";
 import {
   confirm,
   ConfirmationHost,
+  Modal,
   FeedbackToast,
   useActiveLayer,
 } from "./dialogs";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
-import { Virtuoso } from "react-virtuoso";
 import {
   ArrowUp,
   BookOpen,
@@ -79,7 +87,6 @@ import {
   Pause,
   Play,
   Paperclip,
-  Pin,
   Plus,
   Search,
   Square,
@@ -90,6 +97,7 @@ import {
   Bookmark,
   FilePenLine,
   RotateCcw,
+  RefreshCw,
 } from "lucide-react";
 import {
   api,
@@ -108,16 +116,17 @@ import {
   type Picture,
 } from "./core";
 import {
+  AppSettings,
   ChatEdit,
+  ChatTimeline,
+  prepareTimeline,
   FolderEdit,
   Jobs,
   Library,
   Message,
-  Modal,
   Result,
   Tasks,
-  useRows,
-} from "./views";
+} from "./deferred-ui";
 import "./style.css";
 import "./composer-controls.css";
 const nav = [
@@ -131,9 +140,11 @@ const jobsPage = 3;
 const logo = "/logo.png";
 const mod = navigator.platform.includes("Mac") ? "⌘" : "Ctrl+";
 const compactWindow = window.matchMedia("(max-width: 1079px)");
-const init: Meta = { profiles: [], folders: [], jobs: [], paused: [] };
+type Overview = Meta & { activity?: ActiveChat[] };
+const init: Overview = { profiles: [], folders: [], jobs: [], paused: [] };
 type Pop =
   | "commands"
+  | "find"
   | "settings"
   | "preferences"
   | "usage"
@@ -149,12 +160,14 @@ type Pop =
 type Change = { id: string; mid: number; finished?: boolean };
 function FolderChats({
   folder,
+  activity,
   tick,
   open,
   manage,
   active,
 }: {
   folder: string;
+  activity: ReadonlyMap<string, ChatState>;
   tick: number;
   open: (chat: Chat) => void;
   manage: (chat: Chat) => void;
@@ -166,11 +179,7 @@ function FolderChats({
     more: hasMore,
     load,
   } = useRows<Chat>("chats", { id: folder }, tick);
-  const first = [
-    ...rows.filter((c) => c.pinned),
-    ...rows.filter((c) => !c.pinned).slice(0, 5),
-  ];
-  const entries = all ? [...rows] : first;
+  const entries = all ? [...rows] : folderPreview(rows, activity);
   if (
     active &&
     (active.folder === folder || active.secondary === folder) &&
@@ -180,22 +189,18 @@ function FolderChats({
   return (
     <div data-folder-chats={folder} style={{ paddingLeft: 18 }}>
       {entries.map((c) => (
-        <div
+        <SidebarEntry
           key={c.id}
-          className={"entry " + (active?.id === c.id ? "active" : "")}
-        >
-          <button className="grow" title={c.title} onClick={() => open(c)}>
-            {c.pinned ? <Pin /> : <MessageSquare />}
-            <span>{c.title}</span>
-          </button>
-          <button onClick={() => manage(c)} title="管理会话">
-            <MoreHorizontal />
-          </button>
-        </div>
+          chat={c}
+          selected={active?.id === c.id}
+          state={activity.get(c.id)}
+          open={open}
+          manage={manage}
+        />
       ))}
       {!entries.length && <small className="hint">暂无会话</small>}
       {all && hasMore && <button onClick={load}>加载更多会话</button>}
-      {(all || hasMore || rows.length > first.length) && (
+      {(all || hasMore || rows.length > entries.length) && (
         <button onClick={() => expand(!all)}>
           {all ? "收起会话" : "查看全部会话"}
         </button>
@@ -216,10 +221,14 @@ function App() {
   const [page, go] = useState(0),
     [meta, metaSet] = useState(init),
     [tick, update] = useState(0);
+  const [activityRevision, refreshActivity] = useState(0);
+  const activity = React.useMemo(
+    () => sidebarActivity(meta.activity, meta.paused),
+    [meta.activity, meta.paused],
+  );
   const [chat, current] = useState<Chat | null>(null),
     [folder, group] = useState("");
-  const [messages, loadMessages] = useState<Msg[]>([]),
-    [first, setFirst] = useState(1000000);
+  const [messages, loadMessages] = useState<Msg[]>([]);
   const hasOld = !!messages[0]?.hasOlder;
   const [model, choose] = useState<string>(localStorage.model || ""),
     [dark, theme] = useState(localStorage.dark === "true");
@@ -256,12 +265,12 @@ function App() {
   const pendingFiles = useRef(0);
   const info = useCallback((s: string) => notice(s), []);
   const approval = useApprovalMode(info);
-  const { showLatest, jumpToLatest, scrollerRef, align } = useChatScroll();
+  const timeline = useRef<TimelineHandle>(null);
+  const positions = useRef(new Map<string, Reading>());
   const [streams] = useState(() => new ChatStreams());
   const rev = useRef(0),
     visit = useRef(0),
     openRev = useRef(0),
-    loadingHistory = useRef<number | null>(null),
     idRef = useRef(""),
     drafts = useRef(new Map<string, SavedDraft>());
   const focus = useRef<HTMLTextAreaElement>(null);
@@ -556,7 +565,7 @@ function App() {
   }, [toast]);
   useEffect(() => {
     let ok = true;
-    void api<Meta>("overview").then((m) => {
+    void api<Overview>("overview").then((m) => {
       if (!ok) return;
       metaSet(m);
       choose((v: string) =>
@@ -564,6 +573,12 @@ function App() {
       );
       if (folder && !m.folders.find((f) => f.id === folder)) group("");
     });
+    return () => {
+      ok = false;
+    };
+  }, [tick, id, activityRevision]);
+  useEffect(() => {
+    let ok = true;
     if (id)
       void api<Chat[]>("chat", { id }).then((a) => {
         if (ok && a[0]) current(a[0]);
@@ -573,10 +588,11 @@ function App() {
     };
   }, [tick, id]);
   const reload = useCallback(async (key: string) => {
+    prepareTimeline();
     const seq = ++rev.current;
     const r = await api<Msg[]>("messages", { id: key });
     if (seq !== rev.current || key !== idRef.current) return;
-    loadMessages((prev) => refreshMessages(prev, r));
+    loadMessages(r);
   }, []);
   useEffect(() => {
     let live = true;
@@ -584,6 +600,9 @@ function App() {
       import("./export").then((m) => m.originals(refresh, info));
     void archive();
     const events = [
+      listen("agent-approval-changed", () => {
+        if (live) refreshActivity((value) => value + 1);
+      }),
       listen<Change>("changed", ({ payload: p }) => {
         if (!live) return;
         if (p.finished) {
@@ -630,7 +649,6 @@ function App() {
     setReading(0);
     setSlashIndex(null);
     openRev.current++;
-    loadingHistory.current = null;
     idRef.current = k;
     rev.current++;
     current(c);
@@ -638,7 +656,6 @@ function App() {
     if (c?.folder || f)
       expandFolder((old) => [...new Set([...old, c?.folder || f])]);
     loadMessages([]);
-    setFirst(1000000);
     go(0);
     show(null);
     const saved = drafts.current.get(k || "new:" + f);
@@ -684,6 +701,9 @@ function App() {
     }
     if (pop || connecting || loginError) return;
     switch (shortcut) {
+      case "find":
+        if (page === 0 && messages.length) show("find");
+        break;
       case "menu":
         show("commands");
         break;
@@ -720,6 +740,11 @@ function App() {
     }
     const shortcut = workspaceShortcut(e);
     if (!shortcut) return;
+    if (
+      shortcut === "find" &&
+      (page !== 0 || !messages.length || pop || activeLayer !== document.body)
+    )
+      return;
     e.preventDefault();
     if (!e.repeat) activate(shortcut);
   });
@@ -733,36 +758,37 @@ function App() {
       void native.then((stop) => stop());
     };
   }, []);
-  useEffect(() => {
-    // Replacing the most recent 40 rows can leave the item count unchanged.
-    if (page === 0 && id) align();
-  }, [id, page, lastMessage?.id, lastMessage?.state, align]);
-  async function previous() {
-    if (!messages.length || !hasOld || loadingHistory.current !== null) return;
+  async function retryLast(mid: number) {
+    if (busy || sending || !profile || chat?.profile !== model) return;
     const version = visit.current;
-    const revision = rev.current;
-    const before = messages[0].id;
-    loadingHistory.current = version;
+    const accepted = await confirm(
+      "将原消息和附件重新发给 " +
+        profile.name +
+        "（" +
+        profile.model +
+        "）。自动模式会重新判断是否使用工具，可能产生新的用量。当前草稿会保留。",
+      { title: "重试这条消息？", confirmLabel: "重试" },
+    );
+    if (
+      !accepted ||
+      visit.current !== version ||
+      latestComposer.current.model !== model
+    )
+      return;
+    sendLock(true);
     try {
-      const r = await api<Msg[]>("messages", { id, before });
-      if (
-        visit.current !== version ||
-        idRef.current !== id ||
-        rev.current !== revision
-      )
-        return;
-      if (!r.length) {
-        loadMessages((prev) =>
-          prev.map((m) => (m.id === before ? { ...m, hasOlder: false } : m)),
-        );
-        return;
-      }
-      setFirst((i) => i - r.length);
-      loadMessages((prev) => [...r, ...prev.filter((m) => m.id >= before)]);
+      await api("retry", { mid, fromChat: id, profile: model });
+      if (visit.current !== version) return;
+      timeline.current?.latest();
+      await reload(id);
+      refresh();
+    } catch (error) {
+      info(String(error));
     } finally {
-      if (loadingHistory.current === version) loadingHistory.current = null;
+      sendLock(false);
     }
   }
+
   async function send() {
     if (
       pendingFiles.current ||
@@ -859,7 +885,7 @@ function App() {
         switchTo(c, "", true);
         if (pending !== draft) write(pending);
       } else {
-        jumpToLatest();
+        timeline.current?.latest();
         await reload(id);
       }
       refresh();
@@ -1035,11 +1061,10 @@ function App() {
     }
   }
   const shared = { meta, tick, refresh, close, info, open };
-  const row = (m: Msg, i: number) => {
+  const row = (m: Msg, previous: Msg | undefined, highlight: boolean) => {
     const bot = !m.user;
     const projectReply =
       bot && m.tool === "agent" && (m.state === "running" || !!m.projectMode);
-    const previous = messages[i - 1];
     const suggestion = modelSuggestion(m, previous);
     const suggestionPending =
       busy ||
@@ -1064,7 +1089,11 @@ function App() {
       );
     return (
       <article
-        className={projectReply ? "bot projectReply" : bot ? "bot" : "user"}
+        data-message-id={m.id}
+        className={
+          (projectReply ? "bot projectReply" : bot ? "bot" : "user") +
+          (highlight ? " located" : "")
+        }
       >
         {bot && !projectReply && <img src={logo} alt="" />}
         <div className="bubble">
@@ -1242,6 +1271,7 @@ function App() {
                     title={m.favorite ? "取消收藏" : "收藏"}
                     onClick={async () => {
                       await api("bookmark", { mid: m.source ?? m.id });
+                      timeline.current?.favorite(m.id, 1 - m.favorite);
                       loadMessages((prev) =>
                         prev.map((x) =>
                           x.id === m.id
@@ -1295,6 +1325,26 @@ function App() {
                     )}
                 </>
               )}
+              {!!m.canRetry &&
+                m.id === lastMessage?.id &&
+                previous?.user === 1 &&
+                profile &&
+                model === chat?.profile && (
+                  <button
+                    data-chat-retry={m.id}
+                    disabled={
+                      busy ||
+                      sending ||
+                      !!reading ||
+                      savingApproval ||
+                      bindingProject
+                    }
+                    title="用原消息和附件重试，保留当前草稿"
+                    onClick={() => void retryLast(m.id)}
+                  >
+                    <RefreshCw /> 重试
+                  </button>
+                )}
               {bot && m.state !== "done" && previous?.user === 1 && (
                 <button
                   disabled={busy || sending || !!reading}
@@ -1796,6 +1846,14 @@ function App() {
                           <button
                             className="grow"
                             aria-expanded={expanded.includes(f.id)}
+                            aria-label={
+                              expanded.includes(f.id)
+                                ? undefined
+                                : folderActivity(
+                                    f.name,
+                                    activity.folders.get(f.id),
+                                  )
+                            }
                             onClick={() => {
                               const next = expanded.includes(f.id)
                                 ? expanded.filter((k) => k !== f.id)
@@ -1811,6 +1869,11 @@ function App() {
                             )}
                             <FolderClosed />
                             <span>{f.name}</span>
+                            {!expanded.includes(f.id) && (
+                              <ActivityIcon
+                                state={activity.folders.get(f.id)}
+                              />
+                            )}
                           </button>
                           <button
                             title="在这里新建对话"
@@ -1828,6 +1891,7 @@ function App() {
                         {expanded.includes(f.id) && (
                           <FolderChats
                             folder={f.id}
+                            activity={activity.chats}
                             tick={tick}
                             active={page === 0 ? chat : null}
                             open={(c) => switchTo(c)}
@@ -1847,24 +1911,14 @@ function App() {
               </small>
             )}
             {rows.map((c) => (
-              <div
+              <SidebarEntry
                 key={c.id}
-                className={
-                  "entry " + (c.id === id && page === 0 ? "active" : "")
-                }
-              >
-                <button
-                  className="grow"
-                  title={c.title}
-                  onClick={() => switchTo(c)}
-                >
-                  {c.pinned ? <Pin /> : <MessageSquare />}
-                  <span>{c.title}</span>
-                </button>
-                <button onClick={() => show({ chat: c })} title="管理会话">
-                  <MoreHorizontal />
-                </button>
-              </div>
+                chat={c}
+                selected={c.id === id && page === 0}
+                state={activity.chats.get(c.id)}
+                open={(chat) => switchTo(chat)}
+                manage={(chat) => show({ chat })}
+              />
             ))}
             {more && <button onClick={load}>更多会话</button>}
           </div>
@@ -1922,6 +1976,15 @@ function App() {
           )}
           <strong>{page ? nav[page][0] : chat?.title || "工作台"}</strong>
           <div className="grow" />
+          {page === 0 && !!messages.length && !fold && (
+            <button
+              aria-label="在当前会话中查找"
+              title={"在当前会话中查找 · " + mod + "F"}
+              onClick={() => show("find")}
+            >
+              <Search />
+            </button>
+          )}
           {!browser.visible && (
             <button
               title={browser.hidden ? "恢复浏览器" : "打开浏览器"}
@@ -1985,28 +2048,21 @@ function App() {
         </div>
         {page === 0 ? (
           <>
-            {!!id && (
-              <div className="messages">
-                <Virtuoso
-                  scrollerRef={scrollerRef}
-                  totalListHeightChanged={align}
-                  key={id + ":" + String(messages.length > 0)}
-                  data={messages}
-                  firstItemIndex={first}
-                  initialTopMostItemIndex={{ index: "LAST", align: "end" }}
-                  computeItemKey={(_, m) => m.id}
-                  itemContent={(i, m) => row(m, i - first)}
-                  context={{ hasOld, previous }}
-                  components={chatListComponents}
+            {!!id &&
+              (messages.length ? (
+                <ChatTimeline
+                  key={id}
+                  id={id}
+                  ref={timeline}
+                  recent={messages}
+                  waiting={activity.chats.get(id) === "waiting"}
+                  memory={positions.current}
+                  renderRow={row}
+                  info={info}
                 />
-                {showLatest && (
-                  <button className="latest" onClick={jumpToLatest}>
-                    <ChevronDown />
-                    回到最新
-                  </button>
-                )}
-              </div>
-            )}
+              ) : (
+                <div className="messages" />
+              ))}
             {composer}
           </>
         ) : page === 1 ? (
@@ -2031,7 +2087,13 @@ function App() {
       </main>
       {page === 0 && chatSummary.panel}
       {browser.pane}
-      {pop === "commands" ? (
+      {pop === "find" ? (
+        <MessageSearch
+          id={id}
+          close={close}
+          locate={(mid) => timeline.current?.locate(mid)}
+        />
+      ) : pop === "commands" ? (
         <CommandMenu
           current={page === 0 ? id : ""}
           folders={meta.folders}
@@ -2039,6 +2101,17 @@ function App() {
           startChat={home}
           close={close}
           commands={[
+            ...(page === 0 && messages.length
+              ? [
+                  {
+                    label: "在当前会话中查找",
+                    keywords: "搜索消息 find",
+                    icon: Search,
+                    shortcut: mod + "F",
+                    run: () => show("find"),
+                  },
+                ]
+              : []),
             {
               label: "新建对话",
               keywords: "新建会话 new chat",

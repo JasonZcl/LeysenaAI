@@ -101,3 +101,8 @@
 .commandHints kbd:not(:first-child) {
   margin-left: 8px;
 }
+.commandList mark {
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+  border-radius: 3px;
+}

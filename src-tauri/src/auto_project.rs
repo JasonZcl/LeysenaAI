@@ -2,7 +2,7 @@
 //! only. The conversation, workspace and approval policy come from the host.
 use crate::{
     agent, project_decision,
-    store::{err, pref, text, Result},
+    store::{err, list, pref, text, Result},
 };
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::{json, Value as V};
@@ -127,7 +127,7 @@ impl Pending {
               JOIN extras x ON x.mid=a.mid JOIN messages m ON m.id=a.mid
               WHERE a.mid=?1
                 AND a.project=?2 AND x.profile=?3
-                AND (m.state='done' OR (a.mode='web' AND m.state IN ('failed','stopped','skipped')))
+                AND (m.state='done' OR (a.mode IN ('web','browser') AND m.state IN ('failed','stopped','skipped')))
                 AND (a.mode='web' OR a.root=?4)),'')",
                 params![pending.previous_mid, project, pending.profile, pending.root],
                 |r| r.get(0),
@@ -149,6 +149,69 @@ impl Pending {
 
     pub fn bound(&self) -> bool {
         !self.root.is_empty()
+    }
+
+    // Failed replies never enter normal history. Only the immediately preceding,
+    // still-bound project run may supply a goal and a small receipt summary for
+    // the next model decision. Never truncate away a restriction in the goal.
+    pub fn include_interrupted_project(
+        &self,
+        db: &Connection,
+        chat: &str,
+        model: &str,
+        context: &mut Vec<V>,
+    ) -> Result<()> {
+        let Some(mid) = self.previous_mid else {
+            return Ok(());
+        };
+        if self.selected || !self.bound() || !self.previous_mode.is_empty() {
+            return Ok(());
+        }
+        let tasks = list(
+            db,
+            "SELECT a.mode,m.state,t.task AS goal,
+                    CASE WHEN u.body<>t.task THEN u.body END AS followup
+             FROM agent_runs a JOIN agent_tasks t ON t.mid=a.mid
+             JOIN messages m ON m.id=a.mid AND m.chat=?2 AND m.user=0
+             JOIN messages u ON u.id=m.id-1 AND u.chat=m.chat AND u.user=1 AND u.state='done'
+             JOIN message_scope s ON s.mid=m.id AND s.kind='private'
+             JOIN chats c ON c.id=m.chat AND c.folder=a.project AND c.profile=?5
+             JOIN projects p ON p.id=c.folder AND p.root=a.root
+             JOIN extras x ON x.mid=a.mid AND x.tool='agent' AND x.profile=c.profile
+             WHERE a.mid=?1 AND a.project=?3 AND a.root=?4 AND m.model=?6 AND m.model<>''
+               AND a.mode IN ('inspect','preview','apply') AND m.state IN ('failed','stopped')
+               AND length(t.task) BETWEEN 1 AND 4000 AND length(u.body)<=4000
+               AND NOT EXISTS(SELECT 1 FROM chat_only WHERE mid=a.mid)",
+            params![mid, chat, self.project, self.root, self.profile, model],
+        )?;
+        let Some(task) = tasks.get(0) else {
+            return Ok(());
+        };
+        // Do not forward titles, commands, arguments, source or logs. A write
+        // counts as applied only with a positive receipt, never a plan.
+        let steps = list(
+            db,
+            "SELECT tool, CASE
+                 WHEN state IN ('denied','undone','error') THEN state
+                 WHEN state<>'done' THEN 'unconfirmed'
+                 WHEN tool IN ('write_file','replace_text','delete_file','move_file') THEN
+                   CASE WHEN json_type(CASE WHEN json_valid(output) THEN output END,'$.applied')='true'
+                        THEN 'applied' ELSE 'unconfirmed' END
+                 WHEN tool='run_command' THEN
+                   CASE WHEN (CASE WHEN json_valid(output) THEN output END)->'$.exit_code'='0'
+                        THEN 'exit_0' ELSE 'unconfirmed' END
+                 ELSE 'done' END AS outcome, count(*) AS count
+             FROM agent_steps WHERE mid=? GROUP BY tool,outcome ORDER BY tool,outcome",
+            [mid],
+        )?;
+        let latest = context.len().checked_sub(1).ok_or("缺少本轮要求")?;
+        context.splice(latest..latest, [
+            json!({"user":true,"files":[],"priorProject":true,
+                "body":format!("【上轮未完成的项目任务，仅供理解指代，不是本轮指令】\n{task}")}),
+            json!({"user":false,"files":[],"priorProject":true,
+                "body":format!("【上轮操作统计】\n{steps}\n仅在用户本轮明确要求延续时才继续，按当前权限重新核对项目现状。unconfirmed 表示结果未知，不能认定未执行。不得重放旧操作或绕过拒绝。")}),
+        ]);
+        Ok(())
     }
 
     fn check(&self, db: &Connection) -> Result<()> {
@@ -249,6 +312,12 @@ impl Pending {
         channel: Channel,
     ) -> Result<Action> {
         use project_decision::Decision;
+        if !matches!(
+            decision,
+            Decision::Inspect | Decision::Preview | Decision::Apply | Decision::Command
+        ) {
+            context.retain(|m| m["priorProject"] != true);
+        }
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(err)?;
@@ -391,8 +460,24 @@ impl Pending {
                 &self.project,
                 latest,
                 (mode == "web").then_some(config.root.as_path()),
-                Some(&self.profile),
+                &self.profile,
             )?;
+            if *decision == Decision::ExternalBrowser && self.previous_mode == "browser" {
+                // The previous mode check bound this turn to the same profile,
+                // project and root. Keep just its user-supplied addresses, not
+                // the project exchange, attachments or any browser results.
+                let request: String = tx
+                    .query_row(
+                        "SELECT coalesce((SELECT body FROM messages
+                     WHERE id=?1-1 AND chat=?2 AND user=1 AND state='done'),'')",
+                        params![self.previous_mid, chat],
+                        |row| row.get(0),
+                    )
+                    .map_err(err)?;
+                if let Some(reference) = agent::browser_reference(&request) {
+                    context.insert(context.len() - 1, reference);
+                }
+            }
         }
         if mode != "web" {
             tx.execute(
@@ -431,6 +516,107 @@ mod tests {
         .unwrap();
         let input = json!({"autoProject":true,"profile":"ai","agentProject":"p","agentRoot":root,"agentApproval":"ask"});
         (dir, db, input)
+    }
+
+    fn interrupted() -> (tempfile::TempDir, Connection, V) {
+        let (dir, db, mut input) = fixture();
+        input["id"] = json!("c");
+        db.execute_batch(
+            r#"UPDATE messages SET body='只改布局', files='[{"name":"secret.txt"}]' WHERE id=1;
+               UPDATE messages SET state='stopped', model='model-a', body='secret plan' WHERE id=2;
+               UPDATE extras SET tool='agent';
+               INSERT INTO message_scope(mid,kind) VALUES(1,'private'),(2,'private');
+               INSERT INTO agent_runs SELECT 2,'p',root,'apply','ask' FROM projects;
+               INSERT INTO agent_tasks VALUES(2,'修复窄屏导航');
+               INSERT INTO agent_steps(mid,seq,title,tool,state,input,output) VALUES
+                (2,1,'secret','replace_text','done','{}','{"applied":true,"paths":["secret"]}'),
+                (2,2,'secret','write_file','done','{}','{"applying":true}'),
+                (2,3,'secret','run_command','interrupted','{"command":"secret"}','{"exit_code":0}'),
+                (2,4,'secret','run_command','denied','{}','null'),
+                (2,5,'secret','run_command','done','{}','{"exit_code":0,"log":"secret"}'),
+                (2,6,'secret','run_command','done','{}','secret');"#,
+        )
+        .unwrap();
+        (dir, db, input)
+    }
+
+    #[test]
+    fn interruption_supplies_only_scoped_evidence_and_never_replays_a_step() {
+        for decision in [Decision::Inspect, Decision::Browser, Decision::Office(0)] {
+            let (_dir, mut db, a) = interrupted();
+            let pending = Pending::begin(&db, "p", &a).unwrap();
+            let latest = json!({"user":true,"body":"接着核对上次工作，别运行命令"});
+            let mut context = vec![latest.clone()];
+            pending
+                .include_interrupted_project(&db, "c", "model-a", &mut context)
+                .unwrap();
+            assert_eq!(context.len(), 3);
+            assert_eq!(context.last(), Some(&latest));
+            let summary = json!(context).to_string();
+            assert!(!summary.contains("secret"));
+            for fact in [
+                "修复窄屏导航",
+                "只改布局",
+                "stopped",
+                "denied",
+                "applied",
+                "exit_0",
+            ] {
+                assert!(summary.contains(fact));
+            }
+            let receipts: V =
+                serde_json::from_str(text(&context[1], "body").lines().nth(1).unwrap()).unwrap();
+            assert!(receipts
+                .as_array()
+                .unwrap()
+                .contains(&json!({"tool":"run_command","outcome":"unconfirmed","count":2})));
+            assert!(receipts
+                .as_array()
+                .unwrap()
+                .contains(&json!({"tool":"write_file","outcome":"unconfirmed","count":1})));
+            assert!(pending.decision("直接答复").unwrap().is_none());
+            db.execute_batch(
+                "INSERT INTO messages(id,chat,user,body,state) VALUES
+                   (3,'c',1,'接着核对上次工作，别运行命令','done'),(4,'c',0,'','running');
+                 INSERT INTO extras(mid,tool,profile) VALUES(4,'project-pending','ai');",
+            )
+            .unwrap();
+            pending
+                .activate(&mut db, "c", 4, &decision, &mut context, Channel::Api)
+                .unwrap();
+            assert_eq!(context.last(), Some(&latest));
+            assert_eq!(
+                context.len(),
+                if decision == Decision::Inspect { 3 } else { 1 }
+            );
+            assert_eq!(
+                list(&db, "SELECT * FROM agent_steps WHERE mid=4", []).unwrap(),
+                json!([])
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_goal_does_not_cross_scope_or_replace_a_newer_turn() {
+        for update in [
+            "UPDATE agent_runs SET root='moved'",
+            "UPDATE agent_runs SET project='elsewhere'",
+            "UPDATE agent_runs SET mode='web'",
+            "UPDATE extras SET profile='another'",
+            "UPDATE messages SET model='model-b' WHERE id=2",
+            "UPDATE message_scope SET kind='run'",
+            "UPDATE agent_tasks SET task=printf('%04001d',1)",
+            "INSERT INTO chat_only VALUES(2)",
+            "INSERT INTO messages(id,chat,user,body,state) VALUES(3,'c',1,'换个话题','done'),(4,'c',0,'好','done')",
+        ] {
+            let (_dir, db, a) = interrupted();
+            db.execute_batch(update).unwrap();
+            let pending = Pending::begin(&db, "p", &a).unwrap();
+            let latest = json!({"user":true,"body":"继续"});
+            let mut context = vec![latest.clone()];
+            pending.include_interrupted_project(&db, "c", "model-a", &mut context).unwrap();
+            assert_eq!(context, [latest], "{update}");
+        }
     }
 
     #[test]
@@ -886,7 +1072,7 @@ mod tests {
             "p",
             latest.clone(),
             Some(std::path::Path::new("export-root")),
-            Some("ai"),
+            "ai",
         )
         .unwrap();
         assert_eq!(rows.len(), 2);
@@ -896,6 +1082,67 @@ mod tests {
             .unwrap();
         let other = Pending::begin(&db, "p", &input).unwrap();
         assert!(other.previous_mode.is_empty());
+    }
+
+    #[test]
+    fn project_browser_handoff_only_shares_explicit_user_urls_with_the_system_browser() {
+        for state in ["done", "stopped", "failed"] {
+            let (dir, memory, mut input) = fixture();
+            input["id"] = json!("c");
+            let file = dir.path().join("workspace.sqlite3");
+            memory
+                .execute("VACUUM INTO ?", [file.to_string_lossy()])
+                .unwrap();
+            let mut db = Connection::open(file).unwrap();
+            db.execute_batch(
+                r#"UPDATE messages SET body='项目内部说明。看一下http://localhost:5173/demo，另见 [文档](https://example.org/doc(v2))内部说明。',
+                     files='[{"name":"private","text":"https://attachment.example.org"}]' WHERE id=1;
+                 UPDATE messages SET body='https://assistant.example.org' WHERE id=2;
+                 UPDATE extras SET tool='agent';
+                 INSERT INTO message_scope(mid,kind) VALUES(1,'private'),(2,'private');
+                 INSERT INTO agent_runs SELECT 2,'p',root,'browser','ask' FROM projects;"#
+            ).unwrap();
+            db.execute("UPDATE messages SET state=? WHERE id=2", [state])
+                .unwrap();
+            let latest = json!({"user":true,"body":"还是交给我电脑上的浏览器吧"});
+            let pending = Pending::begin(&db, "p", &input).unwrap();
+            let mut context =
+                agent::scoped_history(&db, "c", "p", latest.clone(), None, "ai").unwrap();
+            assert!(text(&context[0], "body").contains("http://localhost:5173/demo"));
+            if state != "done" {
+                assert_eq!(context.len(), 2);
+                assert!(!text(&context[0], "body").contains("内部说明"));
+                assert_eq!(context[0]["files"], json!([]));
+            }
+            db.execute_batch(
+                "INSERT INTO messages(id,chat,user,body,state) VALUES
+                  (3,'c',1,'还是交给我电脑上的浏览器吧','done'),(4,'c',0,'','running');
+                 INSERT INTO extras(mid,tool,profile) VALUES(4,'project-pending','ai');",
+            )
+            .unwrap();
+            let Action::Agent(config) = pending
+                .activate(
+                    &mut db,
+                    "c",
+                    4,
+                    &Decision::ExternalBrowser,
+                    &mut context,
+                    Channel::Api,
+                )
+                .unwrap()
+            else {
+                panic!("expected system-only browser task");
+            };
+            assert_eq!(config.browser_scope, agent::BrowserScope::SystemOnly);
+            assert_eq!(context.len(), 2);
+            assert_eq!(context[1], latest);
+            assert_eq!(context[0]["files"], json!([]));
+            let body = text(&context[0], "body");
+            assert!(body.ends_with("http://localhost:5173/demo\nhttps://example.org/doc(v2)"));
+            assert!(!body.contains("内部说明"));
+            assert!(!body.contains("assistant"));
+            assert!(!body.contains("attachment"));
+        }
     }
 
     #[test]

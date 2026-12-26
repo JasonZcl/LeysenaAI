@@ -7,6 +7,22 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
+fn http_error(status: u16) -> String {
+    let reason = match status {
+        401 | 403 => "请检查 API 密钥及权限",
+        402 => "请检查模型服务的余额和计费状态",
+        404 => "请检查基础地址和模型 ID",
+        408 | 504 => "请求超时，请稍后重试",
+        413 => "请求内容过大，请减少附件或缩短上下文后重新发送",
+        429 => "已达到限额或请求过快",
+        502 => "网关未收到有效响应，请稍后重试",
+        503 | 529 => "模型服务暂时不可用，请稍后重试",
+        500..=599 => "服务端出错，请稍后重试",
+        _ => "服务端未接受请求，请检查模型与协议",
+    };
+    format!("HTTP {status} · {reason}")
+}
+
 pub type Secrets = Mutex<HashMap<String, String>>;
 pub struct Profile {
     pub model: String,
@@ -484,16 +500,7 @@ impl Profile {
                     }
                 }
             }
-            return Err(format!(
-                "HTTP {} · {}",
-                status.as_u16(),
-                match status.as_u16() {
-                    401 | 403 => "请检查 API 密钥及权限",
-                    429 => "已达到限额或请求过快",
-                    404 => "请检查基础地址和模型 ID",
-                    _ => "服务端未接受请求，请检查模型与协议",
-                }
-            ));
+            return Err(http_error(status.as_u16()));
         }
         let is_json = resp
             .headers()
@@ -717,6 +724,20 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upstream_errors_are_distinct_from_model_configuration_failures() {
+        for status in [500, 502, 503, 504, 529] {
+            let message = http_error(status);
+            assert!(message.starts_with(&format!("HTTP {status}")));
+            assert!(message.contains("稍后重试"));
+            assert!(!message.contains("协议"));
+        }
+        assert!(http_error(502).contains("网关"));
+        assert!(http_error(401).contains("密钥"));
+        assert!(http_error(413).contains("附件"));
+        assert!(http_error(429).contains("限额"));
+    }
+
     #[test]
     fn active_project_profiles_cannot_be_changed_or_removed() {
         let db = Connection::open_in_memory().unwrap();

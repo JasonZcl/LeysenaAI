@@ -26,6 +26,7 @@ mod network;
 mod openrouter;
 mod project_decision;
 mod runner;
+mod sidebar_activity;
 mod signin;
 mod snippets;
 mod stock;
@@ -245,6 +246,9 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
                 let mut summary = store::query(&mut db, &a)?;
                 let active=ws.active.lock().map_err(err)?;
                 summary["paused"]=json!(active.iter().filter(|(_,run)|*run.pause.borrow()).map(|(id,_)|id).collect::<Vec<_>>());
+                let runs = active.iter().map(|(id, run)| (id.clone(), run.mid, run.stop.is_cancelled())).collect::<Vec<_>>();
+                drop(active);
+                summary["activity"] = sidebar_activity::snapshot(&db, &runs)?;
                 Ok(summary)
             }
             "stop" | "pause" | "resume" => {
@@ -332,7 +336,7 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
                 Ok(V::Bool(true))
             }
             "voiceUsage"=>runner::voice_usage(&db,&a),
-            "retry"=>runner::retry(&app,&mut db,a["mid"].as_i64().unwrap_or(0)),
+            "retry"=>runner::retry(&app,&mut db,&a),
             "runJob" => runner::job(&app, &mut db, text(&a, "id"), true),
             _ => store::query(&mut db, &a),
         }

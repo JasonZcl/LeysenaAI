@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -29,6 +29,7 @@ import {
 } from "./core";
 import { ChangeNumbers, ChangeReview, ReviewPath } from "./change-review";
 import { reviewCounts, type GitSummary, type ReviewScope } from "./review-data";
+import { createSummaryQuery, type SummaryState } from "./summary-query";
 import {
   subagents,
   subagentStatus,
@@ -198,27 +199,23 @@ export function useChatSummary(props: SummaryProps) {
   };
 }
 
-type QueryState<T> = { data?: T; error?: string; loading?: boolean };
 function useSummaryQuery<T>(op: string, id: string, revision: string) {
-  const [result, setResult] = useState<QueryState<T>>({});
+  const [result, setResult] = useState<SummaryState<T>>({});
+  const request = useRef<(() => Promise<void>) | undefined>(undefined);
   useEffect(() => {
     if (!id) {
       setResult({});
       return;
     }
-    let live = true;
-    setResult((prev) => ({ ...prev, loading: true }));
-    void api<T>(op, { id }).then(
-      (data) => {
-        if (live) setResult({ data });
-      },
-      (err) => {
-        if (live) setResult({ error: String(err) });
-      },
-    );
+    const query = createSummaryQuery(() => api<T>(op, { id }), setResult);
+    request.current = query.refresh;
     return () => {
-      live = false;
+      query.close();
+      request.current = undefined;
     };
+  }, [op, id]);
+  useEffect(() => {
+    void request.current?.();
   }, [op, id, revision]);
   return result;
 }
@@ -404,7 +401,7 @@ function ChildList({
   runningMid?: number;
 }) {
   const [limit, show] = useState(6);
-  const ordered = subagentDisplayOrder(children);
+  const ordered = useMemo(() => subagentDisplayOrder(children), [children]);
   return (
     <>
       <div className="summaryChildrenList" data-subagents-list>
@@ -496,9 +493,18 @@ function ChatSummary({
   const runs = activity.data?.runs ?? [];
   const changes = activity.data?.changes ?? [];
   const paths = activity.data?.paths ?? [];
-  const children = subagents(activity.data?.children);
-  const childRounds = subagentRounds(children, runningMid);
-  const childCounts = subagentCounts(childRounds.current, paused, runningMid);
+  const children = useMemo(
+    () => subagents(activity.data?.children),
+    [activity.data?.children],
+  );
+  const childRounds = useMemo(
+    () => subagentRounds(children, runningMid),
+    [children, runningMid],
+  );
+  const childCounts = useMemo(
+    () => subagentCounts(childRounds.current, paused, runningMid),
+    [childRounds, paused, runningMid],
+  );
   const sources = attachments.data ?? [];
   const sourceCount = sources.length + paths.length;
   const observedRuns = useRef(new Set<number>());
@@ -512,9 +518,9 @@ function ChatSummary({
   useEffect(() => {
     observedRuns.current = new Set([
       ...(activity.data?.runs.map((r) => r.mid) ?? []),
-      ...subagents(activity.data?.children).map((child) => child.mid),
+      ...children.map((child) => child.mid),
     ]);
-  }, [activity.data]);
+  }, [activity.data, children]);
 
   useEffect(() => {
     return () => {

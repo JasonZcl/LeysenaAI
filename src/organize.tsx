@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { confirm } from "./dialogs";
+import { confirm, Modal } from "./dialogs";
 import { displayProjectPath } from "./project-progress";
 import {
   api,
@@ -14,7 +14,6 @@ import {
   formats,
 } from "./core";
 import { track } from "./activity";
-import { Modal } from "./views";
 type Run = {
   mid: number | null;
   id: number;

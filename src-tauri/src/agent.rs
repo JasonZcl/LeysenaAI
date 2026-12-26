@@ -396,7 +396,12 @@ fn commit_undo(
 // Keep the status panel aligned with messages.projectMode. A receipt can hold
 // source, diffs and child reports. Read its binding and steps from one snapshot
 // so a concurrent chat move cannot attach old receipts to the new project.
-fn status_receipts(db: &Connection, mid: i64, from_seq: i64) -> Result<Option<(V, V)>> {
+fn status_receipts(
+    db: &Connection,
+    mid: i64,
+    from_seq: i64,
+    summary_only: bool,
+) -> Result<Option<(V, V)>> {
     let tx = db.unchecked_transaction().map_err(err)?;
     let rows = list(
         &tx,
@@ -414,6 +419,39 @@ fn status_receipts(db: &Connection, mid: i64, from_seq: i64) -> Result<Option<(V
     )?;
     if rows[0].is_null() {
         return Ok(None);
+    }
+    if summary_only {
+        // Keep collapsed conversations inexpensive. Count all steps but read
+        // only the receipts used by file cards, recovery and turn undo. In
+        // particular never materialize file reads, stdout or child reports.
+        let mut run = rows[0].clone();
+        run["overview"] = tx
+            .query_row(
+                "SELECT count(*), count(CASE WHEN state IN ('error','interrupted') THEN 1 END),
+                    (SELECT coalesce(sum(steps),0) FROM agent_children WHERE mid=?1)
+             FROM agent_steps WHERE mid=?1",
+                [mid],
+                |r| {
+                    Ok(
+                        json!({"total":r.get::<_,i64>(0)?, "failures":r.get::<_,i64>(1)?,
+                          "childSteps":r.get::<_,i64>(2)?}),
+                    )
+                },
+            )
+            .map_err(err)?;
+        let steps = list(
+            &tx,
+            "SELECT id,seq,title,tool,state,
+                    CASE WHEN tool='run_command' THEN '{}' ELSE input END AS input,
+                    CASE WHEN tool='run_command' THEN 'null' ELSE output END AS output,
+                    changes FROM agent_steps WHERE mid=?1 AND
+                 (tool IN ('write_file','replace_text','move_file','delete_file','run_command')
+                  OR (?2 AND tool IN ('browser','artifacts')))
+             ORDER BY seq",
+            params![mid, run["mode"] == "web"],
+        )?;
+        tx.commit().map_err(err)?;
+        return Ok(Some((run, steps)));
     }
     let mut steps = list(
         &tx,
@@ -467,13 +505,15 @@ pub fn handle(app: &AppHandle, ws: &Workspace, db: &Connection, a: &V) -> Result
         }
         // Only the last observed step can still change during execution.
         // Re-read that step and any newer rows. After the task finishes,
-        // refresh every receipt so undo permissions reflect the current root.
+        // refresh undo permissions against the current root, even when collapsed.
         let from_seq = if active {
             a["fromSeq"].as_i64().unwrap_or(0).max(0)
         } else {
             0
         };
-        let Some((mut result, mut steps)) = status_receipts(db, mid, from_seq)? else {
+        let summary_only = !active && a["summaryOnly"] == true;
+        let Some((mut result, mut steps)) = status_receipts(db, mid, from_seq, summary_only)?
+        else {
             return Ok(V::Null);
         };
         if from_seq > 0 {
@@ -573,28 +613,57 @@ pub fn handle(app: &AppHandle, ws: &Workspace, db: &Connection, a: &V) -> Result
     Ok(V::Null)
 }
 
-#[cfg(test)]
-pub fn history(db: &Connection, chat: &str, project: &str, latest: V) -> Result<Vec<V>> {
-    history_for(db, chat, project, latest, None)
+// The model chooses whether to use a browser. Give it only literal addresses
+// from the user's browser request when the rest of that turn is out of scope.
+// This historical message never participates in this turn's approval targets.
+pub(crate) fn browser_reference(request: &str) -> Option<V> {
+    static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)https?://[^\s<>"'`，。！？、；：（）【】《》「」“”‘’…]+"#).unwrap()
+    });
+    let urls = URL
+        .find_iter(request)
+        .filter(|m| {
+            !request[..m.start()]
+                .ends_with(|c: char| c.is_ascii_alphanumeric() || "_/@.".contains(c))
+        })
+        .map(|m| {
+            // End a Markdown destination before the surrounding prose while
+            // preserving balanced parentheses in paths and IPv6 hosts.
+            let (mut parens, mut brackets) = (0, 0);
+            let mut url = m.as_str();
+            for (i, c) in url.char_indices() {
+                match c {
+                    '(' => parens += 1,
+                    ')' => parens -= 1,
+                    '[' => brackets += 1,
+                    ']' => brackets -= 1,
+                    _ => continue,
+                }
+                if parens < 0 || brackets < 0 {
+                    url = &url[..i];
+                    break;
+                }
+            }
+            url.trim_end_matches(['.', ',', ';', '!'])
+        })
+        .filter(|s| crate::browser::checked_url(s).is_ok())
+        .take(8)
+        .collect::<Vec<_>>();
+    (!urls.is_empty()).then(|| json!({
+        "user":true, "files":[],
+        "body":format!("【上次浏览任务中用户提供的网址，仅供理解指代，不代表本轮授权】\n{}",urls.join("\n"))
+    }))
 }
 
-pub fn history_for(
-    db: &Connection,
-    chat: &str,
-    project: &str,
-    latest: V,
-    web_root: Option<&Path>,
-) -> Result<Vec<V>> {
-    scoped_history(db, chat, project, latest, web_root, None)
-}
-
+// Every caller, including manually selected project tools, must name its
+// connection before private history from a previous task can be included.
 pub(crate) fn scoped_history(
     db: &Connection,
     chat: &str,
     project: &str,
     latest: V,
     web_root: Option<&Path>,
-    profile: Option<&str>,
+    profile: &str,
 ) -> Result<Vec<V>> {
     let rows = list(
         db,
@@ -606,10 +675,11 @@ pub(crate) fn scoped_history(
           OR EXISTS(
             SELECT 1 FROM agent_runs a LEFT JOIN projects p ON p.id=a.project AND p.root=a.root
             WHERE a.project=?2 AND a.mid=reply.id AND
-            (?4 IS NULL OR EXISTS(SELECT 1 FROM extras x WHERE x.mid=a.mid AND x.profile=?4)) AND
+            ?4<>'' AND EXISTS(SELECT 1 FROM extras x WHERE x.mid=a.mid AND x.profile=?4) AND
             ((?3 IS NULL AND p.id IS NOT NULL AND a.mode<>'web') OR (a.mode='web' AND a.root=?3))
             AND (reply.state='done' OR
-                (m.user=1 AND a.mode='web' AND reply.state IN ('failed','stopped','skipped')
+                (m.user=1 AND a.mode IN ('web','browser')
+                 AND reply.state IN ('failed','stopped','skipped')
                  AND NOT EXISTS(
                     SELECT 1 FROM messages later
                     LEFT JOIN agent_runs w ON w.mid=later.id AND w.mode='web' AND w.root=?3
@@ -633,6 +703,12 @@ pub(crate) fn scoped_history(
         // Keep a target across consecutive corrections in the same web
         // workspace. Never replay interrupted attachments or assistant plans.
         let interrupted = matches!(text(row, "reply_state"), "failed" | "stopped" | "skipped");
+        if interrupted && web_root.is_none() {
+            if let Some(reference) = browser_reference(text(row, "body")) {
+                history.push(reference);
+            }
+            continue;
+        }
         let files = if interrupted {
             "[]"
         } else {
@@ -979,6 +1055,9 @@ fn set_step(
 ) -> Result<()> {
     update_step(&connect(&ws.path)?, mid, step, state, output)?;
     notify(app, mid);
+    if matches!(state, "waiting" | "approved" | "denied") {
+        let _ = app.emit_to("main", "agent-approval-changed", ());
+    }
     Ok(())
 }
 
@@ -1654,7 +1733,12 @@ mod tests {
             "user": true, "body": "见截图，继续排查",
             "images": [{"mediaType":"image/png", "data":"X".repeat(300_000)}],
         });
-        let mut rows = history(&db, "c", "p", latest).unwrap();
+        db.execute(
+            "INSERT INTO extras(mid,tool,profile) VALUES(2,'agent','member-a')",
+            [],
+        )
+        .unwrap();
+        let mut rows = scoped_history(&db, "c", "p", latest, None, "member-a").unwrap();
         let mut task = rows.len() - 1;
         trim_context(&mut rows, &mut task, 120_000, 12);
         assert_eq!(task, 2);
@@ -1808,16 +1892,68 @@ mod tests {
         assert!(prepare(&db, "p", &request).is_err());
         request["agentProject"] = "p".into();
         let latest = json!({"user":true,"body":"新要求"});
-        assert_eq!(history(&db, "c", "p", latest.clone()).unwrap().len(), 3);
+        db.execute(
+            "INSERT INTO extras(mid,tool,profile) VALUES(2,'agent','member-a')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            scoped_history(&db, "c", "p", latest.clone(), None, "member-a")
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            scoped_history(&db, "c", "p", latest.clone(), None, "member-b").unwrap(),
+            vec![latest.clone()]
+        );
         db.execute("UPDATE projects SET root='other'", []).unwrap();
         assert!(prepare(&db, "p", &request).is_err());
         assert_eq!(
-            history(&db, "c", "p", latest.clone()).unwrap(),
+            scoped_history(&db, "c", "p", latest.clone(), None, "member-a").unwrap(),
             vec![latest]
         );
         let previous =
             crate::store::query(&mut db, &json!({"op":"codeContext","id":"c","mid":2})).unwrap();
         assert_eq!(previous, json!([]));
+    }
+
+    #[test]
+    fn interrupted_project_browser_links_do_not_cross_authorization_boundaries() {
+        assert!(browser_reference(
+            "file:///private http://localhost:1420/ https://name:pass@example.org/ https://ipc.localhost/ https://example.org\\bad"
+        ).is_none());
+        let db = project(Path::new("root"));
+        db.execute_batch(
+            "UPDATE messages SET body='https://example.org/' WHERE id=1;
+             UPDATE messages SET state='stopped' WHERE id=2;
+             UPDATE agent_runs SET mode='browser' WHERE mid=2;
+             INSERT INTO extras(mid,tool,profile) VALUES(2,'agent','member-a');",
+        )
+        .unwrap();
+        let history = |profile| {
+            scoped_history(
+                &db,
+                "c",
+                "p",
+                json!({"user":true,"body":"继续"}),
+                None,
+                profile,
+            )
+            .unwrap()
+        };
+        assert_eq!(history("member-a").len(), 2);
+        assert_eq!(history("member-b").len(), 1);
+        assert_eq!(history("").len(), 1);
+        db.execute("UPDATE projects SET root='other'", []).unwrap();
+        assert_eq!(history("member-a").len(), 1);
+        db.execute_batch(
+            "UPDATE projects SET root='root';
+             INSERT INTO messages(id,chat,user,body,state) VALUES
+             (3,'c',1,'recent question','done'),(4,'c',0,'recent answer','done');",
+        )
+        .unwrap();
+        assert_eq!(history("member-a").len(), 3);
     }
 
     #[test]
@@ -1837,7 +1973,7 @@ mod tests {
             "p",
             latest.clone(),
             Some(Path::new("export-root")),
-            Some("member-a"),
+            "member-a",
         )
         .unwrap();
         assert_eq!(rows.len(), 2);
@@ -1854,14 +1990,14 @@ mod tests {
                     "p",
                     latest.clone(),
                     Some(Path::new(root)),
-                    Some(profile)
+                    profile
                 )
                 .unwrap(),
                 vec![latest.clone()]
             );
         }
         assert_eq!(
-            scoped_history(&db, "c", "p", latest.clone(), None, Some("member-a")).unwrap(),
+            scoped_history(&db, "c", "p", latest.clone(), None, "member-a").unwrap(),
             vec![latest]
         );
     }
@@ -1876,7 +2012,7 @@ mod tests {
         .unwrap();
         let latest = json!({"user":true,"body":"new goal"});
         assert_eq!(
-            scoped_history(&db, "c", "p", latest.clone(), None, Some("member-a")).unwrap(),
+            scoped_history(&db, "c", "p", latest.clone(), None, "member-a").unwrap(),
             vec![latest.clone()]
         );
         db.execute_batch(
@@ -1891,7 +2027,7 @@ mod tests {
             "p",
             latest.clone(),
             Some(Path::new("export-root")),
-            Some("member-a"),
+            "member-a",
         )
         .unwrap();
         assert_eq!(rows.len(), 3);
@@ -1919,6 +2055,54 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_history_preserves_counts_and_undo_but_skips_large_tool_results() {
+        let db = project(Path::new("root"));
+        let source = json!({"content":"x".repeat(32 * 1024)}).to_string();
+        for seq in 1..=60 {
+            db.execute(
+                "INSERT INTO agent_steps(mid,seq,title,tool,state,input,output)
+                        VALUES(2,?,'读文件','read_file','done','{}',?)",
+                params![seq, source],
+            )
+            .unwrap();
+        }
+        db.execute("UPDATE messages SET state='running' WHERE id=2", [])
+            .unwrap();
+        let child = crate::agent_children::start(&db, 2, "子任务", "查阅").unwrap();
+        crate::agent_children::finish(&db, child, "done", 7, "子任务报告").unwrap();
+        db.execute("UPDATE messages SET state='done' WHERE id=2", [])
+            .unwrap();
+        db.execute_batch(r#"INSERT INTO agent_steps(mid,seq,title,tool,state,input,output,changes) VALUES
+            (2,61,'分工','delegate','done','{}','{"children":[{"result":"子任务报告","steps":7}]}','[]'),
+            (2,62,'命令','run_command','error','{"command":"npm test"}','{"output":"测试日志"}','[]'),
+            (2,63,'修改','replace_text','done','{"path":"src/app.ts"}','{"applied":true}',
+             '[{"path":"src/app.ts","before":"a","after":"b"}]');"#).unwrap();
+        let (summary, minimal) = status_receipts(&db, 2, 0, true).unwrap().unwrap();
+        assert_eq!(
+            summary["overview"],
+            json!({"total":63,"failures":1,"childSteps":7})
+        );
+        assert_eq!(minimal.as_array().unwrap().len(), 2);
+        assert_eq!(minimal[0]["tool"], "run_command");
+        assert_eq!(minimal[0]["output"], "null");
+        assert_eq!(minimal[0]["input"], "{}");
+        let (full, details) = status_receipts(&db, 2, 0, false).unwrap().unwrap();
+        assert!(full.get("overview").is_none());
+        assert_eq!(details.as_array().unwrap().len(), 63);
+        assert_eq!(details[0]["output"], source);
+        assert!(text(&details[60], "output").contains("子任务报告"));
+        assert!(text(&details[61], "output").contains("测试日志"));
+        assert_eq!(minimal[1], details[62]);
+        let full_bytes = serde_json::to_vec(&(full, details)).unwrap().len();
+        let summary_bytes = serde_json::to_vec(&(summary, minimal)).unwrap().len();
+        eprintln!("status receipt bytes: full={full_bytes}, summary={summary_bytes}");
+        assert!(summary_bytes < 2048);
+        db.execute("UPDATE projects SET root='new' WHERE id='p'", [])
+            .unwrap();
+        assert!(status_receipts(&db, 2, 0, true).unwrap().is_none());
+    }
+
+    #[test]
     fn running_delegate_reports_only_the_recorded_batch_with_live_progress() {
         let db = project(Path::new("root"));
         db.execute("UPDATE messages SET state='running' WHERE id=2", [])
@@ -1932,14 +2116,14 @@ mod tests {
             [json!({"childIds":[current]}).to_string()],
         )
         .unwrap();
-        let (_, steps) = status_receipts(&db, 2, 0).unwrap().unwrap();
+        let (_, steps) = status_receipts(&db, 2, 0, false).unwrap().unwrap();
         let output: V = serde_json::from_str(text(&steps[0], "output")).unwrap();
         assert_eq!(output["children"].as_array().unwrap().len(), 1);
         assert_eq!(output["children"][0]["id"], current);
         assert_eq!(output["children"][0]["state"], "queued");
         crate::agent_children::activate(&db, current).unwrap();
         crate::agent_children::progress(&db, current, 4, "核对调用链").unwrap();
-        let (_, steps) = status_receipts(&db, 2, 1).unwrap().unwrap();
+        let (_, steps) = status_receipts(&db, 2, 1, false).unwrap().unwrap();
         let output: V = serde_json::from_str(text(&steps[0], "output")).unwrap();
         assert_eq!(output["children"][0]["steps"], 4);
         assert_eq!(output["children"][0]["currentStep"], "核对调用链");
@@ -1954,7 +2138,7 @@ mod tests {
             .unwrap();
         db.execute("UPDATE chats SET folder='' WHERE id='c'", [])
             .unwrap();
-        assert!(status_receipts(&db, 2, 0).unwrap().is_none());
+        assert!(status_receipts(&db, 2, 0, false).unwrap().is_none());
     }
 
     #[test]
@@ -1967,7 +2151,7 @@ mod tests {
              VALUES(2,1,'分工','delegate','done','{}','{\"children\":[{\"result\":\"旧报告\"}]}');",
         )
         .unwrap();
-        let (_, steps) = status_receipts(&db, 2, 0).unwrap().unwrap();
+        let (_, steps) = status_receipts(&db, 2, 0, false).unwrap().unwrap();
         assert!(text(&steps[0], "output").contains("旧报告"));
         for (folder, root) in [
             ("other", "root"),
@@ -1979,7 +2163,7 @@ mod tests {
                 .unwrap();
             db.execute("UPDATE projects SET root=? WHERE id='p'", [root])
                 .unwrap();
-            assert!(status_receipts(&db, 2, 0).unwrap().is_none());
+            assert!(status_receipts(&db, 2, 0, false).unwrap().is_none());
             let messages =
                 crate::store::query(&mut db, &json!({"op":"messages","id":"c"})).unwrap();
             assert_eq!(messages[1]["body"], "旧结果");
@@ -1987,7 +2171,7 @@ mod tests {
         }
         db.execute("UPDATE projects SET root='root' WHERE id='p'", [])
             .unwrap();
-        assert_eq!(status_receipts(&db, 2, 0).unwrap().unwrap().1, steps);
+        assert_eq!(status_receipts(&db, 2, 0, false).unwrap().unwrap().1, steps);
     }
 
     #[test]
@@ -2001,7 +2185,7 @@ mod tests {
                 (2,2,'查看网页','browser','waiting','{}');",
         )
         .unwrap();
-        let (run, steps) = status_receipts(&db, 2, 2).unwrap().unwrap();
+        let (run, steps) = status_receipts(&db, 2, 2, false).unwrap().unwrap();
         assert_eq!(run["mode"], "browser");
         assert_eq!(steps.as_array().unwrap().len(), 1);
         assert_eq!(steps[0]["state"], "waiting");
@@ -2012,17 +2196,17 @@ mod tests {
              INSERT INTO extras(mid,tool,profile) VALUES(2,'agent','profile-a');",
         )
         .unwrap();
-        let (run, _) = status_receipts(&db, 2, 0).unwrap().unwrap();
+        let (run, _) = status_receipts(&db, 2, 0, false).unwrap().unwrap();
         assert_eq!(run["mode"], "web");
         db.execute("UPDATE chats SET profile='profile-b' WHERE id='c'", [])
             .unwrap();
-        assert!(status_receipts(&db, 2, 0).unwrap().is_none());
+        assert!(status_receipts(&db, 2, 0, false).unwrap().is_none());
         db.execute(
             "UPDATE chats SET folder='p',profile='profile-a' WHERE id='c'",
             [],
         )
         .unwrap();
-        assert!(status_receipts(&db, 2, 0).unwrap().is_none());
+        assert!(status_receipts(&db, 2, 0, false).unwrap().is_none());
     }
 
     #[test]

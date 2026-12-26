@@ -24,6 +24,15 @@ import {
   X,
 } from "lucide-react";
 import { api } from "./core";
+import {
+  addTab,
+  externalTarget,
+  maxTabs,
+  updateTab,
+  type Request,
+  type State,
+  type Tab,
+} from "./browser-tabs";
 import { Modal, useActiveLayer } from "./dialogs";
 import { browserAddress, webUrl } from "./web-url";
 import "./browser-pane.css";
@@ -58,49 +67,8 @@ export function BrowserShell({
   );
 }
 
-type Request = { url: string };
-type Tab = {
-  id: number;
-  request: Request;
-  address: string;
-  landing?: string;
-  loading: boolean;
-  error: string;
-};
-const maxTabs = 24;
-type State = { tabs: Tab[]; active: number; limitReached?: boolean };
 const empty: State = { tabs: [], active: 0 };
 let serial = 0;
-
-function addTab(prev: State, url: string, id: number): State {
-  // Reuse the landing page for a redirect, but never jump to a page
-  // that has since navigated away from the original destination.
-  const existing =
-    url &&
-    prev.tabs.find(
-      (t) =>
-        t.address === url || (t.request.url === url && t.landing === t.address),
-    );
-  if (existing) return { tabs: prev.tabs, active: existing.id };
-  const blank = url
-    ? prev.tabs.find((t) => t.id === prev.active && !t.address)
-    : undefined;
-  if (!blank && prev.tabs.length >= maxTabs)
-    return { ...prev, limitReached: true };
-  const tab = {
-    id: blank?.id ?? id,
-    request: { url },
-    address: url,
-    loading: !!url,
-    error: "",
-  };
-  return {
-    tabs: blank
-      ? prev.tabs.map((t) => (t === blank ? tab : t))
-      : [...prev.tabs, tab],
-    active: tab.id,
-  };
-}
 
 function useTabs() {
   const [state, set] = useState<State>(empty);
@@ -119,16 +87,8 @@ function useTabs() {
       );
     });
   }
-  function update(id: number, patch: Partial<Tab>) {
-    set((prev) => ({
-      ...prev,
-      tabs: prev.tabs.map((t) => {
-        if (t.id !== id) return t;
-        const next = { ...t, ...patch };
-        if (!next.loading && !next.error) next.landing ??= next.address;
-        return next;
-      }),
-    }));
+  function update(id: number, patch: Partial<Tab>, expected?: Request) {
+    set((prev) => updateTab(prev, id, patch, expected));
   }
   function remove(id: number) {
     set((prev) => {
@@ -304,6 +264,7 @@ function BrowserPane({
       address: next.url,
       landing: undefined,
       loading: true,
+      navigationFailed: false,
       error: "",
     });
   const [draft, edit] = useState<string>();
@@ -311,7 +272,13 @@ function BrowserPane({
   const [ready, setReady] = useState(false);
   const opened = useRef(new Map<number, Request>());
   const fail = (reason: unknown) =>
-    group.update(id, { loading: false, error: String(reason) });
+    group.update(id, { error: String(reason) }, request);
+  const failNavigation = (reason: unknown) =>
+    group.update(
+      id,
+      { loading: false, navigationFailed: true, error: String(reason) },
+      request,
+    );
   const popup = useRef<((source: number, url: string) => void) | null>(null);
   useLayoutEffect(() => {
     const element = viewport.current!;
@@ -355,6 +322,7 @@ function BrowserPane({
           group.update(v.tabId, {
             address: v.url,
             loading: v.loading,
+            navigationFailed: false,
             error: "",
           });
       }),
@@ -407,11 +375,11 @@ function BrowserPane({
   useEffect(() => {
     if (!loading) return;
     const timer = window.setTimeout(
-      () => fail("网页加载时间较长，可以刷新或用系统浏览器打开。"),
+      () => failNavigation("网页加载时间较长，可以刷新或用系统浏览器打开。"),
       20000,
     );
     return () => window.clearTimeout(timer);
-  }, [id, address, loading]);
+  }, [id, request, address, loading]);
 
   function resetDraft() {
     edit(undefined);
@@ -430,7 +398,9 @@ function BrowserPane({
     if (opened.current.get(id) !== request) {
       opened.current.set(id, request);
       resetDraft();
-      void command("open", { url: request.url, bounds: previous }).catch(fail);
+      void command("open", { url: request.url, bounds: previous }).catch(
+        failNavigation,
+      );
     } else {
       void command("bounds", { bounds: previous }).catch(fail);
     }
@@ -569,7 +539,12 @@ function BrowserPane({
           "用系统浏览器打开",
           <ExternalLink />,
           () => {
-            void command("external", { url: address }).catch(fail);
+            const target = externalTarget(group.current!);
+            void (
+              target
+                ? api("openExternalLink", { url: target })
+                : command("external", { url: address })
+            ).catch(fail);
           },
           invalid || !webUrl(address),
         )}

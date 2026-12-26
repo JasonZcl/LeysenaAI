@@ -22,6 +22,8 @@ export function workspaceShortcut(event: Key) {
   const key = event.key.toLowerCase();
   if (event.shiftKey) return key === "p" ? "menu" : undefined;
   switch (key) {
+    case "f":
+      return "find";
     case "k":
       return "menu";
     case "b":

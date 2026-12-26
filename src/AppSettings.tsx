@@ -14,7 +14,8 @@ import {
 } from "lucide-react";
 import { Control } from "./control";
 import { DataSettings } from "./DataSettings";
-import { Modal, Settings, type Shared } from "./views";
+import { Settings, type Shared } from "./views";
+import { Modal } from "./dialogs";
 import "./app-settings.css";
 
 export type Appearance = "system" | "light" | "dark";

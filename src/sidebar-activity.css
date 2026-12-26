@@ -1,0 +1,28 @@
+.entry .sidebarActivity {
+  display: flex;
+  flex-shrink: 0;
+  overflow: visible;
+}
+.entry [data-activity] {
+  color: var(--accent);
+  stroke-width: 2.4;
+}
+.entry [data-activity="waiting"] {
+  color: #955000;
+}
+:root[data-mode="dark"] .entry [data-activity="waiting"] {
+  color: #ffd08b;
+}
+.entry [data-activity="stopping"] {
+  color: var(--muted);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .entry [data-activity="running"] {
+    animation: sidebar-running 1.4s linear infinite;
+  }
+}
+@keyframes sidebar-running {
+  to {
+    transform: rotate(1turn);
+  }
+}

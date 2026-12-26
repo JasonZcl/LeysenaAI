@@ -74,7 +74,7 @@ fn scope(url: &Url) -> Option<Scope> {
     Some(Scope::Web)
 }
 
-fn checked_url(raw: &str) -> Result<Url> {
+pub(crate) fn checked_url(raw: &str) -> Result<Url> {
     if raw.is_empty()
         || raw.len() > 8192
         || raw

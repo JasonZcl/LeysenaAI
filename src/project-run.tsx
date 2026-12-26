@@ -63,6 +63,8 @@ type Run = {
   progress?: ProjectProgress | null;
   unchanged?: false;
   fromSeq?: number;
+  // Overview responses include only the receipts required by file cards.
+  overview?: { total: number; failures: number; childSteps: number };
   steps: Step[];
 };
 type ProgressUpdate = {
@@ -583,6 +585,7 @@ export function ProjectRun({
     () => recentViews.get(mid) || { expanded: false, details: {} },
   );
   const { expanded, details } = view;
+  const summaryOnly = state !== "running" && !expanded;
   const panelId = useId();
   const [undoError, setUndoError] = useState("");
   useEffect(() => {
@@ -606,6 +609,7 @@ export function ProjectRun({
       try {
         const next = await api<Run | ProgressUpdate | null>("agentStatus", {
           mid,
+          summaryOnly,
           knownCall: previous?.progress?.call,
           fromSeq: previous?.active ? previous.steps.at(-1)?.seq : undefined,
         });
@@ -654,6 +658,14 @@ export function ProjectRun({
     });
     reload.current = refresh.request;
     void refresh.request();
+    // Finished runs are immutable except for undo, which refreshes explicitly.
+    // Do not register an event listener and a timer for every old message.
+    if (state !== "running") {
+      return () => {
+        alive = false;
+        refresh.dispose();
+      };
+    }
     void listen<{ mid: number }>("agent-event", ({ payload }) => {
       if (!alive || payload.mid !== mid || eventTimer !== undefined) return;
       eventTimer = window.setTimeout(() => {
@@ -678,7 +690,7 @@ export function ProjectRun({
       window.clearTimeout(eventTimer);
       window.clearInterval(timer);
     };
-  }, [mid, state]);
+  }, [mid, state, summaryOnly]);
 
   async function act(step: Step, allow?: boolean) {
     if (lock.current) return;
@@ -713,17 +725,20 @@ export function ProjectRun({
   const steps = run?.steps ?? [];
   const active = state === "running" && (run?.active ?? true);
   const last = steps.at(-1);
-  const childSteps = steps.reduce(
-    (total, step) =>
-      total +
-      (step.tool === "delegate"
-        ? delegateChildren(step.input, step.output).reduce(
-            (sum, child) => sum + child.steps,
-            0,
-          )
-        : 0),
-    0,
-  );
+  const stepCount = run?.overview?.total ?? steps.length;
+  const childSteps =
+    run?.overview?.childSteps ??
+    steps.reduce(
+      (total, step) =>
+        total +
+        (step.tool === "delegate"
+          ? delegateChildren(step.input, step.output).reduce(
+              (sum, child) => sum + child.steps,
+              0,
+            )
+          : 0),
+      0,
+    );
   const waiting = active && last?.state === "waiting";
   const progress = active ? run?.progress : null;
   const status = active ? projectStatus(progress, last) : null;
@@ -750,13 +765,15 @@ export function ProjectRun({
     const undoable = new Set(steps.filter((s) => s.canUndo).map((s) => s.id));
     return summary.stepIds.every((id) => undoable.has(id));
   }, [summary, steps]);
-  const failures = steps.filter(
-    (step) => step.state === "error" || step.state === "interrupted",
-  ).length;
+  const failures =
+    run?.overview?.failures ??
+    steps.filter(
+      (step) => step.state === "error" || step.state === "interrupted",
+    ).length;
   const needsRecovery = steps.some(
     (s) => s.canUndo && ["error", "interrupted"].includes(s.state),
   );
-  const past = waiting ? steps.slice(0, -1) : steps;
+  const past = run?.overview ? [] : waiting ? steps.slice(0, -1) : steps;
   const isOpen = (step: Step) =>
     details[step.id] ??
     view.allDetails ??
@@ -1205,9 +1222,9 @@ export function ProjectRun({
             <span>{state === "stopped" ? "已停止" : "未完成"}</span>
           )}
           <RunTime created={created} elapsed={elapsed} active={active} />
-          {steps.length > 0 ? (
+          {stepCount > 0 ? (
             <span>
-              {steps.length} 步{childSteps > 0 && ` · 子任务 ${childSteps} 步`}
+              {stepCount} 步{childSteps > 0 && ` · 子任务 ${childSteps} 步`}
             </span>
           ) : (
             !active && <span>{run ? "未执行操作" : "执行记录"}</span>
@@ -1250,9 +1267,17 @@ export function ProjectRun({
               )}
             </div>
           )}
-          {expanded && !steps.length && (
-            <small className="projectRunEmpty">本轮尚无项目操作。</small>
-          )}
+          {expanded &&
+            !error &&
+            (!run || run.overview ? (
+              <small className="projectRunEmpty" role="status">
+                正在读取执行记录…
+              </small>
+            ) : (
+              !steps.length && (
+                <small className="projectRunEmpty">本轮尚无项目操作。</small>
+              )
+            ))}
           {visible.length > 0 && (
             <div
               className="projectRunSteps"

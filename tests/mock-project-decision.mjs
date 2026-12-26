@@ -95,7 +95,105 @@ function decision(data, request, select) {
   if (request === "只描述这两张截图") return "**当前执行状态： **已收到图片";
 }
 
+// The second turn must have the same bounded evidence in the routing and
+// execution requests. Never accept a leaked file result as proof of a reread.
+function interruptedProject(messages, res) {
+  const original = "修改示例值并运行检查";
+  const followup = "接着上次的事，只核对文件现状，别再修改或运行命令。";
+  const boundary = messages.findLastIndex(
+    (m) => m.role === "user" && [original, followup].includes(m.content),
+  );
+  const system = messages[0].content;
+  const resumed = messages[boundary]?.content === followup;
+  const deciding = system.includes("leysena_tool");
+  const action = (value) => stream(res, JSON.stringify(value));
+  const fail = (reason) =>
+    deciding
+      ? stream(res, reason)
+      : action({ action: "finish", message: reason });
+  if (boundary < 1) return fail("缺少原始用户输入");
+  if (resumed) {
+    const history = messages.slice(1, boundary);
+    const previous = history[0]?.content;
+    let receipts;
+    try {
+      receipts = JSON.parse(history[1].content.split("\n")[1]);
+    } catch {
+      return fail("缺少上轮回执");
+    }
+    const confirmed = (tool, outcome) =>
+      Array.isArray(receipts) &&
+      receipts.some(
+        (r) => r.tool === tool && r.outcome === outcome && r.count === 1,
+      );
+    if (
+      history.length !== 2 ||
+      history[0].role !== "user" ||
+      history[1].role !== "assistant" ||
+      !previous.includes(original) ||
+      !previous.includes("stopped") ||
+      !confirmed("read_file", "done") ||
+      !confirmed("replace_text", "applied") ||
+      !confirmed("run_command", "unconfirmed") ||
+      /demo\.rs|smoke-applied|never-replay|before|私有步骤/.test(
+        JSON.stringify(history),
+      )
+    )
+      return fail("上轮中断证据不完整或带有原始操作数据");
+  }
+  if (deciding) {
+    const ticket = system.match(/"ticket"\s*:\s*"([0-9a-f]{32})"/)?.[1];
+    if (!ticket || boundary !== messages.length - 1)
+      return fail("模型选择请求无效");
+    return action({ leysena_tool: resumed ? "inspect" : "apply", ticket });
+  }
+  const turns = messages.slice(boundary + 1);
+  const latest = messages.at(-1).content;
+  if (!turns.length)
+    return action({
+      action: "read_file",
+      title: "私有步骤读取",
+      path: "demo.rs",
+    });
+  if (resumed) {
+    if (turns.length !== 2 || !latest.includes("smoke-applied"))
+      return fail("未从当前工作区读到之前的修改");
+    return action({
+      action: "finish",
+      message: "已回读并核实修改，先前命令的结果未确认。",
+    });
+  }
+  if (turns.length === 2 && latest.includes("before"))
+    return action({
+      action: "replace_text",
+      title: "私有步骤修改",
+      path: "demo.rs",
+      old: "before",
+      new: "smoke-applied",
+    });
+  if (turns.length === 4 && latest.includes("applied"))
+    return action({
+      action: "run_command",
+      title: "私有步骤检查",
+      command: "echo never-replay",
+    });
+  return fail("不应执行待审批的操作");
+}
+
+const failedOnce = new Set();
 export function mockProjectDecision(data, res) {
+  if (data.model === "chat-retry") {
+    const input = data.messages.at(-1).content;
+    if (!failedOnce.delete(input)) {
+      failedOnce.add(input);
+      res.writeHead(502);
+      res.end("fixture gateway failure");
+      return true;
+    }
+    return stream(res, "已收到原始请求");
+  }
+  if (data.model === "project-interrupted")
+    return interruptedProject(data.messages, res);
   const system = data.messages?.[0]?.content;
   const content = data.messages?.at(-1)?.content;
   if (content === discussion) discussionCalls++;

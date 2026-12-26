@@ -490,10 +490,11 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
             &folder,
             latest,
             web_root.as_deref(),
-            Some(profile_id),
+            profile_id,
         )?;
         if let Some(previous) = pending.previous_mid.filter(|_| web_root.is_none()) {
             include_file_report(&tx, &key, &folder, profile_id, previous, &mut context)?;
+            pending.include_interrupted_project(&tx, &key, &profile.model, &mut context)?;
         }
         context
     } else if project_agent {
@@ -501,7 +502,8 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
             .as_ref()
             .filter(|c| c.mode == "web")
             .map(|c| c.root.as_path());
-        let mut context = crate::agent::history_for(&tx, &key, &folder, latest, web_root)?;
+        let mut context =
+            crate::agent::scoped_history(&tx, &key, &folder, latest, web_root, profile_id)?;
         if let Some(mid) = a["previousCodeId"].as_i64().filter(|_| !web_task) {
             include_file_report(&tx, &key, &folder, profile_id, mid, &mut context)?;
         }
@@ -1324,6 +1326,22 @@ mod tests {
     }
 
     #[test]
+    fn chat_retry_requires_the_latest_failed_request_and_same_connection() {
+        let db = retry_fixture();
+        db.execute_batch("UPDATE messages SET state='failed' WHERE id=2;")
+            .unwrap();
+        assert!(check_chat_retry(&db, 2, "c", "ai").is_err());
+        db.execute_batch("UPDATE extras SET tool='' WHERE mid=2;")
+            .unwrap();
+        check_chat_retry(&db, 2, "c", "ai").unwrap();
+        assert!(check_chat_retry(&db, 2, "c", "other").is_err());
+        assert!(check_chat_retry(&db, 2, "other", "ai").is_err());
+        db.execute_batch("INSERT INTO messages(id,chat,user) VALUES(3,'c',1);")
+            .unwrap();
+        assert!(check_chat_retry(&db, 2, "c", "ai").is_err());
+    }
+
+    #[test]
     fn automatic_retry_restores_only_the_validated_decision_scope() {
         for state in ["failed", "stopped", "interrupted"] {
             let db = retry_fixture();
@@ -1446,7 +1464,9 @@ mod tests {
         .unwrap();
         let latest = json!({"user":true,"body":"直接修复这些问题"});
         let context = |profile: &str, project: &str, chat: &str| {
-            let mut rows = crate::agent::history(&db, chat, project, latest.clone()).unwrap();
+            let mut rows =
+                crate::agent::scoped_history(&db, chat, project, latest.clone(), None, profile)
+                    .unwrap();
             include_file_report(&db, chat, project, profile, 2, &mut rows).unwrap();
             rows
         };
@@ -1841,7 +1861,29 @@ fn retry_request(db: &Connection, mid: i64) -> Result<V> {
     Ok(request)
 }
 
-pub fn retry(app: &AppHandle, db: &mut Connection, mid: i64) -> Result<V> {
+fn check_chat_retry(db: &Connection, mid: i64, chat: &str, profile: &str) -> Result<()> {
+    let current: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages m
+         JOIN extras x ON x.mid=m.id AND x.tool='' AND x.profile=?3
+         JOIN chats c ON c.id=m.chat AND c.profile=?3
+         WHERE m.id=?1 AND m.chat=?2 AND m.state='failed'
+         AND m.id=(SELECT max(id) FROM messages WHERE chat=?2))",
+            params![mid, chat, profile],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    if !current {
+        return Err("会话或模型连接已变化，请核对后重新发送".into());
+    }
+    Ok(())
+}
+
+pub fn retry(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
+    let mid = a["mid"].as_i64().unwrap_or(0);
+    if let Some(chat) = a["fromChat"].as_str() {
+        check_chat_retry(db, mid, chat, text(a, "profile"))?;
+    }
     let request = retry_request(db, mid)?;
     start(app, db, &request)
 }

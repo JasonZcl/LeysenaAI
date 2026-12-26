@@ -224,6 +224,68 @@ export async function run() {
     if ((await api<string>("pref", { id: "approval" })) !== expected)
       throw Error("approval preference and composer disagree");
   };
+  const checkFind = async () => {
+    const pane = () =>
+      document.querySelector<HTMLElement>(
+        ".messages [data-virtuoso-scroller]",
+      )!;
+    const latest = () =>
+      document.querySelector<HTMLButtonElement>(".messages .latest");
+    const reading = () => {
+      const top = pane()?.getBoundingClientRect().top;
+      const article = [...(pane()?.querySelectorAll("article") ?? [])].find(
+        (item) => item.textContent?.includes("第12条"),
+      );
+      return article ? article.getBoundingClientRect().top - top : Infinity;
+    };
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "f", metaKey: true }),
+    );
+    const box = () =>
+      document.querySelector<HTMLInputElement>(
+        '.commandSearch input[aria-label="在当前会话中查找"]',
+      );
+    await wait(() => !!box(), "chat-find-shortcut");
+    set(box()!, "第12条");
+    await wait(
+      () =>
+        document.querySelector(".commandList mark")?.textContent === "第12条",
+      "chat-find-match",
+    );
+    box()!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    await wait(
+      () => !box() && Math.abs(reading()) < 3 && !!latest(),
+      "chat-find-jump",
+    );
+    await sleep(440);
+    if (Math.abs(reading()) > 3) throw Error("find drift " + reading());
+    pane().scrollTop += 75;
+    await wait(() => Math.abs(reading() + 75) < 3, "chat-read-offset");
+    await sleep(100);
+    document.querySelector<HTMLButtonElement>("button.new")!.click();
+    await wait(() => !pane(), "chat-read-depart");
+    button("性能测试长会话")!.click();
+    await wait(() => Math.abs(reading() + 75) < 3, "chat-read-restore");
+    await sleep(400);
+    if (Math.abs(reading() + 75) > 3) throw Error("restore drift " + reading());
+    const next = button("加载较新的消息");
+    if (!next) throw Error("missing newer messages");
+    next.click();
+    await sleep(300);
+    if (Math.abs(reading() + 75) > 3) throw Error("append drift " + reading());
+    latest()!.click();
+    await wait(
+      () =>
+        !latest() &&
+        !button("加载较新的消息") &&
+        !!pane()?.querySelector("article") &&
+        Math.abs(pane().scrollHeight - pane().clientHeight - pane().scrollTop) <
+          3,
+      "chat-find-latest",
+    );
+  };
   try {
     const cleanChat = () =>
       !!document.querySelector(".newChat #prompt") &&
@@ -236,6 +298,77 @@ export async function run() {
       !button("使用 API 密钥连接");
     await wait(() => cleanChat() && !!button("模型连接"), "home");
     await report("home");
+    if (previewMode === "chat-retry") {
+      const profile = await api<string>("saveProfile", {
+        name: "重试验证",
+        url: "http://127.0.0.1:42971/v1",
+        protocol: "chat",
+        model: "chat-retry",
+      });
+      const body = "模拟网关错误" + Date.now();
+      const { id } = await api<{ id: string }>("send", {
+        profile,
+        body,
+        codeAgent: false,
+      });
+      await wait(() => !!button(body), "retry-chat");
+      button(body)!.click();
+      const retry = () =>
+        document.querySelector<HTMLButtonElement>("[data-chat-retry]");
+      await wait(
+        () => !!retry() && document.body.innerText.includes("HTTP 502 · 网关"),
+        "retry-error",
+      );
+      const prompt = document.querySelector<HTMLTextAreaElement>("#prompt")!;
+      set(prompt, "不应覆盖草稿");
+      retry()!.click();
+      await wait(() => !!confirmation(), "retry-confirm-cancel");
+      confirmButton("cancel").click();
+      await wait(() => !confirmation(), "retry-cancelled");
+      if ((await api<Msg[]>("messages", { id })).length !== 2)
+        throw Error("unexpected retry");
+      retry()!.click();
+      await wait(() => !!confirmation(), "retry-confirm-accept");
+      confirmButton("accept").click();
+      await wait(
+        () => !retry() && document.body.innerText.includes("已收到原始请求"),
+        "retry-recovered",
+      );
+      const rows = await api<Msg[]>("messages", { id });
+      if (
+        rows.length !== 4 ||
+        rows[2].body !== body ||
+        !rows[3].chatOnly ||
+        prompt.value !== "不应覆盖草稿"
+      )
+        throw Error("retry changed mode or draft");
+      await report("ok");
+      return;
+    }
+    if (previewMode === "chat-find") {
+      const profile = await api<string>("saveProfile", {
+        name: "Local",
+        url: "http://127.0.0.1:42971/v1",
+        protocol: "responses",
+        model: "offline-test",
+      });
+      await api("seedLong", { profile });
+      await wait(() => !!button("性能测试长会话"), "seed-400");
+      button("性能测试长会话")!.click();
+      await wait(
+        () => document.body.innerText.includes("第400条"),
+        "long-last",
+      );
+      await checkFind();
+      await report("ok");
+      return;
+    }
+    if (previewMode === "project-interrupted") {
+      const { checkProjectInterruption } = await import("./smoke-interrupted");
+      await checkProjectInterruption({ wait, button, set });
+      await report("ok");
+      return;
+    }
     if (previewMode === "subagents") {
       const { checkSubagents } = await import("./smoke-subagents");
       await checkSubagents({ wait, button, set, settingsPage, closeSettings });
@@ -1682,6 +1815,8 @@ export async function run() {
         ),
       ].find((item) => item.title === c.title);
       if (!original) throw Error("running chat missing from sidebar");
+      await wait(() => !!original.querySelector('[data-activity="paused"]') &&
+        !!original.getAttribute("aria-label")?.includes("已暂停"), "sidebar-chat-paused");
       original.click();
       await wait(
         () =>
@@ -2831,6 +2966,24 @@ export async function run() {
       (await readOnly()).files[0].text !== "agent-fixed"
     )
       throw Error("unattended edit, test and repair loop incomplete");
+    const collapsed = await api<
+      AgentStatus & { overview?: { total: number; failures: number } }
+    >("agentStatus", { mid: unattended.mid, summaryOnly: true });
+    if (
+      collapsed.overview?.total !== unattendedResult.steps.length ||
+      collapsed.overview.failures !==
+        unattendedResult.steps.filter(
+          (s) => s.state === "error" || s.state === "interrupted",
+        ).length ||
+      collapsed.steps.some(
+        (s) =>
+          s.tool === "read_file" ||
+          (s.tool === "run_command" && (s.input.command || s.output)),
+      ) ||
+      collapsed.steps.filter((s) => s.canUndo).length !== unattendedEdits.length
+    )
+      throw Error("collapsed run lost undo receipts or included tool logs");
+    milestones.push("agent-compact-receipts");
     if (!projectFolder.root || projectFolder.root !== codeRoot)
       throw Error("summary fixture must use the temporary code project");
     const { checkSummary } = await import("./summary-smoke");
@@ -3289,6 +3442,10 @@ export async function run() {
           "agent-command-approval-visible-" + step.id,
         );
         if (approvedCommands === 0) {
+          await wait(
+            () => !!document.querySelector('.entry [data-activity="waiting"]'),
+            "sidebar-chat-waiting",
+          );
           agentHost
             .querySelector<HTMLButtonElement>(".projectRunToggle")!
             .click();
@@ -3841,6 +3998,9 @@ export async function run() {
     );
     await sleep(260);
     checkBottom("long-chat-final-markdown");
+    await checkFind();
+    await sleep(260);
+    checkBottom("long-chat-search-return");
     await report("long");
     await sleep(3000);
     const more = button("加载更早的消息");

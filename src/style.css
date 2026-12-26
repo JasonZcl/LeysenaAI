@@ -1718,3 +1718,19 @@ input[type="checkbox"] {
 .panel .usageMeters progress {
   margin: 3px 0;
 }
+
+.historyFooter {
+  padding: 8px 0 60px;
+}
+.messages article.located {
+  border-radius: 12px;
+  animation: messageLocated 2.8s ease-out;
+}
+@keyframes messageLocated {
+  0%, 40% {
+    background: color-mix(in srgb, var(--accent) 15%, transparent);
+  }
+  to {
+    background: transparent;
+  }
+}

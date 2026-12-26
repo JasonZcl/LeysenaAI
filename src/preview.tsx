@@ -2,7 +2,7 @@ import papa from "papaparse";
 import { useState, useEffect, useRef } from "react";
 import { api, slideText, copy, type Task } from "./core";
 import { readSheets, sheets as workbook } from "./sheets";
-import { Message } from "./views";
+import { Message } from "./deferred-ui";
 import { PlainLinks } from "./web-links";
 import { Media } from "./tools";
 type Sheet = { name: string; cells: string[][] };

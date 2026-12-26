@@ -9,6 +9,7 @@ test("main window shortcuts use Command or Control, including Shift P", () => {
   for (const modifier of [{ ctrlKey: true }, { metaKey: true }]) {
     for (const [key, action] of Object.entries({
       k: "menu",
+      f: "find",
       b: "sidebar",
       n: "new",
       ",": "settings",
