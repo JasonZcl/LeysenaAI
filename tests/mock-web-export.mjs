@@ -25,7 +25,6 @@ export async function exportPage(req, res) {
 }
 
 export function webExportModel({ messages }, res) {
-  const current = messages.at(-1).content;
   const system = messages[0].content;
   const count = messages.filter(
     (m) => m.role === "assistant" && m.content.startsWith("{"),
@@ -54,7 +53,6 @@ export function webExportModel({ messages }, res) {
         title: "文件 · " + op,
       });
       const actions = [
-        finish("当前对话没有浏览器权限。"),
         browser("open", { url }),
         browser("snapshot"),
         browser("login"),
@@ -79,8 +77,7 @@ export function webExportModel({ messages }, res) {
             m.role === "user" &&
             typeof m.content === "string" &&
             m.content.startsWith(url + " 把"),
-        ) ||
-        (count === 1 && !current.includes("尚未调用任何工具"))
+        )
       )
         throw Error("protocol");
       content = JSON.stringify(actions[count]);
@@ -98,6 +95,6 @@ export function webExportModel({ messages }, res) {
         "\n\ndata: [DONE]\n\n",
     );
   };
-  if (count === 2) setTimeout(send, 400);
+  if (count === 1) setTimeout(send, 400);
   else send();
 }

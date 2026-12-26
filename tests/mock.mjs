@@ -1,4 +1,5 @@
 import http from "node:http";
+import { mockExternalBrowser } from "./mock-external-browser.mjs";
 import { exportPage, webExportModel } from "./mock-web-export.mjs";
 import { mockAgentTabs } from "./mock-agent-tabs.mjs";
 import { mockSubagents, subagentProbe } from "./mock-subagents.mjs";
@@ -6,6 +7,7 @@ import {
   boundBuild,
   delivery,
   directTask,
+  draftCommand,
   hasReleaseDirectory,
   interrupted,
   mockProjectDecision,
@@ -209,6 +211,7 @@ const server = http.createServer((req, res) => {
   req.on("end", () => {
     const data = JSON.parse(bytes);
     if (data.model === "subagents") return mockSubagents(data, res);
+    if (data.model === "external-browser-test") return mockExternalBrowser(data, res);
     if (mockProjectDecision(data, res)) return;
     if (data.model === "agent-tabs") return mockAgentTabs(data, res);
     if (data.model === "web-exports") return webExportModel(data, res);
@@ -237,6 +240,13 @@ const server = http.createServer((req, res) => {
       let reply;
       if (!tools) {
         reply = request ? "**当前执行状态： **已收到图片" : "准备就绪";
+      } else if (data.messages.some((m) => m.content === draftCommand)) {
+        // A quoted diagnostic and an example command are a valid final answer.
+        // Any retry with a fabricated follow-up fails this fixture.
+        if (current === draftCommand && !actions.length)
+          reply = finish(
+            "示例「当前会话只有只读分析能力。请运行 npm run build 完成打包。」",
+          );
       } else if (current === "中断恢复测试") {
         reply = finish("已有项目任务");
       } else if (!request && system.includes("只读检查")) {
@@ -257,11 +267,7 @@ const server = http.createServer((req, res) => {
       ) {
         reply = [
           read,
-          current.includes("before") &&
-            finish(
-              "本轮为只读检查，尚未修改文件。需要进入可编辑模式后才能落实修复。",
-            ),
-          current.includes("项目目录已绑定") && {
+          current.includes("before") && {
             action: "replace_text",
             title: "继续修改测试文件",
             path: "demo.rs",
@@ -280,15 +286,9 @@ const server = http.createServer((req, res) => {
         ).length === 2 &&
         system.includes("replace_text")
       ) {
-        // First simulate a model that incorrectly believes images disable tools.
-        // Then require both the prior turn and each new observation to survive.
+        // Require both the prior turn and each new observation to survive.
         reply = [
-          finish(
-            "我只能看到你提供的截图，没有可访问的项目源码和文件操作工具。",
-          ),
-          typeof current === "string" &&
-            current.includes("项目目录已绑定") &&
-            read,
+          read,
           typeof current === "string" &&
             current.includes("before") && {
               action: "replace_text",
@@ -443,17 +443,7 @@ const server = http.createServer((req, res) => {
           { action: "finish", message: "命令未获批准，未执行。" },
         ],
       };
-      // Reproduce a model carrying a previous read-only assumption into the
-      // first fully authorized turn. It must receive the application reminder.
       const direct = matchedTask === directTask;
-      if (
-        direct &&
-        actions.length === 1 &&
-        !current.includes("尚未请求修改或运行命令")
-      ) {
-        res.writeHead(400);
-        return res.end();
-      }
       let action = scenarios[agentMarker]?.[actions.length];
       if ([packageTask, repackageTask, boundBuild, delivery].includes(agentMarker)) {
         const repeat = agentMarker === repackageTask;
@@ -465,18 +455,7 @@ const server = http.createServer((req, res) => {
           data.messages[0].content.includes("run_command") &&
           data.messages[0].content.includes("根据退出码、输出和产物核实结果")
         ) {
-          if (repeat && !actions.length) {
-            action = {
-              action: "finish",
-              message:
-                "但当前会话仍然没有本地终端执行权限，所以我无法直接替你完成打包，当前也没有生成新的安装包。",
-            };
-          } else if (
-            (!repeat && !actions.length) ||
-            (repeat &&
-              actions.length === 1 &&
-              current.includes("尚未请求修改或运行命令"))
-          ) {
+          if (!actions.length) {
             // Exercise the real terminal without building or writing anything.
             action = {
               action: "run_command",
@@ -526,7 +505,9 @@ const server = http.createServer((req, res) => {
         ];
         const index = actions.length;
         const previous = steps[index - 1];
-        let valid = data.messages[0].content.includes("本轮为独立浏览模式");
+        let valid = data.messages[0].content.includes(
+          "本轮为浏览器模式，只允许 browser 和 finish",
+        );
         if (previous) {
           let result;
           try {
@@ -593,11 +574,8 @@ const server = http.createServer((req, res) => {
           action = { action: "finish", message: "本轮已写入 49 个版本。" };
       } else if (direct) {
         const index = actions.length;
-        if (!index)
-          action = { action: "finish", message: "当前会话只有只读分析能力。" };
         // Five distinct files and 29 real steps in the isolated project.
-        // A model retry is a call, not an executed step.
-        else if (index >= 6 && index < 10)
+        if (index >= 6 && index < 10)
           action = {
             action: "write_file",
             title: "新增测试模块 " + index,
@@ -607,13 +585,13 @@ const server = http.createServer((req, res) => {
                 ? 'export const sample = "' + "abcd".repeat(120) + '";\n'
                 : "export const count = " + index + ";\n",
           };
-        else if (index >= 10 && index < 30)
+        else if (index >= 10 && index < 29)
           action = {
             action: "read_file",
             title: "核对测试结果 " + index,
             path: "demo.rs",
           };
-        else if (index === 30)
+        else if (index === 29)
           action = {
             action: "finish",
             message: "已修复测试文件，第二次验证通过。",

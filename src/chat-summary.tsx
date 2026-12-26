@@ -33,6 +33,7 @@ import {
   subagents,
   subagentStatus,
   subagentCounts,
+  subagentRounds,
   subagentDisplayOrder,
   subagentResultPlaceholder,
   type Subagent,
@@ -461,6 +462,7 @@ function ChatSummary({
 }) {
   const [hidden, setHidden] = useState<SectionId[]>(initialHidden);
   const [settings, setSettings] = useState(false);
+  const [childHistory, showChildHistory] = useState(false);
   const [revision, refresh] = useState(0);
   const [stepRevision, refreshSteps] = useState(0);
   const [gitRevision, refreshGit] = useState(0);
@@ -495,7 +497,8 @@ function ChatSummary({
   const changes = activity.data?.changes ?? [];
   const paths = activity.data?.paths ?? [];
   const children = subagents(activity.data?.children);
-  const childCounts = subagentCounts(children, paused, runningMid);
+  const childRounds = subagentRounds(children, runningMid);
+  const childCounts = subagentCounts(childRounds.current, paused, runningMid);
   const sources = attachments.data ?? [];
   const sourceCount = sources.length + paths.length;
   const observedRuns = useRef(new Set<number>());
@@ -790,7 +793,9 @@ function ChatSummary({
                 <div className="summaryGroupLabel">
                   <UsersRound aria-hidden="true" />
                   子智能体{" "}
-                  {children.length > 0 && <span>{children.length}</span>}
+                  {childRounds.current.length > 0 && (
+                    <span>{childRounds.current.length}</span>
+                  )}
                 </div>
                 {activity.error && (
                   <p className="summaryHint isError">
@@ -804,11 +809,12 @@ function ChatSummary({
                       : "模型分派子任务后，可在这里查看分工、进度与结果。"}
                   </p>
                 )}
-                {!!children.length && (
+                {!!childRounds.current.length && (
                   <div
                     className="summaryChildCounts"
-                    aria-label="子智能体状态统计"
+                    aria-label="本轮子智能体状态统计"
                   >
+                    <span>{runningMid ? "本轮" : "最近一轮"}</span>
                     <span data-subagent-count="running">
                       运行中 {childCounts.running}
                     </span>
@@ -843,10 +849,36 @@ function ChatSummary({
                   </div>
                 )}
                 <ChildList
-                  children={children}
+                  key={childRounds.mid}
+                  children={childRounds.current}
                   paused={paused}
                   runningMid={runningMid}
                 />
+                {runningMid != null &&
+                  !childRounds.current.length &&
+                  children.length > 0 && (
+                    <p className="summaryHint">本轮尚未分派子任务。</p>
+                  )}
+                {childRounds.history.length > 0 && (
+                  <details
+                    className="summaryChildHistory"
+                    data-subagent-history
+                    onToggle={(event) =>
+                      showChildHistory(event.currentTarget.open)
+                    }
+                  >
+                    <summary>
+                      <ChevronRight aria-hidden="true" />
+                      历史分工 · {childRounds.history.length} 项
+                    </summary>
+                    {childHistory && (
+                      <ChildList
+                        children={childRounds.history}
+                        paused={false}
+                      />
+                    )}
+                  </details>
+                )}
               </div>
             )}
             {visible("sources") && (

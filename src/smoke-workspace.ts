@@ -705,6 +705,29 @@ export async function checkProjectImages({
   if (button("转为项目任务") || destination())
     throw Error("ordinary image response gained a project action");
 
+  // Even with command access, the model can finish without using any tools.
+  // The quoted permission text must not trigger retries or a replacement reply.
+  const draft = "只起草一条只读环境下的提示，包含手动打包命令";
+  const expected =
+    "示例「当前会话只有只读分析能力。请运行 npm run build 完成打包。」";
+  set(prompt(), draft);
+  await wait(
+    () => prompt().value === draft && !!document.querySelector("#send:enabled"),
+    "project-command-draft-ready",
+  );
+  send();
+  const reply = await completed("project-command-draft", 10, expected);
+  const status = await api<{ steps: unknown[] }>("agentStatus", {
+    mid: reply.id,
+  });
+  if (
+    reply.tool !== "agent" ||
+    reply.projectMode !== "apply" ||
+    reply.body !== expected ||
+    status.steps.length !== 0
+  )
+    throw Error("a valid finish was rewritten or caused an unsolicited action");
+
   // A second project exists without a local folder. Its conversation must
   // never point at the bound fixture, even when both projects are visible.
   const other = "unbound-project";
@@ -721,9 +744,13 @@ export async function checkProjectImages({
     body: otherTitle,
   });
   await wait(() => !!button("未绑定目录项目"), "unbound-project-ready");
-  button("未绑定目录项目")!.click();
-  await wait(() => !!button(otherTitle), "unbound-project-chat");
-  button(otherTitle)!.click();
+  if (!button(otherTitle)) button("未绑定目录项目")!.click();
+  await wait(() => {
+    const chat = button(otherTitle);
+    if (!chat) return false;
+    chat.click();
+    return true;
+  }, "unbound-project-chat");
   await wait(
     () =>
       !!document.querySelector(".messages")?.textContent?.includes("准备就绪"),

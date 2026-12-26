@@ -1,6 +1,7 @@
 // Fixed responses to specific desktop fixtures, independent of application
 // intent classifiers. Answering here must not start a second chat request.
 export const directTask = "你直接帮我干完，代码这些你直接操作";
+export const draftCommand = "只起草一条只读环境下的提示，包含手动打包命令";
 export const packageTask = "你打包直接打这个目录下面，按照版本号打包";
 export const repackageTask = "你重新按照这个打包吧";
 export const boundBuild = "帮我打包这些";
@@ -68,7 +69,7 @@ function decision(data, request, select) {
       return select("command");
   }
   if (data.model !== "project-screens") return;
-  if (request === "帮我重新打包" || request === boundBuild)
+  if (["帮我重新打包", boundBuild, draftCommand].includes(request))
     return select("command");
   if (request === "理论上为什么两个地址只打开了浏览器一个tab")
     return select("inspect");
@@ -156,6 +157,7 @@ export function mockProjectDecision(data, res) {
       [
         "帮我重新打包",
         boundBuild,
+        draftCommand,
         "理论上为什么两个地址只打开了浏览器一个tab",
         "继续",
         "继续修改",

@@ -321,8 +321,7 @@ pub async fn read(app: &AppHandle, id: &str) -> Result<V> {
                         ""
                     },
                 )?;
-                let mut session = account::Session::open(scope.as_deref()).await?;
-                let user = session.account().await?;
+                let (mut session, user) = account::Session::member(scope.as_deref(), None).await?;
                 if text(&user, "email") != expected {
                     return Err("account mismatch".into());
                 }

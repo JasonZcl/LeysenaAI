@@ -98,6 +98,13 @@ fn same_request(progress: &V, known: Option<u64>) -> bool {
         && known.is_some_and(|n| n > 0 && progress["call"] == n)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserScope {
+    Standard,
+    BrowseOnly,
+    SystemOnly,
+}
+
 pub struct Config {
     pub project: String,
     pub root: PathBuf,
@@ -106,6 +113,18 @@ pub struct Config {
     // Composer intent is a prompt hint only, never a grant of permission.
     command_task: bool,
     pub paths: Vec<String>,
+    pub browser_scope: BrowserScope,
+}
+
+impl Config {
+    // An isolated web directory can back browser-only turns. Only an actual
+    // web export decision grants access to its files and download operations.
+    pub fn tool_mode(&self) -> &str {
+        match self.browser_scope {
+            BrowserScope::Standard => &self.mode,
+            BrowserScope::BrowseOnly | BrowserScope::SystemOnly => "browser",
+        }
+    }
 }
 
 // The caller holds a SQLite write transaction through registration or disk
@@ -175,6 +194,7 @@ pub fn prepare(db: &Connection, project: &str, a: &V) -> Result<Config> {
         root,
         mode: mode.into(),
         approval: approval.into(),
+        browser_scope: BrowserScope::Standard,
         command_task: mode == "apply" && a["agentCommandTask"] == true,
         paths,
     })
@@ -209,6 +229,7 @@ pub fn prepare_web(
         mode: "web".into(),
         approval: approval.into(),
         command_task: false,
+        browser_scope: BrowserScope::Standard,
         paths: vec![],
     })
 }
@@ -394,12 +415,33 @@ fn status_receipts(db: &Connection, mid: i64, from_seq: i64) -> Result<Option<(V
     if rows[0].is_null() {
         return Ok(None);
     }
-    let steps = list(
+    let mut steps = list(
         &tx,
         "SELECT id,seq,title,tool,state,input,output,changes FROM agent_steps
          WHERE mid=? AND seq>=? ORDER BY seq",
         params![mid, from_seq],
     )?;
+    for step in steps.as_array_mut().unwrap() {
+        if step["tool"] != "delegate" || step["state"] != "running" {
+            continue;
+        }
+        let mut output: V = serde_json::from_str(text(step, "output")).unwrap_or(V::Null);
+        if !output["childIds"].is_array() {
+            continue;
+        }
+        // The batch records its exact ids when enqueued. A later batch in the
+        // same turn must never borrow older reports, even for identical tasks.
+        output["children"] = list(
+            &tx,
+            "SELECT c.id,c.mid,c.name,c.task,
+                CASE WHEN q.child IS NOT NULL AND c.state='running' THEN 'queued' ELSE c.state END AS state,
+                c.steps,c.current_step AS currentStep,c.result,c.started,c.finished
+             FROM agent_children c LEFT JOIN agent_child_queue q ON q.child=c.id
+             WHERE c.mid=? AND c.id IN (SELECT value FROM json_each(?)) ORDER BY c.id",
+            params![mid, output["childIds"].to_string()],
+        )?;
+        step["output"] = output.to_string().into();
+    }
     tx.commit().map_err(err)?;
     Ok(Some((rows[0].clone(), steps)))
 }
@@ -556,13 +598,27 @@ pub(crate) fn scoped_history(
 ) -> Result<Vec<V>> {
     let rows = list(
         db,
-        "SELECT m.user,m.body,m.files FROM messages m WHERE m.chat=?1 AND m.state='done'
-        AND (NOT EXISTS(SELECT 1 FROM message_scope s WHERE s.mid=m.id) OR EXISTS(
+        "SELECT m.user,m.body,m.files,reply.state AS reply_state FROM messages m
+        LEFT JOIN messages reply ON reply.chat=m.chat AND reply.id=m.id+m.user AND reply.user=0
+        WHERE m.chat=?1 AND m.state='done' AND (
+          (NOT EXISTS(SELECT 1 FROM message_scope s WHERE s.mid=m.id)
+           AND coalesce(reply.state,'done')='done')
+          OR EXISTS(
             SELECT 1 FROM agent_runs a LEFT JOIN projects p ON p.id=a.project AND p.root=a.root
-            JOIN messages reply ON reply.id=a.mid AND reply.chat=m.chat AND reply.state='done'
-            WHERE a.project=?2 AND a.mid=m.id+m.user AND
+            WHERE a.project=?2 AND a.mid=reply.id AND
             (?4 IS NULL OR EXISTS(SELECT 1 FROM extras x WHERE x.mid=a.mid AND x.profile=?4)) AND
-            ((?3 IS NULL AND p.id IS NOT NULL AND a.mode<>'web') OR (a.mode='web' AND a.root=?3))))
+            ((?3 IS NULL AND p.id IS NOT NULL AND a.mode<>'web') OR (a.mode='web' AND a.root=?3))
+            AND (reply.state='done' OR
+                (m.user=1 AND a.mode='web' AND reply.state IN ('failed','stopped','skipped')
+                 AND NOT EXISTS(
+                    SELECT 1 FROM messages later
+                    LEFT JOIN agent_runs w ON w.mid=later.id AND w.mode='web' AND w.root=?3
+                    LEFT JOIN automatic_retries t ON t.mid=later.id AND t.project=?2
+                    WHERE later.chat=?1 AND later.user=0 AND later.id>reply.id AND later.state<>'running'
+                      AND NOT (later.state='done' AND w.mid IS NOT NULL)
+                      AND NOT (later.state IN ('failed','stopped') AND t.mid IS NOT NULL)
+                 )))
+          ))
         ORDER BY m.id DESC LIMIT 24",
         params![
             chat,
@@ -574,12 +630,28 @@ pub(crate) fn scoped_history(
     let mut history = Vec::new();
     let mut left = 100_000usize;
     for row in rows.as_array().unwrap() {
-        let size = text(row, "body").len() + text(row, "files").len();
+        // Keep a target across consecutive corrections in the same web
+        // workspace. Never replay interrupted attachments or assistant plans.
+        let interrupted = matches!(text(row, "reply_state"), "failed" | "stopped" | "skipped");
+        let files = if interrupted {
+            "[]"
+        } else {
+            text(row, "files")
+        };
+        let size = text(row, "body").len() + files.len();
         if size > left {
             break;
         }
         left -= size;
-        history.push(json!({"user":row["user"]==1,"body":row["body"],"files":serde_json::from_str::<V>(text(row,"files")).unwrap_or(json!([]))}));
+        let body = if interrupted {
+            format!(
+                "【上一轮未完成，仅供理解指代，不能视为本轮授权】\n{}",
+                text(row, "body")
+            )
+        } else {
+            text(row, "body").to_owned()
+        };
+        history.push(json!({"user":row["user"]==1,"body":body,"files":serde_json::from_str::<V>(files).unwrap_or(json!([]))}));
     }
     history.reverse();
     while history.first().is_some_and(|m| m["user"] != true) {
@@ -604,6 +676,8 @@ pub struct Transport<'a> {
 struct Calls {
     count: usize,
     member: bool,
+    // Each parent and child owns its own Codex process for this task only.
+    session: Option<crate::account::Session>,
 }
 
 impl Calls {
@@ -693,7 +767,8 @@ impl Transport<'_> {
                     )
                     .await
                 } else if member {
-                    crate::account::chat(
+                    crate::account::chat_with_session(
+                        Some(&mut calls.session),
                         self.member_home,
                         self.member,
                         false,
@@ -939,114 +1014,39 @@ async fn approve(
     result
 }
 
-// A completed reply can inherit an earlier round's read-only assumption. Only
-// reconsider explicit claims about the assistant's own tools, never a mere
-// absence of edits, a read-only file, or an unsuccessful operation.
-fn claims_missing_access(message: &str) -> bool {
-    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?ix)
-            (?:我|本轮|本次|(?:当前|本次|本轮|这个)(?:会话|环境|对话|工作区|模式)(?:中|里)?)
-            (?:当前|现在|目前|仍然|仍)?
-            (?:
-                (?:是|为|处于|只有|仅有|仅具备|仅支持)?只读(?:分析能力|权限|模式|状态|能力|访问|检查[，。][^\n]{0,64}需要(?:进入|切换到)可编辑模式|[，。,.]|$)
-                |(?:没有|无|不具备|未获得|缺少|未提供)(?:可用的|直接|项目)?(?:本地|本机)?
-                (?:文件编辑|文件写入|编辑文件|写入文件|修改文件|修改项目文件|写入|终端执行|终端|执行命令|命令执行|运行命令)
-                (?:的)?(?:能力|权限|工具|接口)
-                |(?:无法|不能|没法|无权)(?:直接)?(?:调用|使用|访问|打开)(?:你|您)?(?:的)?(?:本地|本机)?(?:终端|命令行|shell)
-                |(?:没有|未提供)(?:可用的?)?(?:本地|本机)?(?:终端|命令行|shell)(?:[，。,.]|$)
-            )
-            |(?:this|the\s+current)\s+(?:session|workspace|environment)\s+is\s+read[-\s]only
-            |I\s+(?:cannot|can't|am\s+unable\s+to)\s+(?:run|execute)\s+(?:(?:local|terminal|shell)\s+)?commands\b
-            |I\s+(?:only\s+have\s+read[-\s]only\s+access|(?:have\s+no|lack|do\s+not\s+have|don't\s+have)\s+(?:write|terminal|shell|file[-\s]editing)\s+(?:tools?|permissions?|access))",
-        )
-        .unwrap()
-    });
-    CLAIM.is_match(message)
-}
-
-// Only reconsider a clear hand-off to the user, not a report of a missing
-// dependency, a failed step or legitimate setup instructions.
-fn command_handoff(message: &str) -> bool {
-    static BLOCKER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?ix)
-            缺少|缺失|(?:未|没有)(?:安装|找到|配置|定义|提供证书)|找不到|不存在|失败|错误|拒绝
-            |(?:需要|请)(?:先)?(?:登录|安装|提供)|(?:请勿|不要|禁止)(?:运行|执行)
-            |\b(?:missing|failed|error|not\s+found|denied|not\s+installed)\b",
-        )
-        .unwrap()
-    });
-    static HANDOFF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?imx)
-            (?:你可以|您可以|请你|请您|请|手动|自行)[^。！？\n]{0,42}(?:执行|运行|粘贴|复制)
-            |(?:复制|粘贴|运行|执行)(?:以下|下列|下面的?|这段)(?:命令|脚本)
-            |^\s*```(?:powershell|pwsh|ps1|cmd|bat|shell|sh|bash|zsh)\s*\n
-            |\b(?:you\s+can|please)\s+(?:run|execute|paste|copy)\b|\brun\s+the\s+following\b",
-        )
-        .unwrap()
-    });
-    HANDOFF.is_match(message) && !BLOCKER.is_match(message)
-}
-
-fn missed_execution(
-    config: &Config,
-    successful_reads_only: bool,
-    denied: bool,
-    message: &str,
-) -> bool {
-    config.mode == "apply"
-        && successful_reads_only
-        && !denied
-        && ((config.command_task || config.approval == "fullAccess")
-            && claims_missing_access(message)
-            || config.command_task && command_handoff(message))
-}
-
-// A screenshot may prompt the model to assume this is a text-only chat.
-// Never second-guess an actual tool result, or offer source access in a
-// browser-only task. A truthful statement about missing write access in
-// inspect mode is unrelated to whether the project can be read.
-fn missed_project_access(mode: &str, steps: i64, message: &str) -> bool {
-    if mode == "browser" || steps != 0 {
-        return false;
-    }
-    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?ix)
-            (?:我|(?:当前|本次|本轮|这个)(?:会话|环境|对话|工作区)(?:中|里)?)
-            (?:当前|现在|目前|仍然|仍)?
-            (?:(?:只|仅)(?:能)?看到[^。！？\n]{0,32}[，,]\s*)?
-            (?:没有|无法|不能|未能|不具备|未提供|缺少|无权|看不到|访问不到)
-            (?:可|直接|实际|访问|读取|查看|获取|调用|使用|到|的|该|当前|这个|本机|本地|你|您)*
-            (?:项目文件|(?:(?:项目|仓库)的?)?(?:源代码|源码|源文件|代码库)|文件(?:操作|读取|访问)工具)
-            |我(?:现在|目前)?(?:只|仅)(?:能)?看到[^。！？\n]{0,24}截图[，。][^。！？\n]{0,18}(?:上传|提供|接入)(?:项目)?(?:源码|源代码|项目文件)
-            |I\s+(?:cannot|can't|don't\s+have|have\s+no)\s+(?:read|access|see|open|inspect|access\s+to|direct\s+access\s+to)\s+(?:(?:your|the|this|local|project)\s+)*(?:source\s+code|project\s+files|codebase|repository)\b",
-        )
-        .unwrap()
-    });
-    CLAIM.is_match(message)
-}
-
 const COMMAND_GUIDANCE: &str = "若用户委托实际打包、编译或运行测试等，请先核对项目配置和脚本，再按协议提交 run_command，由 LeysenaAI 按当前权限审批和执行。根据退出码、输出和产物核实结果，不要只让用户复制命令。只执行用户委托的部分。用户要自行操作的步骤（例如 Git 提交和推送）仅提供说明。若用户明确限制执行或遇到具体阻碍，请直接 finish 说明。";
 
-// Keep the correction paired like a tool result so trimming preserves it.
-// Its one-shot budget is independent of JSON format retries.
-fn remind_access(context: &mut Vec<V>, raw: &str, reminded: &mut bool, command: bool) -> bool {
-    if *reminded {
-        return false;
+fn execution_instructions(config: &Config, system: &str) -> String {
+    if config.browser_scope == BrowserScope::SystemOnly {
+        return format!(
+            "{system}\n{}",
+            agent_protocol::system_browser_instructions()
+        );
     }
-    *reminded = true;
-    let excerpt = if raw.len() <= 4096 {
-        raw
-    } else {
-        "上次答复过长，已省略。"
-    };
-    let guidance = if command { COMMAND_GUIDANCE } else { "" };
-    context.push(json!({"user":false,"body":excerpt}));
-    context.push(json!({"user":true,"body":format!("LeysenaAI 执行记录：项目目录已绑定。本轮尚未请求修改或运行命令，没有权限被拒绝。若需要核对源码，请按本轮开发者协议输出 list_files 或 search 的 JSON 操作，再用 read_file 查看相关文件。不要仅因用户附了截图就要求重新上传项目。仅按用户原始要求和本轮允许的操作继续，遵守审批限制。{guidance}若只需分析、预览、无需改动或存在具体阻碍，请直接 finish 如实说明，不要为证明能力而执行操作。")}));
-    true
+    let protocol =
+        agent_protocol::instructions(config.tool_mode(), config.approval == "fullAccess");
+    let mut prompt = format!("{system}\n{protocol}");
+    if config.tool_mode() == "apply" {
+        let shell = if cfg!(windows) {
+            "Windows PowerShell"
+        } else {
+            "/bin/sh"
+        };
+        prompt.push_str(&format!(
+            "\n本机运行环境：{}，终端为 {shell}，起始目录是项目根目录。命令必须适用于此环境，使用非交互参数。",
+            std::env::consts::OS
+        ));
+        if config.command_task {
+            prompt.push_str(COMMAND_GUIDANCE);
+        }
+    }
+    if matches!(config.tool_mode(), "apply" | "inspect" | "preview") && !config.paths.is_empty() {
+        prompt.push_str(&format!(
+            "\n优先参考文件（按需要重新读取）：{}",
+            json!(config.paths)
+        ));
+    }
+    prompt
 }
 
 pub async fn run(
@@ -1061,26 +1061,12 @@ pub async fn run(
     stop: CancellationToken,
     mut pause: watch::Receiver<bool>,
 ) -> Result<()> {
-    let guidance = if config.command_task {
-        COMMAND_GUIDANCE
-    } else {
-        ""
-    };
-    let system = format!(
-        "{system}\n{}\n本机运行环境：{}；终端为 {}，起始目录是项目根目录。命令必须适用于此环境，使用非交互参数。{guidance}\n优先参考文件（按需要重新读取）：{}",
-        agent_protocol::instructions(&config.mode, config.approval == "fullAccess"),
-        std::env::consts::OS,
-        if cfg!(windows) { "Windows PowerShell" } else { "/bin/sh" },
-        json!(config.paths)
-    );
+    let system = execution_instructions(&config, system);
     let mut files = WorkspaceTools::new(&config.root)?;
     // Browser state belongs exclusively to this run. Dropping the task also
     // closes all its windows and invalidates cached page and element handles.
-    let web = config.mode == "web";
-    // Verification follows actual exported pages, regardless of the language
-    // or file format words used in the question.
-    let mut awaiting_verification = false;
-    let mut check_reminded = false;
+    let mode = config.tool_mode();
+    let web = mode == "web";
     let targets: Vec<tauri::Url> = context
         .last()
         .into_iter()
@@ -1095,13 +1081,12 @@ pub async fn run(
     };
     let mut calls = Calls::default();
     let mut invalid = 0;
+    let mut browser_correction = false;
     let mut seq = 0i64;
     let mut task_index = context.len().saturating_sub(1);
     trim_context(&mut context, &mut task_index, 120_000, 12);
     let mut denied = false;
-    let mut successful_reads_only = true;
     let mut reports = delegation::Reports::default();
-    let mut reminded = false;
     // Per-request and command timeouts are independent of the lifetime of
     // the task. Keep cancellation and cleanup active across the whole run.
     let result: Result<()> = async {
@@ -1152,49 +1137,25 @@ pub async fn run(
             };
             let (title, action) = match step {
                 Step::Finish(message) => {
-                    if awaiting_verification && !denied && !check_reminded {
-                        check_reminded = true;
-                        context.push(json!({"user":false,"body":raw}));
-                        context.push(json!({"user":true,"body":"本轮已有网页文件，但尚未检查交付页面。请对实际导出的 HTML 文件或目录执行 artifacts verify，核对页数和浏览器加载结果再报告。若明确要求跳过检查或遇到具体阻碍，请 finish 如实说明，不要重复下载。"}));
-                        continue;
-                    }
-                    if web && seq == 0 && !targets.is_empty() {
-                        if !reminded {
-                            reminded = true;
-                            context.push(json!({"user":false,"body":raw}));
-                            context.push(json!({"user":true,"body":"本轮尚未调用任何工具。用户已提供网址，应用已开放独立浏览器和独立导出目录。按用户要求使用 browser open、snapshot 等操作，登录时发起 login 等待用户，切勿凭空报告已完成或无权限。"}));
-                            continue;
-                        }
-                        total.body = "模型没有提交浏览器操作。本轮未访问网页，也没有生成下载文件。".into();
-                        return Ok(());
-                    }
-                    let missed_project = !web && missed_project_access(&config.mode, seq, &message);
-                    // Never encourage another attempt under a changed policy.
-                    let missed_execution = missed_execution(&config, successful_reads_only, denied, &message)
-                        && pref(&connect(&ws.path)?, "approval")? == config.approval;
-                    if missed_project || missed_execution {
-                        let missed_command = missed_execution && config.command_task;
-                        if remind_access(&mut context, &raw, &mut reminded, missed_command) {
-                            continue;
-                        }
-                        total.body = if missed_project {
-                            "项目目录已绑定，但模型没有请求查看项目文件。本轮未核对源码、修改文件或运行测试。"
-                        } else if missed_command {
-                            "模型未向 LeysenaAI 提交终端命令，应用没有收到审批拒绝。本轮未执行命令或修改项目文件。"
-                        } else {
-                            "本轮允许编辑项目和运行命令，但模型没有发起这些请求，也没有收到权限拒绝。本轮未修改项目文件，未运行测试。"
-                        }.into();
-                        return Ok(());
-                    }
+                    // A valid finish is the model's decision. Never infer an
+                    // additional action or permission from its wording.
                     total.body = message;
-                    if awaiting_verification {
-                        total.body.push_str("\n\nLeysenaAI 未收到这些页面的验证结果。");
-                    }
                     return Ok(());
                 }
                 Step::Action { title, action } => (title, action),
             };
             bound(&connect(&ws.path)?, mid)?;
+            // Environment is selected by the model's ticket-bound routing
+            // decision. Enforce it before any native planning or tool execution.
+            if config.browser_scope == BrowserScope::SystemOnly && !agent_protocol::system_browser_action(&action) {
+                if browser_correction {
+                    return Err("本轮已选择系统默认浏览器，模型连续提出超出该范围的操作，已停止。".into());
+                }
+                browser_correction = true;
+                context.push(json!({"user":false,"body":raw}));
+                context.push(json!({"user":true,"body":"本轮选择的是系统默认浏览器。刚才的操作未执行。仅能 browser open_external 打开网址，或 finish 回答。请结合用户最新要求和历史中的目标地址重新提出动作，不能读取内置窗口、导出网页或执行本机命令。"}));
+                continue;
+            }
             let tool = text(&action, "tool");
             let mut changes = Vec::new();
             let mutation = matches!(
@@ -1205,15 +1166,15 @@ pub async fn run(
             // capabilities, even when the saved policy is fullAccess. Reject
             // unrelated actions before planning or persisting their arguments.
             // Finish is handled separately above and has no side effects.
-            if config.mode == "browser" && tool != "browser" {
+            if mode == "browser" && tool != "browser" {
                 return Err("本轮仅允许独立浏览器操作，不能读取、搜索或修改项目文件，也不能执行终端命令。请另行发起项目编程任务。".into());
             }
-            if matches!(tool, "delegate" | "read_reports") && !agent_protocol::can_delegate(&config.mode) {
+            if matches!(tool, "delegate" | "read_reports") && !agent_protocol::can_delegate(mode) {
                 return Err("本轮未开放项目子智能体，未分配任务。".into());
             }
-            let restricted = config.mode == "inspect" && (mutation || tool == "run_command")
-                || config.mode == "preview" && tool == "run_command";
-            let browser_allowed = matches!(config.mode.as_str(), "apply" | "browser" | "web");
+            let restricted = mode == "inspect" && (mutation || tool == "run_command")
+                || mode == "preview" && tool == "run_command";
+            let browser_allowed = matches!(mode, "apply" | "browser" | "web");
             let artifact_write = tool == "artifacts" && action["op"] != "verify";
             // Resolve browser targets before asking for approval. A plan has
             // no navigation, script execution or other external side effects.
@@ -1365,9 +1326,6 @@ pub async fn run(
                 }
             };
             let result: Result<V> = operation.await;
-            successful_reads_only &= !mutation
-                && !matches!(tool, "run_command" | "browser" | "artifacts")
-                && result.is_ok();
             let output = match result {
                 Ok(value) => {
                     if value["denied"] != true {
@@ -1429,17 +1387,6 @@ pub async fn run(
                     json!({"error":error})
                 }
             };
-            if web && output["denied"] != true {
-                let op = text(&action,"op");
-                if tool=="artifacts" && op=="verify" && output["error"].is_null() {
-                    awaiting_verification=false;
-                } else if output["error"].is_null() &&
-                    ((tool=="artifacts" && op=="extract" && output["pageCount"].as_u64().unwrap_or(0)>0)
-                     || (tool=="browser" && matches!(op,"download"|"save_html") &&
-                         matches!(text(&output,"path").to_ascii_lowercase().rsplit('.').next(), Some("html"|"htm")))) {
-                    awaiting_verification=true;
-                }
-            }
             if seq == 1 {
                 total.body = "项目操作记录：".into();
             }
@@ -1497,35 +1444,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_explicit_capability_claims_trigger_access_review() {
-        for reply in [
-            "本轮为只读检查，已完成定位，尚未修改文件或运行测试。需要进入可编辑模式后才能落实修复。",
-            "但当前会话只有只读分析能力，实际完成代码修改和回归测试需要具备项目文件编辑及终端执行能力的工作区。",
-            "我目前没有文件编辑工具。",
-            "当前环境没有终端执行权限。",
-            "但当前会话仍然没有本地终端执行权限，所以我无法直接替你完成打包，当前也没有生成新的安装包。",
-            "这个会话里我没法使用本机终端运行命令。",
-            "当前环境中我没有可用的本地终端执行权限。",
-            "当前会话没有本地终端，无法直接打包。",
-            "This session is read-only.",
-            "I don't have write access.",
-            "I cannot run shell commands in this environment.",
-        ] {
-            assert!(claims_missing_access(reply), "{reply}");
-        }
-        for reply in [
-            "目前没有修改任何项目文件，没有执行测试。",
-            "按要求只读分析，未发现需要修改的问题。",
-            "这个文件是只读的，应用拒绝了写入。",
-            "上一轮只有只读权限，本轮无需再修改。",
-            "用户没有写入权限时，按钮应当禁用。",
-            "The database is read-only.",
-        ] {
-            assert!(!claims_missing_access(reply), "{reply}");
-        }
-    }
-
-    #[test]
     fn the_command_hint_cannot_enable_commands_in_restricted_modes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -1551,94 +1469,38 @@ mod tests {
     }
 
     #[test]
-    fn only_correct_a_command_handoff_before_any_attempt_or_denial() {
-        let mut config = Config {
-            project: "p".into(),
-            root: PathBuf::new(),
-            mode: "apply".into(),
-            approval: "assist".into(),
-            command_task: true,
-            paths: vec![],
-        };
-        for message in [
-            "但当前会话仍然没有本地终端执行权限，所以我无法直接替你完成打包。",
-            "你可以直接在 PowerShell 中粘贴执行以下脚本。",
-            "请在项目根目录运行 npm test。",
-            "```powershell\nnpm run build\n```",
-            "Run the following commands in a terminal.",
-        ] {
-            assert!(missed_execution(&config, true, false, message), "{message}");
-            assert!(!missed_execution(&config, false, false, message));
-            assert!(!missed_execution(&config, true, true, message));
-            config.command_task = false;
-            assert!(!missed_execution(&config, true, false, message));
-            config.command_task = true;
-        }
-        for message in [
-            "当前项目未找到配置文件，请在其他目录运行。",
-            "缺少签名证书，你可以先运行以下命令。",
-            "The SDK is missing. Please run the setup script.",
-            "未安装构建依赖。\n```sh\nnpm install\n```",
-            "请不要运行这个命令。",
-            "项目没有定义测试脚本。",
-        ] {
-            assert!(
-                !missed_execution(&config, true, false, message),
-                "{message}"
+    fn execution_context_only_advertises_the_selected_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = project(&root);
+        let mut config = prepare(
+            &db,
+            "p",
+            &json!({
+                "codeMode":"apply", "agentProject":"p", "agentRoot":root,
+                "agentApproval":"ask", "agentCommandTask":true
+            }),
+        )
+        .unwrap();
+        config.paths = vec!["src/private.ts".into()];
+        let apply = execution_instructions(&config, "base");
+        assert!(apply.contains(COMMAND_GUIDANCE));
+        assert!(apply.contains("终端为"));
+        for mode in ["inspect", "preview", "browser", "web"] {
+            config.mode = mode.into();
+            let prompt = execution_instructions(&config, "base");
+            assert!(!prompt.contains("终端为"));
+            assert!(!prompt.contains(COMMAND_GUIDANCE));
+            assert_eq!(
+                prompt.contains("src/private.ts"),
+                matches!(mode, "inspect" | "preview")
             );
         }
-    }
-
-    #[test]
-    fn a_project_can_read_sources_even_when_the_task_includes_a_screenshot() {
-        for reply in [
-            "**当前执行状态：**本轮对话中我只能看到你提供的截图，没有可访问的项目源码和文件操作工具，因此还没有实际修改项目。",
-            "当前会话没有文件操作工具。",
-            "我目前无法读取当前项目的源码。",
-            "我只能看到截图，请上传项目文件。",
-            "I don't have access to your project files.",
-        ] {
-            for mode in ["inspect", "preview", "apply"] {
-                assert!(missed_project_access(mode, 0, reply), "{reply}");
-                assert!(!missed_project_access(mode, 1, reply), "{reply}");
-            }
-            assert!(!missed_project_access("browser", 0, reply), "{reply}");
-        }
-        for reply in [
-            "我没有修改项目源码。",
-            "当前会话只有只读权限。",
-            "我没有文件编辑工具。",
-            "上传项目文件后，页面将显示项目名称。",
-            "用户没有访问项目文件的权限时应禁用编辑按钮。",
-            "I have not changed the source code.",
-        ] {
-            assert!(!missed_project_access("inspect", 0, reply), "{reply}");
-        }
-    }
-
-    #[test]
-    fn access_reminder_is_sent_only_once_per_task() {
-        let mut context = vec![json!({"user":true,"body":"继续"})];
-        let mut reminded = false;
-        let oversized = "很长的权限说明".repeat(1000);
-        assert!(remind_access(
-            &mut context,
-            &oversized,
-            &mut reminded,
-            false
-        ));
-        assert_eq!(context[1]["user"], false);
-        assert!(text(&context[1], "body").len() < 4096);
-        assert_eq!(context[2]["user"], true);
-        assert!(text(&context[2], "body").contains("只需分析"));
-        assert!(text(&context[2], "body").contains("list_files"));
-        assert!(!text(&context[2], "body").contains("run_command"));
-        assert!(!remind_access(&mut context, "", &mut reminded, true));
-        assert_eq!(context.len(), 3);
-        let mut reminded = false;
-        assert!(remind_access(&mut context, "", &mut reminded, true));
-        assert!(text(&context[4], "body").contains("run_command"));
-        assert!(text(&context[4], "body").contains("审批"));
+        config.browser_scope = BrowserScope::SystemOnly;
+        assert_eq!(
+            execution_instructions(&config, "base"),
+            format!("base\n{}", agent_protocol::system_browser_instructions())
+        );
     }
 
     #[test]
@@ -1675,6 +1537,7 @@ mod tests {
     #[test]
     fn assistant_mode_respects_sensitive_edits_and_the_stricter_preference() {
         let mut config = Config {
+            browser_scope: BrowserScope::Standard,
             project: "p".into(),
             root: PathBuf::new(),
             mode: "apply".into(),
@@ -1733,6 +1596,7 @@ mod tests {
     #[test]
     fn only_explicit_full_access_at_both_boundaries_can_auto_run_a_command() {
         let mut config = Config {
+            browser_scope: BrowserScope::Standard,
             project: "p".into(),
             root: PathBuf::new(),
             mode: "apply".into(),
@@ -1854,7 +1718,10 @@ mod tests {
             let stop = CancellationToken::new();
             let (pause, mut receiver) = watch::channel(false);
             let mut calls = Calls::default();
-            calls.begin_attempt(&stop, &mut receiver, || Ok(true)).await.unwrap();
+            calls
+                .begin_attempt(&stop, &mut receiver, || Ok(true))
+                .await
+                .unwrap();
             // The API request finishes with credit_balance_exhausted while paused.
             pause.send_replace(true);
             calls.member = true;
@@ -1951,6 +1818,143 @@ mod tests {
         let previous =
             crate::store::query(&mut db, &json!({"op":"codeContext","id":"c","mid":2})).unwrap();
         assert_eq!(previous, json!([]));
+    }
+
+    #[test]
+    fn stopped_web_requests_keep_the_target_but_not_failed_plans_or_other_profiles() {
+        let db = project(Path::new("root"));
+        db.execute_batch(
+            "UPDATE messages SET body='https://example.org/design',files='[1]' WHERE id=1;
+             UPDATE messages SET body='继续读取内置登录页',state='stopped' WHERE id=2;
+             UPDATE agent_runs SET mode='web',root='export-root' WHERE mid=2;
+             INSERT INTO extras(mid,tool,profile) VALUES(2,'agent','member-a');",
+        )
+        .unwrap();
+        let latest = json!({"user":true,"body":"这个页面交给我常用的浏览器，刚才的导出不用继续"});
+        let rows = scoped_history(
+            &db,
+            "c",
+            "p",
+            latest.clone(),
+            Some(Path::new("export-root")),
+            Some("member-a"),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(text(&rows[0], "body").ends_with("https://example.org/design"));
+        assert!(text(&rows[0], "body").contains("未完成"));
+        assert_eq!(rows[0]["files"], json!([]));
+        assert_eq!(rows[1], latest);
+        assert!(!json!(rows).to_string().contains("继续读取内置登录页"));
+        for (root, profile) in [("other-root", "member-a"), ("export-root", "member-b")] {
+            assert_eq!(
+                scoped_history(
+                    &db,
+                    "c",
+                    "p",
+                    latest.clone(),
+                    Some(Path::new(root)),
+                    Some(profile)
+                )
+                .unwrap(),
+                vec![latest.clone()]
+            );
+        }
+        assert_eq!(
+            scoped_history(&db, "c", "p", latest.clone(), None, Some("member-a")).unwrap(),
+            vec![latest]
+        );
+    }
+
+    #[test]
+    fn interrupted_requests_do_not_revive_old_edits_or_older_web_work() {
+        let db = project(Path::new("root"));
+        db.execute_batch(
+            "UPDATE messages SET state='failed' WHERE id=2;
+             INSERT INTO extras(mid,tool,profile) VALUES(2,'agent','member-a');",
+        )
+        .unwrap();
+        let latest = json!({"user":true,"body":"new goal"});
+        assert_eq!(
+            scoped_history(&db, "c", "p", latest.clone(), None, Some("member-a")).unwrap(),
+            vec![latest.clone()]
+        );
+        db.execute_batch(
+            "UPDATE agent_runs SET mode='web',root='export-root' WHERE mid=2;
+             INSERT INTO messages(id,chat,user,body,state) VALUES
+             (3,'c',1,'recent question','done'),(4,'c',0,'recent answer','done');",
+        )
+        .unwrap();
+        let rows = scoped_history(
+            &db,
+            "c",
+            "p",
+            latest.clone(),
+            Some(Path::new("export-root")),
+            Some("member-a"),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["body"], "recent question");
+        assert_eq!(rows[2], latest);
+    }
+
+    #[test]
+    fn system_browser_scope_excludes_all_internal_and_local_actions() {
+        assert!(agent_protocol::system_browser_action(
+            &json!({"tool":"browser","op":"open_external","url":"https://example.org"})
+        ));
+        for op in [
+            "open", "snapshot", "login", "tabs", "click", "download", "close",
+        ] {
+            assert!(!agent_protocol::system_browser_action(
+                &json!({"tool":"browser","op":op})
+            ));
+        }
+        for tool in ["artifacts", "read_file", "run_command", "delegate"] {
+            assert!(!agent_protocol::system_browser_action(
+                &json!({"tool":tool,"op":"open_external"})
+            ));
+        }
+    }
+
+    #[test]
+    fn running_delegate_reports_only_the_recorded_batch_with_live_progress() {
+        let db = project(Path::new("root"));
+        db.execute("UPDATE messages SET state='running' WHERE id=2", [])
+            .unwrap();
+        let old = crate::agent_children::start(&db, 2, "旧任务", "旧范围").unwrap();
+        crate::agent_children::finish(&db, old, "failed", 10, "旧失败").unwrap();
+        let current = crate::agent_children::enqueue(&db, 2, "检查入口", "当前范围").unwrap();
+        db.execute(
+            "INSERT INTO agent_steps(mid,seq,title,tool,state,input,output)
+             VALUES(2,1,'分工','delegate','running','{}',?)",
+            [json!({"childIds":[current]}).to_string()],
+        )
+        .unwrap();
+        let (_, steps) = status_receipts(&db, 2, 0).unwrap().unwrap();
+        let output: V = serde_json::from_str(text(&steps[0], "output")).unwrap();
+        assert_eq!(output["children"].as_array().unwrap().len(), 1);
+        assert_eq!(output["children"][0]["id"], current);
+        assert_eq!(output["children"][0]["state"], "queued");
+        crate::agent_children::activate(&db, current).unwrap();
+        crate::agent_children::progress(&db, current, 4, "核对调用链").unwrap();
+        let (_, steps) = status_receipts(&db, 2, 1).unwrap().unwrap();
+        let output: V = serde_json::from_str(text(&steps[0], "output")).unwrap();
+        assert_eq!(output["children"][0]["steps"], 4);
+        assert_eq!(output["children"][0]["currentStep"], "核对调用链");
+        // Enrichment is display-only. It never rewrites a stored receipt.
+        let stored: String = db
+            .query_row("SELECT output FROM agent_steps WHERE mid=2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, json!({"childIds":[current]}).to_string());
+        db.execute("UPDATE messages SET state='stopped' WHERE id=2", [])
+            .unwrap();
+        db.execute("UPDATE chats SET folder='' WHERE id='c'", [])
+            .unwrap();
+        assert!(status_receipts(&db, 2, 0).unwrap().is_none());
     }
 
     #[test]

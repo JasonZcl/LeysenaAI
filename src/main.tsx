@@ -1,5 +1,6 @@
 import { automaticProject, explicitPlainChat, manualScope } from "./actions";
 import {
+  draftForEditing,
   hasComposerInput,
   modelSuggestion,
   suggestionDraft,
@@ -139,7 +140,7 @@ type Pop =
   | "control"
   | "code"
   | "voice"
-  | { plans: "list" | "bind" | "remove"; previous?: string }
+  | { plans: "list" | "bind" | "remove" }
   | { folder: Folder }
   | { chat: Chat }
   | { mid: number }
@@ -1000,7 +1001,6 @@ function App() {
         if (!creating) {
           show({
             plans: action.slice(9) as "list" | "bind" | "remove",
-            previous: previous.body,
           });
           return;
         }
@@ -1271,9 +1271,7 @@ function App() {
                           const current = latestComposer.current.draft;
                           const version = visit.current;
                           if (
-                            (current.body ||
-                              current.files.length ||
-                              current.images.length) &&
+                            hasComposerInput(current) &&
                             !(await confirm("用继续修改的要求替换当前草稿吗？"))
                           )
                             return;
@@ -1305,9 +1303,7 @@ function App() {
                     const version = visit.current;
                     const draftAtClick = latestComposer.current.draft;
                     if (
-                      (draftAtClick.body ||
-                        draftAtClick.files.length ||
-                        draftAtClick.images.length) &&
+                      hasComposerInput(draftAtClick) &&
                       !(await confirm("要用原消息和附件替换当前草稿吗？"))
                     )
                       return;
@@ -1322,12 +1318,11 @@ function App() {
                       pendingFiles.current
                     )
                       return info("草稿已更新，已保留当前输入内容。");
-                    const restored: Draft = {
-                      body: previous.body,
-                      workflow: previous.workflow,
-                      files: JSON.parse(raw.files),
-                      images: JSON.parse(raw.images),
-                    };
+                    const restored = draftForEditing(
+                      previous,
+                      JSON.parse(raw.files),
+                      JSON.parse(raw.images),
+                    );
                     write((value) =>
                       value === draftAtClick ? restored : value,
                     );
@@ -2161,7 +2156,6 @@ function App() {
             jobs={meta.jobs}
             folder={target}
             chat={id}
-            body={pop.previous ?? draft.body}
             mode={pop.plans}
             close={close}
             done={async (k) => {

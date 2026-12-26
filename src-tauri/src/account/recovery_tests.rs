@@ -1,0 +1,186 @@
+//! Exercise the real stdio client against the smoke-only Codex stand-in.
+use super::{chat_with_session, scope, Reply, Result, Session};
+use serde_json::json;
+use std::{fs, path::PathBuf};
+
+const EMAIL: &str = "test@example.invalid";
+
+struct Profile {
+    _root: tempfile::TempDir,
+    home: PathBuf,
+}
+
+impl Profile {
+    fn new(scenario: &str) -> Self {
+        let root = tempfile::Builder::new()
+            .prefix("leysena-smoke-")
+            .tempdir()
+            .unwrap();
+        let db = root.path().join("workspace.sqlite3");
+        let home = scope(&db, &crate::store::id()).unwrap().unwrap();
+        fs::write(home.join("mock-session"), "mock").unwrap();
+        fs::write(home.join("mock-recovery"), scenario).unwrap();
+        Self { _root: root, home }
+    }
+
+    async fn send(&self, expected: &str, task: &str) -> Result<()> {
+        self.step(expected, task, None).await
+    }
+
+    async fn step(
+        &self,
+        expected: &str,
+        task: &str,
+        slot: Option<&mut Option<Session>>,
+    ) -> Result<()> {
+        let prompt = format!("登录草稿 {task}");
+        let mut reply = Reply::default();
+        let mut deltas = String::new();
+        let result = chat_with_session(
+            slot,
+            Some(&self.home),
+            expected,
+            false,
+            "default-model",
+            &json!({}),
+            &[json!({"user":true, "body":prompt})],
+            "",
+            &mut reply,
+            |delta| deltas.push_str(delta),
+        )
+        .await;
+        assert_eq!(reply.body, deltas);
+        if let Err(error) = &result {
+            assert!(deltas.is_empty());
+            assert!(!error.is_empty());
+            for private in ["mock-secret", ".invalid", "access_token"] {
+                assert!(!error.contains(private), "raw Codex error leaked");
+            }
+        } else {
+            assert!(reply.body.ends_with(&prompt));
+            assert_eq!(reply.body.matches("登录草稿").count(), 1);
+        }
+        result
+    }
+
+    fn assert_calls(&self, reads: usize, threads: usize, turns: usize) {
+        let log = fs::read_to_string(self.home.join("mock-methods")).unwrap();
+        let counts = ["account/read", "thread/start", "turn/start"]
+            .map(|method| log.lines().filter(|&line| line == method).count());
+        assert_eq!(counts, [reads, threads, turns], "{log}");
+    }
+}
+
+#[tokio::test]
+async fn transient_account_failure_recovers_before_starting_a_single_turn() {
+    let profile = Profile::new("transient");
+    profile.send(EMAIL, "project").await.unwrap();
+    profile.assert_calls(2, 1, 1);
+}
+
+#[tokio::test]
+async fn persistent_network_failure_stops_after_three_account_reads() {
+    let profile = Profile::new("offline");
+    profile.send(EMAIL, "offline").await.unwrap_err();
+    profile.assert_calls(3, 0, 0);
+}
+
+#[tokio::test]
+async fn routing_failure_recovers_and_new_steps_reuse_only_the_transport() {
+    let profile = Profile::new("routing");
+    let mut slot = None;
+    profile.step(EMAIL, "one", Some(&mut slot)).await.unwrap();
+    let pid = slot.as_ref().unwrap()._process.id().unwrap();
+    profile.step(EMAIL, "two", Some(&mut slot)).await.unwrap();
+    assert_eq!(slot.as_ref().unwrap()._process.id(), Some(pid));
+    profile.assert_calls(3, 2, 2);
+    let calls = fs::read_to_string(profile.home.join("mock-methods")).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|&line| line == "thread/unsubscribe")
+            .count(),
+        2
+    );
+    // A different login in this profile must invalidate the warm process.
+    super::login_changed(Some(&profile.home));
+    profile.step(EMAIL, "three", Some(&mut slot)).await.unwrap();
+    assert_ne!(slot.as_ref().unwrap()._process.id(), Some(pid));
+    profile.assert_calls(4, 3, 3);
+}
+
+#[tokio::test]
+async fn cached_session_still_checks_the_account_before_each_step() {
+    let profile = Profile::new("warm");
+    let mut slot = None;
+    profile.step(EMAIL, "one", Some(&mut slot)).await.unwrap();
+    fs::remove_file(profile.home.join("mock-session")).unwrap();
+    profile
+        .step(EMAIL, "two", Some(&mut slot))
+        .await
+        .unwrap_err();
+    assert!(slot.is_none());
+    profile.assert_calls(2, 1, 1);
+}
+
+#[tokio::test]
+async fn unauthorized_account_is_not_retried() {
+    let profile = Profile::new("unauthorized");
+    profile.send(EMAIL, "expired").await.unwrap_err();
+    profile.assert_calls(1, 0, 0);
+}
+
+#[tokio::test]
+async fn account_mismatch_blocks_the_turn_even_after_recovery() {
+    let profile = Profile::new("transient");
+    profile
+        .send("other@example.invalid", "mismatch")
+        .await
+        .unwrap_err();
+    profile.assert_calls(2, 0, 0);
+}
+
+#[tokio::test]
+async fn network_error_starting_a_turn_never_resends_the_request() {
+    let profile = Profile::new("turn-failed");
+    profile.send(EMAIL, "turn").await.unwrap_err();
+    profile.assert_calls(1, 1, 1);
+}
+
+#[tokio::test]
+async fn concurrent_children_sharing_one_profile_recover_without_mixing_replies() {
+    let profile = Profile::new("transient");
+    let (first, second, third) = tokio::join!(
+        profile.send(EMAIL, "child-a"),
+        profile.send(EMAIL, "child-b"),
+        profile.send(EMAIL, "child-c"),
+    );
+    first.unwrap();
+    second.unwrap();
+    third.unwrap();
+    profile.assert_calls(4, 3, 3);
+}
+
+#[tokio::test]
+async fn dropping_an_inflight_check_never_submits_a_turn() {
+    let profile = Profile::new("hang");
+    let mut slot = None;
+    {
+        let request = profile.step(EMAIL, "cancel", Some(&mut slot));
+        tokio::pin!(request);
+        let started = async {
+            while !fs::read_to_string(profile.home.join("mock-methods"))
+                .unwrap_or_default()
+                .contains("account/read")
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut request => panic!("unexpected result {result:?}"),
+            check = tokio::time::timeout(std::time::Duration::from_secs(5), started) => check.unwrap(),
+        }
+    }
+    assert!(slot.is_none());
+    profile.assert_calls(1, 0, 0);
+}

@@ -20,12 +20,18 @@ const series = (prefix) =>
   }));
 const batch = series("排队检查");
 const stopBatch = series("取消检查");
+const repeated = [
+  { name: "反复读取检查", task: "交替读取两份源码并汇总已有证据" },
+];
+const repeatedReport =
+  "已核实 demo.rs 初始值 before，设置组件返回 null。尚未进行修改或运行测试。";
 const plans = new Map([
   ["子任务并行核对", checks],
   ["子任务权限核对", blocked],
   ["子任务中止核对", cancelled],
   ["七项并发核对", batch],
   ["排队中止核对", stopBatch],
+  ["子任务重复读取收尾核对", repeated],
 ]);
 const reports = ["示例初始值是 before", "设置组件返回 null"];
 const pending = new Map();
@@ -110,6 +116,26 @@ function result(messages) {
 
 function child(messages, res) {
   const task = messages[1]?.content;
+  if (task === repeated[0].task) {
+    const reads = (messages.length - 2) / 2;
+    if (reads < 5) {
+      if (messages[0].content.includes("现在只提交 finish"))
+        throw Error("child asked to summarize before repeated observations");
+      return answer(res, {
+        action: "read_file",
+        title: "交替读取源码",
+        path: reads % 2 ? "src/AppSettings.tsx" : "demo.rs",
+      });
+    }
+    if (
+      reads !== 5 ||
+      !messages[0].content.includes("现在只提交 finish") ||
+      !messages[3].content.includes("before") ||
+      !messages[5].content.includes("AppSettings")
+    )
+      throw Error("missing bounded summary or original evidence");
+    return answer(res, { action: "finish", message: repeatedReport });
+  }
   const i = checks.findIndex((entry) => entry.task === task);
   const denied = blocked.findIndex((entry) => entry.task === task);
   const stop = cancelled.some((entry) => entry.task === task);
@@ -194,6 +220,23 @@ export function mockSubagents({ messages }, res) {
     if (messages.length === 2)
       return answer(res, { action: "delegate", title: "并行检查", tasks });
     const output = result(messages);
+    if (tasks === repeated) {
+      const report = output.children?.[0];
+      if (
+        messages.length !== 4 ||
+        output.ok !== true ||
+        output.children.length !== 1 ||
+        report.state !== "done" ||
+        report.steps !== 5 ||
+        !report.result.includes("连续读取未获得新信息") ||
+        !report.result.includes(repeatedReport)
+      )
+        throw Error("parent did not receive the bounded investigation report");
+      return answer(res, {
+        action: "finish",
+        message: "已收到收尾报告，已有证据和未验证事项均已保留",
+      });
+    }
     if (
       messages.length !== 4 ||
       tasks === cancelled ||

@@ -45,17 +45,39 @@ export function hasComposerInput(draft: Draft) {
   );
 }
 
-export function suggestionDraft(
-  previous: Pick<Msg, "body" | "workflow">,
-  action: ModelSuggestion,
+type OriginalInput = Pick<
+  Msg,
+  "body" | "workflow" | "chatOnly" | "autoWorkflow"
+>;
+
+export function draftForEditing(
+  previous: OriginalInput,
   files: Attachment[],
   images: Picture[],
 ): Draft {
   return {
     body: previous.body,
-    workflow: action.startsWith("schedule-") ? previous.workflow : null,
+    // Keep explicitly selected templates and the user's chat-only boundary.
+    workflow:
+      previous.autoWorkflow === 1 || previous.chatOnly === 1
+        ? null
+        : previous.workflow,
+    ...(previous.chatOnly === 1 ? { codeAgent: false } : {}),
     files: [...files],
     images: [...images],
+  };
+}
+
+export function suggestionDraft(
+  previous: OriginalInput,
+  action: ModelSuggestion,
+  files: Attachment[],
+  images: Picture[],
+): Draft {
+  const restored = draftForEditing(previous, files, images);
+  return {
+    ...restored,
+    workflow: action.startsWith("schedule-") ? restored.workflow : null,
     ...(["search", "compute", "image", "auto"].includes(action)
       ? { tool: action }
       : {}),

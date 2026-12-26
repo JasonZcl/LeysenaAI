@@ -1,24 +1,54 @@
 //! ChatGPT account access is delegated to the installed Codex app-server.
 //! No browser cookies or credentials are read by the app.
+mod failure;
+#[cfg(all(test, feature = "smoke"))]
+mod recovery_tests;
+
 use crate::{
     model::Reply,
     store::{err, text, Result},
 };
+use failure::Failure;
 use serde_json::{json, Value as V};
-use std::process::Stdio;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Mutex,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
     time::{timeout, Duration},
 };
+
+// Login and logout run in a different process. A warm app-server can retain
+// the old identity in memory, even after the on-disk login has changed.
+static LOGINS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+fn generation(home: Option<&Path>) -> u64 {
+    let logins = LOGINS.lock().unwrap_or_else(|e| e.into_inner());
+    home.and_then(|path| logins.get(path))
+        .copied()
+        .unwrap_or_default()
+}
+
+pub(super) fn login_changed(home: Option<&Path>) {
+    if let Some(path) = home {
+        let mut logins = LOGINS.lock().unwrap_or_else(|e| e.into_inner());
+        *logins.entry(path.to_owned()).or_default() += 1;
+    }
+}
+
 pub(super) struct Session {
+    home: Option<PathBuf>,
+    generation: u64,
     _process: Child,
     _cwd: tempfile::TempDir,
     input: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     seq: i32,
 }
-use std::path::{Path, PathBuf};
 pub(super) fn member_root(db: &Path) -> Result<PathBuf> {
     let root = db.with_file_name("MemberProfiles");
     if root.is_symlink() {
@@ -134,7 +164,8 @@ fn codex(home: Option<&Path>) -> Command {
     cmd
 }
 impl Session {
-    pub(super) async fn open(home: Option<&Path>) -> Result<Self> {
+    async fn open(home: Option<&Path>) -> Result<Self> {
+        let generation = generation(home);
         let dir = tempfile::tempdir().map_err(err)?;
         let mut child = codex(home)
             .args([
@@ -147,6 +178,14 @@ impl Session {
                 "features.apps=false",
                 "-c",
                 "web_search=\"disabled\"",
+                // Each tool round creates an ephemeral thread. With the built-in
+                // provider, an unavailable WebSocket is retried again for every
+                // thread before HTTP fallback. Use the same managed ChatGPT
+                // authentication and endpoint with HTTP streaming from the start.
+                "-c",
+                "model_provider=\"leysena_chatgpt_http\"",
+                "-c",
+                "model_providers.leysena_chatgpt_http={name=\"OpenAI\",wire_api=\"responses\",requires_openai_auth=true,supports_websockets=false,supports_standalone_web_search=true}",
             ])
             .current_dir(dir.path())
             .stdin(Stdio::piped())
@@ -158,6 +197,8 @@ impl Session {
                 _ => "Codex CLI 启动失败，请检查安装是否完整后重试",
             })?;
         let mut s = Self {
+            home: home.map(Path::to_owned),
+            generation,
             input: child.stdin.take().ok_or("无法打开 Codex")?,
             lines: BufReader::new(child.stdout.take().ok_or("无法读取 Codex")?).lines(),
             _process: child,
@@ -174,28 +215,92 @@ impl Session {
             .await
             .map_err(err)
     }
-    pub(super) async fn read(&mut self) -> Result<V> {
+    async fn next_message(&mut self) -> std::result::Result<V, Failure> {
         let line = self
             .lines
             .next_line()
             .await
-            .map_err(err)?
-            .ok_or("Codex 已结束，请检查版本和登录状态")?;
-        serde_json::from_str(&line).map_err(|_| "Codex 返回格式不兼容".into())
+            .map_err(|_| Failure::Disconnected)?
+            .ok_or(Failure::Disconnected)?;
+        serde_json::from_str(&line).map_err(|_| Failure::InvalidResponse)
+    }
+    pub(super) async fn read(&mut self) -> Result<V> {
+        self.next_message()
+            .await
+            .map_err(|e| e.message("notification"))
     }
     pub(super) async fn request(&mut self, method: &str, params: V) -> Result<V> {
+        self.rpc(method, params)
+            .await
+            .map_err(|e| e.message(method))
+    }
+    async fn rpc(&mut self, method: &str, params: V) -> std::result::Result<V, Failure> {
         self.seq += 1;
         self.write(json!({"id":self.seq,"method":method,"params":params}))
-            .await?;
+            .await
+            .map_err(|_| Failure::Disconnected)?;
         loop {
-            let r = self.read().await?;
+            let mut r = self.next_message().await?;
             if r["id"] == self.seq && r["method"].is_null() {
                 if !r["error"].is_null() {
-                    return Err(format!("Codex 未受理 {method}，请确认账号与版本"));
+                    return Err(Failure::from_error(&r["error"]));
                 }
-                return Ok(r["result"].clone());
+                return r
+                    .get_mut("result")
+                    .map(V::take)
+                    .ok_or(Failure::InvalidResponse);
             }
         }
+    }
+
+    // Only the read-only handshake can be replayed. Never repeat a sign-in,
+    // credit consumption, thread/start or turn/start after a lost response.
+    pub(super) async fn connect(home: Option<&Path>, previous: Option<Self>) -> Result<(Self, V)> {
+        let mut cached = previous.filter(|s| {
+            home.is_some() && s.home.as_deref() == home && s.generation == generation(home)
+        });
+        let mut backoff = [750, 2500].into_iter();
+        loop {
+            let mut session = match cached.take() {
+                Some(session) => session,
+                None => timeout(Duration::from_secs(10), Self::open(home))
+                    .await
+                    .map_err(|_| "启动 Codex 超时，请重试")??,
+            };
+            let result = timeout(
+                Duration::from_secs(15),
+                session.rpc("account/read", json!({"refreshToken":false})),
+            )
+            .await
+            .unwrap_or(Err(Failure::Network));
+            match result {
+                Ok(mut data) => {
+                    let account = data
+                        .get_mut("account")
+                        .ok_or("Codex 返回的账号信息格式不兼容")?
+                        .take();
+                    return Ok((session, account));
+                }
+                Err(e) if !e.transient() => return Err(e.message("account/read")),
+                Err(e) => {
+                    drop(session);
+                    let Some(delay) = backoff.next() else {
+                        return Err(format!("已重试 2 次，{}", e.message("account/read")));
+                    };
+                    // Avoid having all children reconnect simultaneously.
+                    let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]);
+                    tokio::time::sleep(Duration::from_millis(delay + jitter)).await;
+                }
+            }
+        }
+    }
+
+    pub(super) async fn member(home: Option<&Path>, previous: Option<Self>) -> Result<(Self, V)> {
+        let (session, account) = Self::connect(home, previous).await?;
+        if account["type"] != "chatgpt" {
+            return Err("请先使用 ChatGPT 账号登录 Codex".into());
+        }
+        Ok((session, account))
     }
     // Keep the server's visible default first. Older CLI versions may omit isDefault.
     pub(super) async fn model_choices(&mut self) -> Result<Vec<V>> {
@@ -234,15 +339,6 @@ impl Session {
             .iter()
             .map(|m| text(m, "model").to_owned())
             .collect())
-    }
-    pub(super) async fn account(&mut self) -> Result<V> {
-        let r = self
-            .request("account/read", json!({"refreshToken":false}))
-            .await?;
-        if r["account"]["type"] != "chatgpt" {
-            return Err("请先使用 ChatGPT 账号登录 Codex".into());
-        }
-        Ok(r["account"].clone())
     }
 }
 
@@ -378,6 +474,7 @@ pub async fn account(a: &V, path: &Path) -> Result<V> {
         if !status.success() {
             return Err("退出登录失败".into());
         }
+        login_changed(home.as_deref());
         return Ok(V::Null);
     }
     if text(a, "op") == "login" {
@@ -395,10 +492,10 @@ pub async fn account(a: &V, path: &Path) -> Result<V> {
         if !status.success() {
             return Err("未完成登录".into());
         }
+        login_changed(home.as_deref());
     }
     timeout(Duration::from_secs(40), async {
-        let mut s = Session::open(home.as_deref()).await?;
-        let user = s.account().await?;
+        let (mut s, user) = Session::member(home.as_deref(), None).await?;
         if a["op"] == "memberModels" {
             if user != a["account"] {
                 return Err("会员账号已更改，请重新读取额度".into());
@@ -439,41 +536,118 @@ pub async fn chat(
     history: &[V],
     system: &str,
     out: &mut Reply,
+    update: impl FnMut(&str),
+) -> Result<()> {
+    chat_with_session(
+        None, home, expected, search, model, options, history, system, out, update,
+    )
+    .await
+}
+
+// A project can keep its isolated transport warm. No prompts, model choices or
+// authorization checks are shared between steps or between sibling tasks.
+pub(super) async fn chat_with_session(
+    mut slot: Option<&mut Option<Session>>,
+    home: Option<&Path>,
+    expected: &str,
+    search: bool,
+    model: &str,
+    options: &V,
+    history: &[V],
+    system: &str,
+    out: &mut Reply,
     mut update: impl FnMut(&str),
 ) -> Result<()> {
-    timeout(Duration::from_secs(300),async{
- let mut s=Session::open(home).await?;
- let account=s.account().await?;
- if expected.is_empty()||text(&account,"email")!=expected{return Err("ChatGPT 账号已变化，请在模型中心重新绑定".into())}
- let choices=s.model_choices().await?;
- let choice=choices.iter().find(|m|text(m,"model")==model).ok_or("此账号当前不可用所选模型，请在聊天框重新选择")?;
- let mut turn=turn_options(choice,options)?;
- let system=crate::identity::account(model,system);
- let instruction=if search{"仅使用联网搜索工具检索并附来源，禁止其他工具、读取本地文件或执行命令。"}else{crate::agent_protocol::CLIENT_TEXT_RULES};
- let r=s.request("thread/start",json!({"model":model,"sandbox":"read-only","approvalPolicy":"never","ephemeral":true,"config":{"web_search":if search{"live"}else{"disabled"},"features.shell_tool":false},"developerInstructions":format!("{instruction}{system}")})).await?;
- let thread=&r["thread"]["id"];
- let mut input=vec![];
- for m in history{
-  let mut data=format!("{}：{}",if m["user"]==true{"用户"}else{"助手"},text(m,"body"));
-  for f in m["files"].as_array().into_iter().flatten(){data.push_str(&format!("\n{}:\n{}",text(f,"name"),text(f,"text")))}
-  input.push(json!({"type":"text","text":data,"text_elements":[]}));
-  for i in m["images"].as_array().into_iter().flatten(){input.push(json!({"type":"image","url":format!("data:{};base64,{}",text(i,"mediaType"),text(i,"data"))}))}
- }
- turn["threadId"]=thread.clone();turn["input"]=json!(input);turn["sandboxPolicy"]=json!({"type":"readOnly","networkAccess":false});turn["approvalPolicy"]="never".into();
- s.request("turn/start",turn).await?;
- loop{
-  let event=s.read().await?;
-  let params=&event["params"];
-  if !event["id"].is_null()&&!event["method"].is_null(){return Err("会员对话不支持额外工具审批".into())}
-  if params["threadId"]!=*thread{continue}
-  match text(&event,"method"){
-   "item/agentMessage/delta"=>{let delta=text(params,"delta");out.body.push_str(delta);update(delta)},
-   "thread/tokenUsage/updated"=>{let tokens=&params["tokenUsage"]["last"];out.input=tokens["inputTokens"].as_i64();out.output=tokens["outputTokens"].as_i64();out.cached=tokens["cachedInputTokens"].as_i64()},
-   "turn/completed"=>{if params["turn"]["status"]=="completed"&&!out.body.is_empty(){return Ok(())}return Err("会员对话未完成，请检查可用额度和模型".into())},
-   _=>()
-  }
- }
- }).await.map_err(|_|"会员服务超时".to_string())?
+    let previous = slot.as_deref_mut().and_then(Option::take);
+    let (mut session, thread) = timeout(Duration::from_secs(300), async {
+        let (mut session, account) = Session::member(home, previous).await?;
+        if expected.is_empty() || text(&account, "email") != expected {
+            return Err("ChatGPT 账号已变化，请在模型中心重新绑定".to_owned());
+        }
+        let choices = session.model_choices().await?;
+        let choice = choices.iter().find(|m| text(m, "model") == model)
+            .ok_or("此账号当前不可用所选模型，请在聊天框重新选择")?;
+        let mut turn = turn_options(choice, options)?;
+        let system = crate::identity::account(model, system);
+        let instruction = if search {
+            "仅使用联网搜索工具检索并附来源，禁止其他工具、读取本地文件或执行命令。"
+        } else {
+            crate::agent_protocol::CLIENT_TEXT_RULES
+        };
+        let result = session.request("thread/start", json!({
+            "model":model, "sandbox":"read-only", "approvalPolicy":"never", "ephemeral":true,
+            "config":{"web_search":if search{"live"}else{"disabled"},"features.shell_tool":false},
+            "developerInstructions":format!("{instruction}{system}")
+        })).await?;
+        let thread = text(&result["thread"], "id");
+        if thread.is_empty() {
+            return Err("Codex 未返回有效的会话编号".into());
+        }
+
+        let mut input = vec![];
+        for m in history {
+            let mut data = format!("{}：{}", if m["user"] == true { "用户" } else { "助手" }, text(m,"body"));
+            for f in m["files"].as_array().into_iter().flatten() {
+                data.push_str(&format!("\n{}:\n{}", text(f,"name"), text(f,"text")));
+            }
+            input.push(json!({"type":"text", "text":data, "text_elements":[]}));
+            for i in m["images"].as_array().into_iter().flatten() {
+                input.push(json!({"type":"image","url":format!("data:{};base64,{}",text(i,"mediaType"),text(i,"data"))}));
+            }
+        }
+        turn["threadId"] = thread.into();
+        turn["input"] = json!(input);
+        turn["sandboxPolicy"] = json!({"type":"readOnly","networkAccess":false});
+        turn["approvalPolicy"] = "never".into();
+        if session.generation != generation(home) {
+            return Err("ChatGPT 登录状态已变更，请重试".into());
+        }
+        session.request("turn/start",turn).await?;
+        loop {
+            let event = session.read().await?;
+            let params = &event["params"];
+            if !event["id"].is_null() && !event["method"].is_null() {
+                return Err("会员对话不支持额外工具审批".into());
+            }
+            if params["threadId"] != thread {
+                continue;
+            }
+            match text(&event,"method") {
+                "item/agentMessage/delta" => {
+                    let delta = text(params,"delta");
+                    out.body.push_str(delta);
+                    update(delta);
+                }
+                "thread/tokenUsage/updated" => {
+                    let tokens = &params["tokenUsage"]["last"];
+                    out.input = tokens["inputTokens"].as_i64();
+                    out.output = tokens["outputTokens"].as_i64();
+                    out.cached = tokens["cachedInputTokens"].as_i64();
+                }
+                "turn/completed" => {
+                    let turn = &params["turn"];
+                    if turn["status"] == "completed" && !out.body.is_empty() {
+                        return Ok((session, thread.to_owned()));
+                    }
+                    if !turn["error"].is_null() {
+                        return Err(Failure::from_error(&turn["error"]).message("turn/completed"));
+                    }
+                    return Err("会员对话未完成，请重试".into());
+                }
+                _ => ()
+            }
+        }
+    }).await.map_err(|_| "会员服务超时，请检查网络或代理后重试")??;
+
+    // An older CLI may not support unsubscribe. Discard its process without
+    // turning a successfully completed operation into a failed one.
+    if let (Some(slot), Some(_)) = (slot, home) {
+        let release = session.request("thread/unsubscribe", json!({"threadId":thread}));
+        if matches!(timeout(Duration::from_secs(2), release).await, Ok(Ok(_))) {
+            *slot = Some(session);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

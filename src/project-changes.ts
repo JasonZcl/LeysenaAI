@@ -19,6 +19,7 @@ export type BrowserReview = { tool: "browser"; tabId?: number } & (
   | { op: "tabs" }
   | { op: "switch"; origin: string }
   | { op: "open"; origin: string; url: string }
+  | { op: "open_external"; origin: string; url: string; tabId?: never }
   | {
       op: "snapshot" | "back" | "forward" | "reload" | "login" | "save_html";
       origin: string;

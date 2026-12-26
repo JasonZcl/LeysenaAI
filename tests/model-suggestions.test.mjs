@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  draftForEditing,
   hasComposerInput,
   modelSuggestion,
   suggestionDraft,
 } from "../src/model-suggestions.ts";
+import { automaticProject, explicitPlainChat } from "../src/actions.ts";
 import { scheduleDraft } from "../src/timing.ts";
 
 const request = {
@@ -57,6 +59,45 @@ test("only known structured native suggestions expose an action for the matching
   );
 });
 
+test("editing a failed turn keeps its input and leaves tool selection to the next turn", () => {
+  const files = [{ name: "a.txt", text: "temporary" }];
+  const images = [{ name: "a.png", mediaType: "image/png", data: "synthetic" }];
+  for (const workflow of [0, 5, 8]) {
+    const previous = {
+      ...request,
+      workflow,
+      autoWorkflow: 1,
+      tool: "code",
+      paths: ["a.ts"],
+    };
+    const draft = draftForEditing(previous, files, images);
+    assert.deepEqual(draft, {
+      body: previous.body,
+      files,
+      images,
+      workflow: null,
+    });
+    assert.equal(automaticProject({ ...draft, body: "只解释这张图" }), true);
+    const manual = draftForEditing(
+      { ...previous, autoWorkflow: 0 },
+      files,
+      images,
+    );
+    assert.equal(manual.workflow, workflow);
+    assert.equal(automaticProject(manual), false);
+  }
+});
+
+test("editing a chat-only request keeps the explicit restriction on tools", () => {
+  const draft = draftForEditing({ ...request, chatOnly: 1 }, [], []);
+  assert.equal(explicitPlainChat(draft), true);
+  assert.equal(automaticProject(draft), false);
+  assert.equal(
+    automaticProject(draftForEditing({ ...request, chatOnly: 0 }, [], [])),
+    true,
+  );
+});
+
 test("restoring a suggestion preserves the original input and attachments, without execution metadata", () => {
   const files = [{ name: "a.txt", text: "temporary" }];
   const images = [{ name: "a.png", mediaType: "image/png", data: "synthetic" }];
@@ -69,7 +110,7 @@ test("restoring a suggestion preserves the original input and attachments, witho
     "auto",
   ]) {
     const draft = suggestionDraft(
-      { ...request, body: " 原文\n" },
+      { ...request, body: " 原文\n", workflow: 8, autoWorkflow: 1 },
       action,
       files,
       images,
@@ -77,6 +118,7 @@ test("restoring a suggestion preserves the original input and attachments, witho
     assert.equal(draft.body, " 原文\n");
     assert.deepEqual(draft.files, files);
     assert.deepEqual(draft.images, images);
+    assert.equal(draft.workflow, null);
     assert.equal(draft.previousRequest, undefined);
     assert.equal(draft.codeAgent, undefined);
     assert.equal(draft.paths, undefined);

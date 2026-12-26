@@ -10,6 +10,14 @@ if (
 )
   process.exit(2);
 const marker = path.join(root, "mock-session");
+// Only recovery tests opt in. A retry can launch a fresh process for the same profile.
+const scenarioFile = path.join(root, "mock-recovery");
+const scenario = fs.existsSync(scenarioFile)
+  ? fs.readFileSync(scenarioFile, "utf8")
+  : "";
+let threadId = "isolated-chat";
+const networkError =
+  "error sending request for url (https://mock.invalid/?access_token=mock-secret)";
 let selectedModel = "";
 const emit = (message) => console.log(JSON.stringify(message));
 const notify = (method, params) => emit({ method, params });
@@ -18,6 +26,32 @@ require("node:readline")
   .on("line", (line) => {
     const { id, method, params } = JSON.parse(line);
     const result = (data) => emit({ id, result: data });
+    if (scenario) {
+      fs.appendFileSync(path.join(root, "mock-methods"), `${method}\n`);
+      const fail = (message) => emit({ id, error: { code: -32603, message } });
+      if (method === "account/read") {
+        if (params.refreshToken !== false) process.exit(12);
+        if (scenario === "unauthorized")
+          return fail("401 Unauthorized: Bearer mock-secret");
+        if (
+          scenario === "routing" &&
+          fs.mkdirSync(path.join(root, "mock-route"), { recursive: true })
+        )
+          return fail("workspace routing discovery failed");
+        if (scenario === "hang") return;
+        // mkdir returns a path only to the process that created the directory.
+        if (
+          scenario === "offline" ||
+          (scenario === "transient" &&
+            fs.mkdirSync(path.join(root, "mock-first-read"), {
+              recursive: true,
+            }))
+        )
+          return fail(networkError);
+      }
+      if (method === "turn/start" && scenario === "turn-failed")
+        return fail(networkError);
+    }
     switch (method) {
       case "initialize":
         return result({});
@@ -124,8 +158,13 @@ require("node:readline")
         )
           process.exit(4);
         selectedModel = params.model;
-        return result({ thread: { id: "isolated-chat" } });
+        if (scenario) threadId = `isolated-${process.pid}-${id}`;
+        return result({ thread: { id: threadId } });
+      case "thread/unsubscribe":
+        if (params.threadId !== threadId) process.exit(13);
+        return result({ status: "unsubscribed" });
       case "turn/start":
+        if (scenario && params.threadId !== threadId) process.exit(11);
         if (!params.input[0].text.includes("登录草稿")) process.exit(5);
         if (params.model !== selectedModel) process.exit(6);
         if (
@@ -155,11 +194,11 @@ require("node:readline")
           process.exit(10);
         result({ turn: { id: "turn-1" } });
         notify("item/agentMessage/delta", {
-          threadId: "isolated-chat",
-          delta: "会员通道验证成功",
+          threadId,
+          delta: scenario ? params.input[0].text : "会员通道验证成功",
         });
         return notify("turn/completed", {
-          threadId: "isolated-chat",
+          threadId,
           turn: { status: "completed" },
         });
       default:

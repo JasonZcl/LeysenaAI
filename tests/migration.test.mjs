@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { scheduleDraft } from "../src/timing.ts";
-import { bindingJobs } from "../src/intent.ts";
+import { scheduleCandidates } from "../src/intent.ts";
 import { automaticCandidate } from "../src/actions.ts";
 import { assertDecisionInput, boundProject } from "./decision-input.mjs";
 const now = new Date(2026, 11, 17, 7);
@@ -142,33 +142,20 @@ test("preview and code continuation do not silently authorize edits", () => {
   for (const s of ["编译失败", "检查这个函数", "修复组件", "修改模块"])
     assertDecisionInput(s, boundProject, "ask", { previousMode: "apply" });
 });
-test("binding picks exact names, explicit all or an unambiguous single plan", () => {
-  const jobs = ["股票", "股票周报", "每日简报", "全部"].map((name) => ({
-    name,
-  }));
-  for (const [s, n] of [
-    ["请将定时任务「股票」的结果转发到本对话", 0],
-    ["把股票周报绑定到这个会话", 1],
-    ["把每日简报绑定到这个会话", 2],
-    ["把「全部」任务绑定到本对话", 3],
-  ]) {
-    assertDecisionInput(s);
-    assert.deepEqual(bindingJobs(jobs, s), [jobs[n]], s);
-  }
-  const generic = "帮我把之前的定时任务绑定到这个会话里面";
-  assertDecisionInput(generic);
-  assert.deepEqual(bindingJobs(jobs, generic), []);
-  assert.deepEqual(bindingJobs([jobs[0]], generic), [jobs[0]]);
-  assert.deepEqual(bindingJobs(jobs, "把所有定时任务都绑定到当前会话"), jobs);
-  assert.deepEqual(
-    bindingJobs([jobs[0]], "把定时任务「天气」绑定到当前对话"),
-    [],
+test("the binding and list dialogs show every plan, including ambiguous names", () => {
+  const jobs = ["股票", "股票周报", "每日简报", "全部", "每日简报"].map(
+    (name, id) => ({ name, id }),
   );
-  assert.deepEqual(
-    bindingJobs([...jobs, jobs[2]], "把每日简报绑定到当前对话"),
-    [],
-  );
+  for (const mode of ["list", "bind"])
+    assert.deepEqual(scheduleCandidates(jobs, "chat", mode), jobs);
   for (const s of [
+    "请将定时任务「股票」的结果转发到本对话",
+    "把股票周报绑定到这个会话",
+    "把每日简报绑定到这个会话",
+    "把「全部」任务绑定到本对话",
+    "帮我把之前的定时任务绑定到这个会话里面",
+    "把所有定时任务都绑定到当前会话",
+    "把定时任务「天气」绑定到当前对话",
     "不要把定时任务绑定到当前会话",
     "如何把定时任务绑定到当前会话？",
     "把定时任务解绑",

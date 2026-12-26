@@ -111,7 +111,7 @@ pub(crate) fn test_bounds(main: &Webview) -> Result<V> {
     ]))
 }
 
-fn external(url: &Url) -> Result<V> {
+pub(crate) fn external(url: &Url) -> Result<V> {
     if !allowed(url) {
         return Err(INVALID.into());
     }

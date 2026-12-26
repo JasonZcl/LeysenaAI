@@ -68,11 +68,7 @@ impl SignIn {
         };
         let home = scope(path, &key)?;
         let resolve = async {
-            let mut session = Session::open(home.as_deref()).await?;
-            let mut user = session
-                .request("account/read", json!({"refreshToken":false}))
-                .await?["account"]
-                .clone();
+            let (mut session, mut user) = Session::connect(home.as_deref(), None).await?;
             if user["type"] != "chatgpt" {
                 let login = session
                     .request("account/login/start", json!({"type":"chatgpt"}))
@@ -93,7 +89,10 @@ impl SignIn {
                         break;
                     }
                 }
-                user = session.account().await?;
+                if previous.is_some() {
+                    crate::account::login_changed(home.as_deref());
+                }
+                (session, user) = Session::member(home.as_deref(), Some(session)).await?;
             }
             let email = text(&user, "email").trim().to_owned();
             if email.is_empty() || previous.as_ref().is_some_and(|p| p.email != email) {
@@ -164,8 +163,7 @@ pub async fn model_choices(path: &Path, key: &str) -> Result<Value> {
         )
     };
     timeout(Duration::from_secs(40), async {
-        let mut session = Session::open(home.as_deref()).await?;
-        let user = session.account().await?;
+        let (mut session, user) = Session::member(home.as_deref(), None).await?;
         if text(&user, "email") != expected {
             return Err("当前 ChatGPT 账号与绑定账号不符，请在余额与会员中核对".into());
         }

@@ -133,6 +133,9 @@ fn include_file_report(
     mid: i64,
     context: &mut Vec<V>,
 ) -> Result<()> {
+    if crate::auto_project::previous_turn(db, chat, project, profile)? != Some(mid) {
+        return Ok(());
+    }
     let rows = list(
         db,
         "SELECT substr(u.body,1,4000) request,substr(m.body,1,24000) report
@@ -141,8 +144,7 @@ fn include_file_report(
          JOIN extras x ON x.mid=m.id AND x.tool='code' AND x.profile=?3
          JOIN chats c ON c.id=m.chat AND c.folder=k.project
          JOIN projects p ON p.id=c.folder AND p.root<>''
-         WHERE m.chat=?1 AND m.id=?4 AND m.user=0 AND m.state='done' AND u.state='done'
-           AND m.id=(SELECT max(id) FROM messages WHERE chat=?1)",
+         WHERE m.chat=?1 AND m.id=?4 AND m.user=0 AND m.state='done' AND u.state='done'",
         params![chat, project, profile, mid],
     )?;
     if let Some(previous) = rows.get(0) {
@@ -480,15 +482,17 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
         files.truncate(persisted.len());
     }
     let latest = json!({"user":true,"body":request_body,"files":files,"images":images});
-    let mut context = if !selected && automatic.as_ref().is_some_and(|p| p.bound()) {
-        let mut context =
-            crate::agent::scoped_history(&tx, &key, &folder, latest, None, Some(profile_id))?;
-        let preceding: Option<i64> = tx
-            .query_row("SELECT MAX(id) FROM messages WHERE chat=?", [&key], |r| {
-                r.get(0)
-            })
-            .map_err(err)?;
-        if let Some(previous) = preceding {
+    let mut context = if let Some(pending) = automatic.as_ref().filter(|_| !selected) {
+        let web_root = pending.previous_web_root(&tx);
+        let mut context = crate::agent::scoped_history(
+            &tx,
+            &key,
+            &folder,
+            latest,
+            web_root.as_deref(),
+            Some(profile_id),
+        )?;
+        if let Some(previous) = pending.previous_mid.filter(|_| web_root.is_none()) {
             include_file_report(&tx, &key, &folder, profile_id, previous, &mut context)?;
         }
         context
@@ -554,9 +558,13 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
             config,
             if original.is_empty() { body } else { original },
         )?;
+    } else if automatic.is_some() && !selected {
+        save_automatic_retry(&tx, mid, a)?;
     } else if a["codeAgent"] == false && tool.is_empty() {
         tx.execute("INSERT INTO chat_only(mid) VALUES(?)", [mid])
             .map_err(err)?;
+    } else if let Some(source) = a["retryWorkflowFrom"].as_i64() {
+        preserve_workflow_origin(&tx, mid, source)?;
     }
     if bound {
         tx.execute("INSERT INTO message_scope(mid,kind) VALUES(?,'run')", [mid])
@@ -1289,6 +1297,138 @@ pub fn tick(app: &AppHandle) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn retry_fixture() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        crate::store::setup(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO folders(id,kind) VALUES('p','project');
+             INSERT INTO projects(id,root) VALUES('p','root');
+             INSERT INTO chats(id,folder,profile) VALUES('c','p','ai');
+             INSERT INTO messages(id,chat,user,body,state,files,images) VALUES
+             (1,'c',1,'继续','done','[{\"name\":\"note\"}]','[{\"data\":\"pic\"}]'),
+             (2,'c',0,'','running','[]','[]');
+             INSERT INTO extras(mid,tool,profile) VALUES(2,'project-pending','ai');",
+        )
+        .unwrap();
+        db
+    }
+
+    fn record_retry(db: &Connection) {
+        save_automatic_retry(
+            db,
+            2,
+            &json!({"agentProject":"p","agentRoot":"root","agentApproval":"ask",
+                    "startPaths":["src/test.ts"]}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn automatic_retry_restores_only_the_validated_decision_scope() {
+        for state in ["failed", "stopped", "interrupted"] {
+            let db = retry_fixture();
+            record_retry(&db);
+            if state == "interrupted" {
+                crate::store::setup(&db).unwrap();
+            } else {
+                db.execute("UPDATE messages SET state=? WHERE id=2", [state])
+                    .unwrap();
+                db.execute("UPDATE extras SET tool='' WHERE mid=2", [])
+                    .unwrap();
+            }
+            let request = retry_request(&db, 2).unwrap();
+            assert_eq!(request["autoProject"], true);
+            assert_eq!(request["body"], "继续");
+            assert_eq!(request["files"][0]["name"], "note");
+            assert_eq!(request["images"][0]["data"], "pic");
+            assert_eq!(request["startPaths"], json!(["src/test.ts"]));
+            let begin = || crate::auto_project::Pending::begin(&db, "p", &request);
+            assert!(begin().is_ok());
+            db.execute("UPDATE projects SET root='different'", [])
+                .unwrap();
+            assert!(begin().is_err());
+            db.execute("UPDATE projects SET root='root'", []).unwrap();
+            crate::store::save_pref(&db, "approval", &json!("fullAccess")).unwrap();
+            assert!(begin().is_err());
+            db.execute("UPDATE chats SET profile='other'", []).unwrap();
+            assert!(retry_request(&db, 2).is_err());
+            db.execute("UPDATE chats SET profile='ai',folder='other'", [])
+                .unwrap();
+            assert!(retry_request(&db, 2).is_err());
+        }
+    }
+
+    #[test]
+    fn retry_never_promotes_plain_chat_or_an_older_unmarked_request() {
+        let mut db = retry_fixture();
+        db.execute_batch(
+            "UPDATE messages SET state='failed' WHERE id=2;
+             UPDATE extras SET tool='' WHERE mid=2;",
+        )
+        .unwrap();
+        for explicit in [false, true] {
+            if explicit {
+                db.execute("INSERT INTO chat_only VALUES(2)", []).unwrap();
+            }
+            let request = retry_request(&db, 2).unwrap();
+            assert_eq!(request["codeAgent"], false);
+            assert!(request["autoProject"].is_null());
+            let messages =
+                crate::store::query(&mut db, &json!({"op":"messages","id":"c"})).unwrap();
+            for i in 0..2 {
+                assert_eq!(messages[i]["chatOnly"], i64::from(explicit));
+                assert_eq!(messages[i]["autoWorkflow"], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn completed_answers_and_selected_workflows_discard_automatic_retry_paths() {
+        for (tool, office) in [("", false), ("agent", false), ("", true)] {
+            let mut db = retry_fixture();
+            record_retry(&db);
+            if office {
+                db.execute("UPDATE messages SET workflow=4", []).unwrap();
+            } else if tool.is_empty() {
+                db.execute("UPDATE messages SET state='done' WHERE id=2", [])
+                    .unwrap();
+            }
+            db.execute("UPDATE extras SET tool=? WHERE mid=2", [tool])
+                .unwrap();
+            assert_eq!(
+                list(&db, "SELECT * FROM automatic_retries", []).unwrap(),
+                json!([])
+            );
+            let messages =
+                crate::store::query(&mut db, &json!({"op":"messages","id":"c"})).unwrap();
+            for i in 0..2 {
+                assert_eq!(messages[i]["chatOnly"], 0);
+                assert_eq!(messages[i]["autoWorkflow"], i64::from(office));
+            }
+            if office {
+                db.execute("UPDATE messages SET state='failed' WHERE id=2", [])
+                    .unwrap();
+                let request = retry_request(&db, 2).unwrap();
+                assert_eq!(request["workflow"], 4);
+                assert!(request["autoProject"].is_null());
+                db.execute_batch(
+                    "INSERT INTO messages(id,chat,user,workflow,state) VALUES
+                       (3,'c',1,4,'done'),(4,'c',0,4,'running'),
+                       (5,'c',1,4,'done'),(6,'c',0,4,'failed');",
+                )
+                .unwrap();
+                preserve_workflow_origin(&db, 4, request["retryWorkflowFrom"].as_i64().unwrap())
+                    .unwrap();
+                let messages =
+                    crate::store::query(&mut db, &json!({"op":"messages","id":"c"})).unwrap();
+                assert_eq!(messages[2]["autoWorkflow"], 1);
+                assert_eq!(messages[3]["autoWorkflow"], 1);
+                assert_eq!(messages[4]["autoWorkflow"], 0);
+                assert!(retry_request(&db, 6).unwrap()["retryWorkflowFrom"].is_null());
+            }
+        }
+    }
+
     #[test]
     fn project_followup_only_reuses_the_matching_file_report() {
         let db = Connection::open_in_memory().unwrap();
@@ -1621,19 +1761,89 @@ pub(crate) fn interval(at: i64, current: i64, minutes: i64) -> Option<i64> {
     let period = minutes.clamp(1, 525600) * 60000;
     at.checked_add((1 + (current.saturating_sub(at) / period).max(0)).checked_mul(period)?)
 }
-pub fn retry(app: &AppHandle, db: &mut Connection, mid: i64) -> Result<V> {
-    let rows=list(db,"SELECT m.chat,c.profile,u.body,u.files,u.images,u.workflow FROM messages m JOIN chats c ON m.chat=c.id JOIN messages u ON u.id=m.id-1 AND u.chat=m.chat AND u.user=1 LEFT JOIN extras x ON x.mid=m.id WHERE m.id=? AND m.state IN('failed','stopped') AND m.user=0 AND coalesce(x.tool,'')='' AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=m.id) AND NOT EXISTS(SELECT 1 FROM runs WHERE mid=m.id)",[mid])?;
+fn save_automatic_retry(db: &Connection, mid: i64, request: &V) -> Result<()> {
+    db.execute(
+        "INSERT INTO automatic_retries(mid,project,root,approval,paths) VALUES(?,?,?,?,?)",
+        params![
+            mid,
+            text(request, "agentProject"),
+            text(request, "agentRoot"),
+            text(request, "agentApproval"),
+            request["startPaths"].to_string()
+        ],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+// An office retry keeps the selected template for generation, but editing its
+// text later must not turn a model decision into a user-selected template.
+fn preserve_workflow_origin(db: &Connection, mid: i64, source: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO automatic_workflows(mid)
+         SELECT m.id FROM messages m JOIN messages s ON s.id=?2
+         JOIN automatic_workflows w ON w.mid=s.id
+         WHERE m.id=?1 AND m.chat=s.chat AND m.workflow=s.workflow
+           AND m.user=0 AND s.state IN ('failed','stopped')",
+        params![mid, source],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+fn retry_request(db: &Connection, mid: i64) -> Result<V> {
+    let rows = list(
+        db,
+        "SELECT m.chat,c.profile,c.folder,u.body,u.files,u.images,u.workflow,
+                x.profile original_profile,r.project,r.root,r.approval,r.paths,w.mid auto_workflow
+         FROM messages m JOIN chats c ON m.chat=c.id
+         JOIN messages u ON u.id=m.id-1 AND u.chat=m.chat AND u.user=1
+         LEFT JOIN extras x ON x.mid=m.id
+         LEFT JOIN automatic_workflows w ON w.mid=m.id
+         LEFT JOIN automatic_retries r ON r.mid=m.id
+           AND NOT EXISTS(SELECT 1 FROM chat_only WHERE mid=m.id)
+         WHERE m.id=? AND m.state IN ('failed','stopped') AND m.user=0
+           AND coalesce(x.tool,'')=''
+           AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=m.id)
+           AND NOT EXISTS(SELECT 1 FROM runs WHERE mid=m.id)",
+        [mid],
+    )?;
     let row = &rows[0];
     if row.is_null() {
         return Err("此任务需在原会话中重新核对".into());
     }
     let files: V = serde_json::from_str(text(row, "files")).map_err(err)?;
     let images: V = serde_json::from_str(text(row, "images")).map_err(err)?;
-    start(
-        app,
-        db,
-        &json!({"id":row["chat"],"profile":row["profile"],"body":row["body"],"workflow":row["workflow"],"files":files,"images":images}),
-    )
+    let mut request = json!({
+        "id":row["chat"], "profile":row["profile"], "body":row["body"],
+        "workflow":row["workflow"], "files":files, "images":images
+    });
+    if !row["auto_workflow"].is_null() {
+        request["retryWorkflowFrom"] = row["auto_workflow"].clone();
+    } else if row["workflow"].is_null() {
+        if row["project"].is_null() {
+            // Preserve explicit chat-only mode. Legacy requests with unknown
+            // routing must not acquire tool permissions on retry either.
+            request["codeAgent"] = false.into();
+        } else {
+            if row["profile"] != row["original_profile"] || row["folder"] != row["project"] {
+                return Err("会话项目或模型连接已变化，请回原会话核对后重新发送".into());
+            }
+            // start() rechecks the saved root and approval under the write
+            // lock and issues a fresh decision ticket. Never replay an action.
+            request["autoProject"] = true.into();
+            request["agentProject"] = row["project"].clone();
+            request["agentRoot"] = row["root"].clone();
+            request["agentApproval"] = row["approval"].clone();
+            request["startPaths"] = serde_json::from_str(text(row, "paths")).map_err(err)?;
+        }
+    }
+    Ok(request)
+}
+
+pub fn retry(app: &AppHandle, db: &mut Connection, mid: i64) -> Result<V> {
+    let request = retry_request(db, mid)?;
+    start(app, db, &request)
 }
 
 // Legacy rate snapshot from 488c705. Unknown hosts and models remain unpriced.

@@ -411,6 +411,10 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
    let mut page=list(db,"SELECT * FROM (SELECT id,user,body,created,model,state,notice,workflow,coalesce((SELECT m.favorite FROM message_scope s JOIN messages m ON m.id=s.source WHERE s.mid=messages.id AND s.kind='delivery'),favorite) favorite,input,output,elapsed,
     (SELECT source FROM message_scope WHERE mid=messages.id AND kind='delivery') source,
     (SELECT receipt FROM code_reviews WHERE mid=messages.id) reviewId,
+    EXISTS(SELECT 1 FROM chat_only k JOIN messages r ON r.id=k.mid AND r.chat=messages.chat
+       WHERE k.mid=messages.id+messages.user AND r.user=0) chatOnly,
+    EXISTS(SELECT 1 FROM automatic_workflows w JOIN messages r ON r.id=w.mid AND r.chat=messages.chat
+       WHERE w.mid=messages.id+messages.user AND r.user=0) autoWorkflow,
     (SELECT a.mode FROM agent_runs a JOIN chats c ON c.id=messages.chat AND c.folder=a.project
        LEFT JOIN projects p ON p.id=c.folder AND p.root=a.root AND p.root<>'' WHERE a.mid=messages.id AND
        (p.root IS NOT NULL OR (a.mode='web' AND EXISTS(SELECT 1 FROM extras e WHERE e.mid=a.mid AND e.profile=c.profile)))) projectMode,

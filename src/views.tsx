@@ -1810,7 +1810,12 @@ export function Tasks(props: TaskViewProps) {
                     info("请在原会话重新选择工具并核对附件");
                     return;
                   }
-                  if (await confirm("使用当前会话模型重试原请求，包括附件？")) {
+                  if (
+                    await confirm(
+                      "使用当前会话模型，按原模式重试请求（含附件）？自动模式下，AI 可在当前授权范围内使用工具。",
+                      { confirmLabel: "重试" },
+                    )
+                  ) {
                     await api("retry", { mid: t.id });
                     open(t.chat);
                   }

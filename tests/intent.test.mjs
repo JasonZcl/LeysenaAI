@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { matchingJobs, removalName } from "../src/intent.ts";
+import { scheduleCandidates } from "../src/intent.ts";
 import { projectConversationPayload } from "../src/actions.ts";
 import {
   assertDecisionInput,
@@ -144,23 +144,23 @@ test("office requests reach the model without a locally selected output format",
 test("questions, outlines and code requests preserve the user's wording", () => {
   for (const body of ordinary) assertDecisionInput(body);
 });
-test("Recognize a single scheduled task in this chat", () => {
-  for (const [s, name] of [
-    ["删除这个定时任务", ""],
-    ["帮我把绑定到这个会话的定时任务删掉", ""],
-    ["删除定时任务", ""],
-    ["删除当前对话的定时任务", ""],
-    ["请移除本会话里绑定的定时计划。", ""],
-    ["把定时任务「股票」删除", "股票"],
-    ["删除股票定时任务", "股票"],
-    ["帮我删除定时任务每日简报", "每日简报"],
-    ["请将本对话的定时任务 “PingCode 日报” 删掉", "PingCode 日报"],
-  ]) {
-    assert.equal(removalName(s), name, s);
+test("schedule requests in any language reach the model unchanged", () => {
+  for (const s of [
+    "删除这个定时任务",
+    "帮我把绑定到这个会话的定时任务删掉",
+    "删除定时任务",
+    "删除当前对话的定时任务",
+    "请移除本会话里绑定的定时计划。",
+    "把定时任务「股票」删除",
+    "删除股票定时任务",
+    "帮我删除定时任务每日简报",
+    "请将本对话的定时任务 “PingCode 日报” 删掉",
+    "Retire the weather report from this conversation",
+    "朝のリマインダーを削除して",
+  ])
     assertDecisionInput(s);
-  }
 });
-test("Refuse negated, ambiguous or unrelated removal requests", () => {
+test("negated, ambiguous or unrelated removal requests also reach the model unchanged", () => {
   for (const s of [
     "删除",
     "删掉它",
@@ -183,23 +183,18 @@ test("Refuse negated, ambiguous or unrelated removal requests", () => {
     "把所有定时任务删掉",
     "删除这两个定时任务",
     "删除定时任务\n然后通知我",
-  ]) {
-    assert.equal(removalName(s), null, s);
+  ])
     assertDecisionInput(s);
-  }
 });
-test("Never substitute a different task for a missing name", () => {
+test("the removal dialog can only offer plans bound to the current chat", () => {
   const jobs = [
     { name: "股票", delivery: "a" },
     { name: "股票", delivery: "b" },
     { name: "股票周报", delivery: "a" },
+    { name: "天气", delivery: "" },
+    { name: "任务" },
   ];
-  assert.deepEqual(matchingJobs(jobs, "a", "删除股票定时任务"), [jobs[0]]);
-  assert.deepEqual(matchingJobs(jobs, "a", "删除定时任务「天气」"), []);
-  assert.deepEqual(matchingJobs(jobs, "a", "删除当前会话的定时任务"), [
-    jobs[0],
-    jobs[2],
-  ]);
-  assert.deepEqual(matchingJobs(jobs, "", "删除定时任务"), []);
-  assertDecisionInput("把之前的定时任务绑定到这个会话里");
+  assert.deepEqual(scheduleCandidates(jobs, "a", "remove"), [jobs[0], jobs[2]]);
+  assert.deepEqual(scheduleCandidates(jobs, "b", "remove"), [jobs[1]]);
+  assert.deepEqual(scheduleCandidates(jobs, "", "remove"), []);
 });

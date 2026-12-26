@@ -116,16 +116,23 @@ function TextOutput({
     </>
   ) : null;
 }
-function DelegateResult({ result }: { result: string }) {
+function DelegateResult({
+  result,
+  kind = "result",
+}: {
+  result: string;
+  kind?: "task" | "result";
+}) {
   const [open, expand] = useState(false);
   return (
     <details
       className="projectDelegateResult"
+      data-delegate-detail={kind}
       onToggle={(event) => expand(event.currentTarget.open)}
     >
       <summary>
         <ChevronRight aria-hidden="true" />
-        查看结果
+        {kind === "task" ? "查看分工" : "查看结果"}
       </summary>
       {open && <TextOutput value={result} />}
     </details>
@@ -148,9 +155,7 @@ function DelegateOutput({
   return (
     <div className="projectDelegate" data-delegate-children>
       {!children.length && tasks.length > 0 && step.state === "running" && (
-        <p className="projectRunHint">
-          共 {tasks.length} 项分工，在「会话摘要 → 子智能体」查看实时进度。
-        </p>
+        <p className="projectRunHint">正在启动 {tasks.length} 项分工…</p>
       )}
       {children.length > 0 && (
         <div className="projectDelegateCounts">
@@ -187,16 +192,24 @@ function DelegateOutput({
                       {status.label} · {child.steps} 步
                     </small>
                   </div>
+                  {child.currentStep && (
+                    <p
+                      className="projectDelegateCurrent"
+                      title={child.currentStep}
+                    >
+                      {child.currentStep}
+                    </p>
+                  )}
                   {child.task && (
-                    <p className="projectDelegateTask">{child.task}</p>
+                    <DelegateResult result={child.task} kind="task" />
                   )}
                   {child.result ? (
                     <DelegateResult result={child.result} />
-                  ) : (
+                  ) : !child.currentStep || child.state !== "running" ? (
                     <small className="projectRunHint">
                       {subagentResultPlaceholder(child.state)}
                     </small>
-                  )}
+                  ) : null}
                 </section>
               );
             })
@@ -206,7 +219,7 @@ function DelegateOutput({
                   <UsersRound aria-hidden="true" />
                   <strong>{task.name}</strong>
                 </div>
-                <p className="projectDelegateTask">{task.task}</p>
+                <DelegateResult result={task.task} kind="task" />
               </section>
             ))}
       </div>
@@ -700,9 +713,29 @@ export function ProjectRun({
   const steps = run?.steps ?? [];
   const active = state === "running" && (run?.active ?? true);
   const last = steps.at(-1);
+  const childSteps = steps.reduce(
+    (total, step) =>
+      total +
+      (step.tool === "delegate"
+        ? delegateChildren(step.input, step.output).reduce(
+            (sum, child) => sum + child.steps,
+            0,
+          )
+        : 0),
+    0,
+  );
   const waiting = active && last?.state === "waiting";
   const progress = active ? run?.progress : null;
   const status = active ? projectStatus(progress, last) : null;
+  const liveChildren =
+    last?.tool === "delegate" && last.state === "running"
+      ? delegateChildren(last.input, last.output)
+      : [];
+  const liveCounts = subagentCounts(liveChildren, !!progress?.paused);
+  const delegateStatus =
+    active && !progress?.paused && liveCounts.running > 0
+      ? `${liveCounts.running} 个子任务运行中`
+      : null;
   const root = displayProjectPath(run?.root || "");
   const summary = useMemo(
     () => (run && !active ? summarizeProjectChanges(run.steps) : null),
@@ -760,6 +793,7 @@ export function ProjectRun({
   function browserPanel(step: Step) {
     const names: Record<string, string> = {
       open: "打开网页",
+      open_external: "打开网页",
       login: "手动登录或验证",
       download: "下载文件",
       save_html: "保存静态网页",
@@ -777,6 +811,8 @@ export function ProjectRun({
     const op = typeof step.input?.op === "string" ? step.input.op : "";
     const known = Object.prototype.hasOwnProperty.call(names, op);
     const name = known ? names[op] : "浏览器操作";
+    const external = op === "open_external";
+    const opening = external || op === "open";
     const origin =
       typeof step.input?.origin === "string" ? step.input.origin : "";
     const waitingForReview = active && step.state === "waiting";
@@ -784,27 +820,53 @@ export function ProjectRun({
     const tabId =
       typeof step.input?.tabId === "number" ? step.input.tabId : undefined;
     // Approval must use the live native plan, not the model's description
-    // or the redacted history receipt. Never turn missing details into consent.
+    // or the redacted history receipt. External opens never own a WebView tab.
+    const sameOrigin =
+      !!origin &&
+      candidate &&
+      candidate.op !== "tabs" &&
+      candidate.op !== "close" &&
+      candidate.origin === origin;
+    const correctTarget = external
+      ? step.input?.tabId === undefined &&
+        candidate?.tabId === undefined &&
+        sameOrigin
+      : op === "tabs" ||
+        (tabId && candidate?.tabId === tabId && (op === "close" || sameOrigin));
     const review =
       known &&
       candidate?.tool === "browser" &&
       candidate.op === op &&
-      (candidate.op === "tabs" ||
-        (tabId &&
-          candidate.tabId === tabId &&
-          (candidate.op === "close" ||
-            (origin && candidate.origin === origin))))
+      correctTarget
         ? candidate
         : undefined;
+    function matchesOpenUrl(raw: unknown) {
+      if (typeof raw !== "string" || !origin) return false;
+      try {
+        const url = new URL(raw);
+        return (
+          (url.protocol === "https:" || url.protocol === "http:") &&
+          !url.username &&
+          !url.password &&
+          url.origin === origin
+        );
+      } catch {
+        return false;
+      }
+    }
     const target =
       review?.op === "click" ||
       review?.op === "download" ||
       review?.op === "fill"
         ? review.target
         : undefined;
+    const openUrl =
+      review?.op === "open" || review?.op === "open_external"
+        ? review.url
+        : undefined;
     const ready = Boolean(
       review &&
-      (review.op !== "open" || review.url) &&
+      (!opening || matchesOpenUrl(openUrl)) &&
       (review.op !== "fill" || typeof review.text === "string") &&
       (review.op !== "scroll" ||
         review.direction === "up" ||
@@ -818,26 +880,26 @@ export function ProjectRun({
           (review.op !== "fill" || target.editable))),
     );
     const data = (step.output ?? {}) as Record<string, unknown>;
+    const hints: Record<string, string> = {
+      open_external:
+        "将在电脑的系统默认浏览器中打开此地址，可使用该浏览器已有的登录环境。不会创建 LeysenaAI 内置窗口，AI 无法读取或控制该页面。",
+      open: "将在 LeysenaAI 内置浏览器的新窗口中访问此地址。网页可能发生重定向，读取页面内容需要另行批准。",
+      login:
+        "请先在内置浏览器完成登录或验证，回到目标页面后再点继续。确认后会把当前可见页面的快照发送给本轮模型。请勿在聊天中发送密码或验证码。",
+      download:
+        "仅允许此元素触发一次下载，保存到本会话的独立目录。请核对站点和按钮，下载内容可由本轮模型读取。",
+      save_html:
+        "将当前独立页面的静态副本保存在本会话目录，不包含完整应用逻辑。",
+      snapshot:
+        "批准后，当前页面的标题、可见文字和交互元素将发送给本轮模型。请先检查页面是否包含个人信息或其他敏感内容。",
+      fill: "网页可能立即接收输入内容。请勿批准填写密码、验证码、密钥或其他敏感信息。",
+      click:
+        "点击可能提交表单、发布内容或改变账号状态。请在浏览器窗口核对目标，网页操作不能通过文件撤销恢复。",
+      close: "仅关闭指定标签页，未保存的网页内容可能丢失。",
+      tabs: "将本轮标签页的编号、站点和活动状态发送给模型，不含网页正文和完整网址。",
+    };
     const hint =
-      op === "login"
-        ? "请先在独立浏览器完成登录或验证，回到目标页面后再点继续。确认后会把当前可见页面的快照发送给本轮模型。请勿在聊天中发送密码或验证码。"
-        : op === "download"
-          ? "仅允许此元素触发一次下载，保存到本会话的独立目录。请核对站点和按钮，下载内容可由本轮模型读取。"
-          : op === "save_html"
-            ? "将当前独立页面的静态副本保存在本会话目录，不包含完整应用逻辑。"
-            : op === "snapshot"
-              ? "批准后，当前页面的标题、可见文字和交互元素将发送给本轮模型。请先检查页面是否包含个人信息或其他敏感内容。"
-              : op === "fill"
-                ? "网页可能立即接收输入内容。请勿批准填写密码、验证码、密钥或其他敏感信息。"
-                : op === "click"
-                  ? "点击可能提交表单、发布内容或改变账号状态。请在浏览器窗口核对目标，网页操作不能通过文件撤销恢复。"
-                  : op === "open"
-                    ? "将在新的独立窗口访问此地址。网页可能发生重定向，读取页面内容需要另行批准。"
-                    : op === "close"
-                      ? "仅关闭指定标签页，未保存的网页内容可能丢失。"
-                      : op === "tabs"
-                        ? "将本轮标签页的编号、站点和活动状态发送给模型，不含网页正文和完整网址。"
-                        : "仅允许本次浏览器操作。读取页面内容需要另行批准。";
+      hints[op] ?? "仅允许本次浏览器操作。读取页面内容需要另行批准。";
     return {
       ready,
       name,
@@ -846,23 +908,24 @@ export function ProjectRun({
           <div className="projectBrowserHeading">
             <ShieldCheck aria-hidden="true" />
             <strong>
-              独立浏览器 · {name}
-              {tabId ? " #" + tabId : ""}
+              {external ? "系统默认浏览器" : "独立浏览器（LeysenaAI 内置）"} ·{" "}
+              {name}
+              {!external && tabId ? " #" + tabId : ""}
             </strong>
           </div>
           {origin && (
             <div className="projectBrowserField">
               <small>
-                {op === "open" || op === "switch" ? "目标站点" : "当前站点"}
+                {opening || op === "switch" ? "目标站点" : "当前站点"}
               </small>
               <bdi dir="ltr">{origin}</bdi>
             </div>
           )}
-          {ready && review?.op === "open" && (
+          {ready && openUrl && (
             <div className="projectBrowserField">
               <small>完整访问地址</small>
               <pre className="projectRunOutput" dir="ltr">
-                {review.url}
+                {openUrl}
               </pre>
             </div>
           )}
@@ -1135,7 +1198,7 @@ export function ProjectRun({
                     alt=""
                   />
                 )}
-              {status?.label}
+              {delegateStatus || status?.label}
             </span>
           )}
           {!active && state !== "done" && state !== "running" && (
@@ -1143,7 +1206,9 @@ export function ProjectRun({
           )}
           <RunTime created={created} elapsed={elapsed} active={active} />
           {steps.length > 0 ? (
-            <span>{steps.length} 步</span>
+            <span>
+              {steps.length} 步{childSteps > 0 && ` · 子任务 ${childSteps} 步`}
+            </span>
           ) : (
             !active && <span>{run ? "未执行操作" : "执行记录"}</span>
           )}

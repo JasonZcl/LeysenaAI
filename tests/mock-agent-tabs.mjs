@@ -68,7 +68,7 @@ export function mockAgentTabs(data, res) {
   try {
     const current = messages.at(-1).content;
     const valid =
-      messages[0].content.includes("本轮为独立浏览模式") &&
+      messages[0].content.includes("本轮为浏览器模式，只允许 browser 和 finish") &&
       (!count ||
         matchesResult(count, JSON.parse(current.slice(current.indexOf("{")))));
     if (!valid) throw Error("unexpected operation");
@@ -83,11 +83,7 @@ export function mockAgentTabs(data, res) {
   const event = JSON.stringify({
     choices: [{ delta: { content }, finish_reason: "stop" }],
   });
-  const send = () => {
-    res.writeHead(200, { "Content-Type": "text/event-stream" });
-    res.end("data: " + event + "\n\ndata: [DONE]\n\n");
-  };
-  // Opening a native view returns before its initial page load event.
-  if (steps[count - 1]?.op === "open") setTimeout(send, 300);
-  else send();
+  // Return immediately, including after open, to exercise initial page readiness.
+  res.writeHead(200, { "Content-Type": "text/event-stream" });
+  res.end("data: " + event + "\n\ndata: [DONE]\n\n");
 }

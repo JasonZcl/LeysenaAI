@@ -1,14 +1,13 @@
-import { api, type Job, type Draft, when, repeats } from "./core";
+import { api, type Job, when, repeats } from "./core";
 import { useState } from "react";
 import { Modal } from "./views";
 import { confirm } from "./dialogs";
-import { bindingJobs, matchingJobs } from "./intent";
+import { scheduleCandidates } from "./intent";
 export { scheduleDraft } from "./timing";
 export function BindJobs({
   jobs,
   folder,
   chat,
-  body,
   mode,
   close,
   done,
@@ -16,23 +15,13 @@ export function BindJobs({
   jobs: Job[];
   folder: string;
   chat: string;
-  body: string;
   mode: "list" | "bind" | "remove";
   close: () => void;
   done: (chat: string) => void;
 }) {
-  const [list] = useState(() =>
-    mode === "remove" ? matchingJobs(jobs, chat, body) : jobs,
-  );
+  const [list] = useState(() => scheduleCandidates(jobs, chat, mode));
   const [error, notice] = useState("");
-  const [ids, pick] = useState(() =>
-    (mode === "bind"
-      ? bindingJobs(list, body)
-      : mode === "remove" && list.length === 1
-        ? list
-        : []
-    ).map((j) => j.id),
-  );
+  const [ids, pick] = useState<string[]>([]);
   return (
     <Modal
       title={

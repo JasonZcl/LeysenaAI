@@ -106,6 +106,8 @@ export type Doc = {
 export type Attachment = { id?: string; name: string; text: string };
 export type Picture = { name: string; mediaType: string; data: string };
 export type Msg = {
+  chatOnly?: number;
+  autoWorkflow?: number;
   fileMode?: "inspect" | "preview" | "apply";
   hasOlder?: boolean;
   projectMode?: string;

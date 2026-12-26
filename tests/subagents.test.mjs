@@ -6,6 +6,7 @@ import {
   delegateTasks,
   delegateChildren,
   subagentCounts,
+  subagentRounds,
   subagentDisplayOrder,
   subagentResultPlaceholder,
   parseSubagentConcurrency,
@@ -249,4 +250,40 @@ test("large batches retain every task while visible ordering prioritizes active 
   assert.equal(order[5].state, "queued");
   assert.equal(subagentCounts(children).queued, 2495);
   assert.equal(children[0].id, size);
+});
+
+test("current turn excludes failed and stopped children from previous attempts", () => {
+  const children = subagents([
+    { id: 15, mid: 64, state: "running", steps: 12 },
+    { id: 14, mid: 64, state: "running", steps: 14 },
+    { id: 13, mid: 64, state: "queued" },
+    { id: 12, mid: 62, state: "failed", steps: 10 },
+    { id: 11, mid: 62, state: "failed", steps: 6 },
+    { id: 10, mid: 61, state: "stopped", steps: 1 },
+  ]);
+  const current = subagentRounds(children, 64);
+  assert.deepEqual(
+    current.current.map((child) => child.id),
+    [15, 14, 13],
+  );
+  assert.deepEqual(
+    current.history.map((child) => child.id),
+    [12, 11, 10],
+  );
+  const counts = subagentCounts(current.current);
+  assert.equal(counts.running, 2);
+  assert.equal(counts.queued, 1);
+  assert.equal(counts.failed, 0);
+  assert.equal(counts.stopped, 0);
+  assert.deepEqual(subagentRounds(children), current);
+});
+
+test("a new parent without children cannot inherit the previous turn's progress", () => {
+  const children = subagents([{ id: 15, mid: 64, state: "failed" }]);
+  const current = subagentRounds(children, 66);
+  assert.deepEqual(current.current, []);
+  assert.deepEqual(current.history, children);
+  assert.equal(current.mid, 66);
+  assert.equal(subagentCounts(current.current).total, 0);
+  assert.deepEqual(subagentRounds([], 66).history, []);
 });

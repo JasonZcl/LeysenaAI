@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 use tauri::{
-    webview::{NewWindowResponse, PermissionResponse},
+    webview::{NewWindowResponse, PageLoadEvent, PermissionResponse},
     AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 use tokio_util::sync::CancellationToken;
@@ -30,6 +30,7 @@ const UNKNOWN_TAB: &str = "浏览器标签页不存在或已关闭，请通过 t
 const STALE: &str = "网页或目标元素已变化，请重新读取页面后再操作";
 const CLOSED: &str = "浏览器窗口已关闭，请重新打开网页";
 const BAD_URL: &str = "只允许普通 HTTPS 网站，或明确指定端口的本机开发预览地址";
+const EXTERNAL_ONLY: &str = "本轮已切换到系统默认浏览器，不能再读取或操作内置页面。";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Scope {
@@ -92,7 +93,7 @@ fn checked_url(raw: &str) -> Result<Url> {
 pub(crate) fn fields(object: &Map<String, V>) -> Result<&'static [&'static str]> {
     let string = |key: &str| object.get(key).and_then(V::as_str).unwrap_or("");
     match string("op") {
-        "open" => {
+        "open" | "open_external" => {
             checked_url(string("url"))?;
             Ok(&["op", "url"])
         }
@@ -200,7 +201,12 @@ struct Tab {
 }
 
 impl Tab {
-    fn create(app: &AppHandle, id: u32, url: Url) -> Result<Self> {
+    fn create(
+        app: &AppHandle,
+        id: u32,
+        url: Url,
+        loaded: Arc<tokio::sync::Notify>,
+    ) -> Result<Self> {
         let allowed = scope(&url).ok_or(BAD_URL)?;
         let navigation_scope = allowed.clone();
         let revision = Arc::new(AtomicU64::new(0));
@@ -210,7 +216,7 @@ impl Tab {
         let label = format!("{PREFIX}{}", uuid::Uuid::new_v4().simple());
         let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
             .title(format!(
-                "LeysenaAI 浏览器 · 标签页 {id} · 网页操作需在主窗口确认"
+                "LeysenaAI 内置浏览器 · 标签页 {id} · 网页操作需在主窗口确认"
             ))
             .inner_size(1150., 810.)
             .min_inner_size(480., 360.)
@@ -222,6 +228,11 @@ impl Tab {
                 }
                 navigation_revision.fetch_add(1, Ordering::SeqCst);
                 true
+            })
+            .on_page_load(move |_, page| {
+                if matches!(page.event(), PageLoadEvent::Finished) && scope(page.url()).is_some() {
+                    loaded.notify_one();
+                }
             })
             .on_new_window(|_, _| NewWindowResponse::Deny)
             .on_permission_request(|_, _| PermissionResponse::Deny)
@@ -366,7 +377,7 @@ impl Snapshot {
         // Rebuild the envelope instead of forwarding arbitrary page-supplied
         // keys such as denied, applied, command or tool to the agent executor.
         let output = json!({
-            "ok":true, "untrusted":true,
+            "ok":true, "untrusted":true, "browser":"embedded",
             "origin":stamp.url.origin().ascii_serialization(),
             "title":page.title, "text":page.text, "elements":page.elements,
             "truncated":page.truncated, "viewport":page.viewport,
@@ -399,6 +410,7 @@ impl Snapshot {
 
 enum Work {
     Open { id: u32, url: Url },
+    OpenExternal { url: Url },
     Tabs,
     Switch { id: u32, stamp: Stamp },
     Close(u32),
@@ -431,6 +443,10 @@ pub(crate) struct Browser {
     // Do not recycle IDs. Even identical URLs and navigation revisions cannot
     // make a plan for a closed tab applicable to its replacement.
     issued: u32,
+    // This transition follows an approved structured open_external action,
+    // including an OS dispatch failure. Failure cannot authorize a fallback.
+    // User text, action titles and URL spelling never select the environment.
+    external_only: bool,
 }
 
 impl Browser {
@@ -462,6 +478,7 @@ impl Browser {
             return Err("浏览器操作包含不支持的字段".into());
         }
         let op = text(action, "op");
+        self.check_environment(op)?;
         if matches!(op, "download" | "save_html") && self.export_root.is_none() {
             return Err("本轮未启用网页导出，请发起网页导出任务后再保存文件".into());
         }
@@ -471,13 +488,17 @@ impl Browser {
                 work: Work::Tabs,
             });
         }
-        if op == "open" {
-            let id = self.next_id()?;
+        if matches!(op, "open" | "open_external") {
             let url = checked_url(text(action, "url"))?;
-            return Ok(Plan {
-                review: json!({"tool":"browser","op":op,"tabId":id,"url":url.as_str(),"origin":url.origin().ascii_serialization()}),
-                work: Work::Open { id, url },
-            });
+            let mut review = json!({"tool":"browser","op":op,"url":url.as_str(),"origin":url.origin().ascii_serialization()});
+            let work = if op == "open_external" {
+                Work::OpenExternal { url }
+            } else {
+                let id = self.next_id()?;
+                review["tabId"] = json!(id);
+                Work::Open { id, url }
+            };
+            return Ok(Plan { review, work });
         }
         let id = if object.contains_key("tabId") {
             tab_id(object)?
@@ -549,6 +570,26 @@ impl Browser {
         })
     }
 
+    fn check_environment(&self, op: &str) -> Result<()> {
+        if self.external_only && !matches!(op, "open_external" | "close") {
+            return Err(EXTERNAL_ONLY.into());
+        }
+        Ok(())
+    }
+
+    fn check_plan_environment(&self, plan: &Plan) -> Result<()> {
+        if self.external_only && !matches!(&plan.work, Work::OpenExternal { .. } | Work::Close(_)) {
+            return Err(EXTERNAL_ONLY.into());
+        }
+        Ok(())
+    }
+
+    fn dispatch_external(&mut self, url: &Url, open: impl FnOnce(&Url) -> Result<V>) -> Result<()> {
+        self.external_only = true;
+        open(url)?;
+        Ok(())
+    }
+
     // The user can also close a window directly. Never silently re-target a
     // pending browser operation to a different page after a native close.
     fn remove_closed(&mut self) {
@@ -569,7 +610,7 @@ impl Browser {
                 json!({"tabId":id,"active":Some(id) == self.active,"origin":origin})
             })
             .collect();
-        json!({"ok":true,"requested":"tabs","activeTabId":self.active,"tabs":tabs})
+        json!({"ok":true,"browser":"embedded","requested":"tabs","activeTabId":self.active,"tabs":tabs})
     }
 
     pub(crate) async fn execute(
@@ -581,6 +622,9 @@ impl Browser {
         if stop.is_cancelled() {
             return Err("已停止项目任务".into());
         }
+        // A plan prepared before switching browsers must not operate an old
+        // WebView after the system-browser choice has taken effect.
+        self.check_plan_environment(&plan)?;
         self.remove_closed();
         match plan.work {
             Work::Tabs => Ok(self.list_tabs()),
@@ -591,21 +635,46 @@ impl Browser {
                 if self.active == Some(id) {
                     self.active = self.tabs.keys().next_back().copied();
                 }
-                Ok(json!({"ok":true,"requested":"close","tabId":id,"activeTabId":self.active}))
+                Ok(
+                    json!({"ok":true,"browser":"embedded","requested":"close","tabId":id,"activeTabId":self.active}),
+                )
+            }
+            Work::OpenExternal { url } => {
+                // Hand the approved URL to the OS. Never create a WebView or
+                // treat successful dispatch as evidence that the page loaded.
+                self.dispatch_external(&url, crate::browser_pane::external)?;
+                Ok(json!({
+                    "ok":true,
+                    "requested":"open_external",
+                    "browser":"system_default",
+                    "origin":url.origin().ascii_serialization(),
+                    "needs_snapshot":false,
+                    "can_read_page":false,
+                    "can_control_page":false,
+                    "message":"已向系统默认浏览器发出打开请求。无法读取或操作该页面，也无法确认加载和登录状态。"
+                }))
             }
             Work::Open { id, url } => {
                 if self.next_id()? != id {
                     return Err(STALE.into());
                 }
                 let origin = url.origin().ascii_serialization();
-                let tab = Tab::create(app, id, url)?;
+                let loaded = Arc::new(tokio::sync::Notify::new());
+                let tab = Tab::create(app, id, url, loaded.clone())?;
                 self.tabs.insert(id, tab);
                 self.issued = id;
                 self.active = Some(id);
-                // Navigation is asynchronous. Only a subsequent snapshot can
-                // establish that the destination loaded successfully.
+                // A fast model can request a snapshot while WebKit still shows
+                // the initial blank document. Wait before planning that step,
+                // without reading the page or relaxing its approval stamp.
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Err("已停止项目任务".into()),
+                    _ = loaded.notified() => (),
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => (),
+                }
                 Ok(
-                    json!({"ok":true,"requested":"open","tabId":id,"origin":origin,"needs_snapshot":true}),
+                    json!({"ok":true,"browser":"embedded","requested":"open","tabId":id,"origin":origin,"needs_snapshot":true}),
                 )
             }
             Work::Switch { id, stamp } => {
@@ -618,7 +687,7 @@ impl Browser {
                 self.active = Some(id);
                 let needs_snapshot = tab.snapshot.as_ref().is_none_or(|s| s.stamp != stamp);
                 Ok(
-                    json!({"ok":true,"requested":"switch","tabId":id,"origin":stamp.url.origin().ascii_serialization(),"needs_snapshot":needs_snapshot}),
+                    json!({"ok":true,"browser":"embedded","requested":"switch","tabId":id,"origin":stamp.url.origin().ascii_serialization(),"needs_snapshot":needs_snapshot}),
                 )
             }
             Work::Page {
@@ -686,10 +755,12 @@ impl Browser {
                         export::static_html(root, &value, stop)?
                     };
                     return Ok(
-                        json!({"ok":true,"requested":op,"tabId":id,"needs_snapshot":true,"path":path,"bytes":bytes}),
+                        json!({"ok":true,"browser":"embedded","requested":op,"tabId":id,"needs_snapshot":true,"path":path,"bytes":bytes}),
                     );
                 }
-                Ok(json!({"ok":true,"requested":op,"tabId":id,"needs_snapshot":true}))
+                Ok(
+                    json!({"ok":true,"browser":"embedded","requested":op,"tabId":id,"needs_snapshot":true}),
+                )
             }
         }
     }
@@ -852,6 +923,135 @@ mod tests {
     }
 
     #[test]
+    fn failed_system_dispatch_cannot_fall_back_to_embedded() {
+        let mut browser = Browser::default();
+        let url = Url::parse("https://example.org/").unwrap();
+        assert_eq!(
+            browser
+                .dispatch_external(&url, |_| Err("系统打开失败".into()))
+                .unwrap_err(),
+            "系统打开失败"
+        );
+        assert_eq!(
+            browser.check_environment("open").unwrap_err(),
+            EXTERNAL_ONLY
+        );
+        assert_eq!(
+            browser.check_environment("snapshot").unwrap_err(),
+            EXTERNAL_ONLY
+        );
+        assert!(browser.check_environment("open_external").is_ok());
+        assert!(browser.check_environment("close").is_ok());
+        assert!(browser.tabs.is_empty());
+    }
+
+    #[test]
+    fn system_browser_choice_blocks_embedded_actions_and_stale_plans() {
+        let mut browser = Browser::default();
+        let internal = browser
+            .plan(&json!({"tool":"browser","op":"open","url":"https://example.org/"}))
+            .unwrap();
+        let external = browser
+            .plan(&json!({"tool":"browser","op":"open_external","url":"https://example.org/"}))
+            .unwrap();
+        browser.external_only = true;
+        for op in [
+            "open",
+            "snapshot",
+            "tabs",
+            "switch",
+            "login",
+            "click",
+            "fill",
+            "scroll",
+            "back",
+            "forward",
+            "reload",
+            "download",
+            "save_html",
+        ] {
+            assert_eq!(browser.check_environment(op).unwrap_err(), EXTERNAL_ONLY);
+        }
+        assert_eq!(
+            browser.check_plan_environment(&internal).unwrap_err(),
+            EXTERNAL_ONLY
+        );
+        assert!(browser.check_plan_environment(&external).is_ok());
+        assert!(browser.check_environment("close").is_ok());
+        assert!(browser
+            .check_plan_environment(&Plan {
+                review: json!({"tool":"browser","op":"close","tabId":1}),
+                work: Work::Close(1),
+            })
+            .is_ok());
+        for url in ["https://example.org/one", "https://example.org/two"] {
+            let plan = browser
+                .plan(&json!({"tool":"browser","op":"open_external","url":url}))
+                .unwrap();
+            assert!(matches!(plan.work, Work::OpenExternal { .. }));
+        }
+        assert!(browser.tabs.is_empty());
+        assert_eq!(browser.active, None);
+        assert_eq!(browser.issued, 0);
+        // A fresh task can still choose either environment.
+        assert!(Browser::default().check_environment("open").is_ok());
+    }
+
+    #[test]
+    fn external_open_is_independent_of_webview_tabs_and_redacts_history() {
+        let mut browser = Browser::default();
+        // A system browser request must not depend on available WebView IDs.
+        browser.issued = u32::MAX;
+        let raw = "https://example.org/project/123?key=private#design";
+        let request = json!({"tool":"browser","op":"open_external","url":raw});
+        let plan = browser.plan(&request).unwrap();
+        assert_eq!(
+            plan.review,
+            json!({
+                "tool":"browser", "op":"open_external",
+                "url":raw, "origin":"https://example.org"
+            })
+        );
+        assert_eq!(
+            plan.receipt(),
+            json!({"tool":"browser","op":"open_external","origin":"https://example.org"})
+        );
+        assert!(matches!(&plan.work, Work::OpenExternal { url } if url.as_str() == raw));
+        assert!(browser.tabs.is_empty());
+        assert_eq!(browser.active, None);
+        assert!(browser
+            .plan(&json!({"tool":"browser","op":"snapshot"}))
+            .is_err());
+        assert!(browser
+            .plan(&json!({"tool":"browser","op":"open","url":raw}))
+            .is_err());
+    }
+
+    #[test]
+    fn external_open_rejects_unsafe_urls_and_unrelated_arguments() {
+        let browser = Browser::default();
+        for url in [
+            "file:///private/example",
+            "javascript:alert(1)",
+            "data:text/html,test",
+            "tauri://localhost",
+            "http://localhost:1420",
+            "https://user:password@example.org/",
+            "https://example.org\n",
+        ] {
+            let request = json!({"tool":"browser","op":"open_external","url":url});
+            assert!(browser.plan(&request).is_err(), "{url}");
+        }
+        for extra in ["tabId", "script", "selector", "command", "text"] {
+            let mut request = json!({
+                "tool":"browser", "op":"open_external", "url":"https://example.org/"
+            });
+            request[extra] = json!(1);
+            assert!(browser.plan(&request).is_err(), "{extra}");
+        }
+    }
+
+    #[test]
     fn tabs_are_addressed_by_positive_host_ids_only() {
         for op in ["switch", "close"] {
             let action = json!({"op":op, "tabId":42});
@@ -908,7 +1108,7 @@ mod tests {
         assert_eq!(
             browser.list_tabs(),
             json!({
-                "ok":true,"requested":"tabs","activeTabId":null,"tabs":[]
+                "ok":true,"browser":"embedded","requested":"tabs","activeTabId":null,"tabs":[]
             })
         );
         browser.issued = u32::MAX;

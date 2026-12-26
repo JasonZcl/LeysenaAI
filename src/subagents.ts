@@ -110,6 +110,22 @@ export function subagentCounts(
   return counts;
 }
 
+// Status totals describe one parent turn. Previous attempts stay accessible as
+// history and must not contribute failures to the currently running task.
+export function subagentRounds(
+  children: readonly Subagent[],
+  runningMid?: number,
+) {
+  const mid =
+    runningMid ??
+    children.reduce((latest, child) => Math.max(latest, child.mid), 0);
+  return {
+    mid,
+    current: children.filter((child) => child.mid === mid),
+    history: children.filter((child) => child.mid !== mid),
+  };
+}
+
 export function subagentDisplayOrder(children: readonly Subagent[]) {
   const rank = (state: SubagentState) =>
     state === "running" ? 0 : state === "queued" ? 1 : 2;

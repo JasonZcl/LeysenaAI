@@ -242,6 +242,12 @@ export async function run() {
       await report("ok");
       return;
     }
+    if (previewMode === "external-browser") {
+      const { checkExternalBrowser } = await import("./smoke-external-browser");
+      await checkExternalBrowser({ wait, button });
+      await report("ok");
+      return;
+    }
     if (previewMode === "web-export") {
       const { checkWebExport } = await import("./smoke-web-export");
       await checkWebExport({ wait, button, set });

@@ -199,6 +199,29 @@ UPDATE agent_children SET state='interrupted',
 CREATE TABLE IF NOT EXISTS chat_only(
  mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
 );
+-- Only a new, explicitly automatic request can opt into a tool-capable retry.
+-- Older rows with an empty tool have no trustworthy record of that choice.
+CREATE TABLE IF NOT EXISTS automatic_retries(
+ mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+ project TEXT NOT NULL,root TEXT NOT NULL,approval TEXT NOT NULL,paths TEXT NOT NULL
+);
+-- A generated office workflow is a result, not an explicit choice to carry
+-- into an edited question. Keep only its message id after activation.
+CREATE TABLE IF NOT EXISTS automatic_workflows(
+ mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+);
+-- A selected tool or a completed answer ends the pending decision. In the
+-- event of an interruption, preserve its original scope for a manual retry.
+CREATE TRIGGER IF NOT EXISTS clear_automatic_retry AFTER UPDATE OF tool ON extras
+WHEN OLD.tool='project-pending' AND (NEW.tool<>'' OR EXISTS(
+ SELECT 1 FROM messages WHERE id=NEW.mid AND (state='done' OR workflow IS NOT NULL)
+))
+BEGIN
+ INSERT INTO automatic_workflows(mid)
+ SELECT id FROM messages WHERE id=NEW.mid AND workflow IS NOT NULL AND NEW.tool='';
+ DELETE FROM automatic_retries WHERE mid=NEW.mid;
+END;
+UPDATE extras SET tool='' WHERE tool='project-pending' AND mid IN (SELECT mid FROM automatic_retries);
 UPDATE agent_steps SET state='interrupted' WHERE state IN ('waiting','approved','running');
 CREATE TRIGGER IF NOT EXISTS protect_agent_root BEFORE UPDATE OF root ON projects
 WHEN OLD.root IS NOT NEW.root AND EXISTS(

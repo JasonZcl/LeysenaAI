@@ -217,6 +217,17 @@ export async function checkSubagents({
     () => !!control(turn) && !!control('[aria-label="展开摘要"]'),
     "subagents-project-run",
   );
+  await wait(
+    () =>
+      document.querySelectorAll(
+        turn + ' [data-delegate-child][data-state="running"]',
+      ).length === 2 &&
+      control(turn + ' [data-delegate-count="running"]')?.textContent ===
+        "运行中 2",
+    "subagents-inline-live",
+  );
+  if (document.querySelector(turn + ' [data-delegate-detail="task"][open]'))
+    throw Error("task instructions obscured live progress");
   control('[aria-label="展开摘要"]')!.click();
   await wait(() => rows("running").length === 2, "subagents-summary-live");
   await api("pause", first);
@@ -272,12 +283,17 @@ export async function checkSubagents({
   await wait(
     () =>
       completed.every(
-        (child) => !!control(details(child.id) + " details summary"),
+        (child) =>
+          !!control(
+            details(child.id) + ' [data-delegate-detail="result"] summary',
+          ),
       ),
     "subagents-delegate-details",
   );
   for (const child of completed)
-    control(details(child.id) + " details summary")!.click();
+    control(
+      details(child.id) + ' [data-delegate-detail="result"] summary',
+    )!.click();
   await wait(
     () =>
       document.querySelectorAll(delegate + " [data-delegate-child]").length ===
@@ -442,6 +458,34 @@ export async function checkSubagents({
     () => signal("batch-cancelled"),
     "subagents-batch-cancelled-no-extra-requests",
   );
+  const repeated = await send("子任务重复读取收尾核对");
+  await wait(async () => {
+    const message = await result(repeated);
+    if (message.state === "running") return false;
+    if (
+      message.state !== "done" ||
+      message.body !== "已收到收尾报告，已有证据和未验证事项均已保留"
+    )
+      throw Error("bounded child did not return a report: " + message.body);
+    const current = await status(repeated);
+    if (current?.active) return false;
+    const { children } = await activity(repeated);
+    const child = children[0];
+    const report = current?.steps[0]?.output?.children?.[0];
+    if (
+      children.length !== 1 ||
+      child.state !== "done" ||
+      child.steps !== 5 ||
+      !child.finished ||
+      !child.result.includes("连续读取未获得新信息") ||
+      !child.result.includes("demo.rs 初始值 before") ||
+      !child.result.includes("尚未进行修改或运行测试") ||
+      current?.steps[0]?.state !== "done" ||
+      report?.result !== child.result
+    )
+      throw Error("bounded child left incomplete state or lost its evidence");
+    return true;
+  }, "subagents-repeat-summary-returned-to-parent");
   if (
     JSON.stringify((await activity(first)).children) !==
     JSON.stringify(completed)

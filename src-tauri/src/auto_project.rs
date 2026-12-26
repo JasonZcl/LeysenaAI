@@ -32,10 +32,29 @@ pub(crate) struct Pending {
     approval: String,
     profile: String,
     ticket: String,
+    pub previous_mid: Option<i64>,
     previous_mode: String,
     web_prompt: String,
     selected: bool,
     paths: Vec<String>,
+}
+
+// An interrupted model selection never started a tool or supplied an answer.
+// Retrying it should see the same preceding exchange, within the same scope.
+pub(crate) fn previous_turn(
+    db: &Connection,
+    chat: &str,
+    project: &str,
+    profile: &str,
+) -> Result<Option<i64>> {
+    db.query_row(
+        "SELECT max(m.id) FROM messages m WHERE m.chat=?1 AND m.user=0
+         AND NOT EXISTS(SELECT 1 FROM automatic_retries t JOIN extras x ON x.mid=t.mid
+           WHERE t.mid=m.id AND t.project=?2 AND x.profile=?3 AND m.state IN ('failed','stopped'))",
+        params![chat, project, profile],
+        |row| row.get(0),
+    )
+    .map_err(err)
 }
 
 impl Pending {
@@ -89,6 +108,7 @@ impl Pending {
             approval: text(a, "agentApproval").into(),
             profile: text(a, "profile").into(),
             ticket: uuid::Uuid::new_v4().simple().to_string(),
+            previous_mid: None,
             previous_mode: String::new(),
             web_prompt: text(a, "webPrompt").into(),
             paths,
@@ -100,18 +120,31 @@ impl Pending {
         pending.check(db)?;
         // The export workspace has a separate history. Give the decision
         // model the last tool scope without mixing exported data into code.
+        pending.previous_mid = previous_turn(db, text(a, "id"), project, &pending.profile)?;
         pending.previous_mode = db
             .query_row(
                 "SELECT coalesce((SELECT a.mode FROM agent_runs a
               JOIN extras x ON x.mid=a.mid JOIN messages m ON m.id=a.mid
-              WHERE a.mid=(SELECT max(id) FROM messages WHERE chat=?1)
-                AND a.project=?2 AND x.profile=?3 AND m.state='done'
+              WHERE a.mid=?1
+                AND a.project=?2 AND x.profile=?3
+                AND (m.state='done' OR (a.mode='web' AND m.state IN ('failed','stopped','skipped')))
                 AND (a.mode='web' OR a.root=?4)),'')",
-                params![text(a, "id"), project, pending.profile, pending.root],
+                params![pending.previous_mid, project, pending.profile, pending.root],
                 |r| r.get(0),
             )
             .map_err(err)?;
         Ok(pending)
+    }
+
+    // Never skip over a newer conversation or file review to select an old
+    // web workspace. A missing or moved export directory grants no access.
+    pub fn previous_web_root(&self, db: &Connection) -> Option<std::path::PathBuf> {
+        if self.previous_mode != "web" {
+            return None;
+        }
+        crate::web_tasks::bound(db, self.previous_mid?)
+            .ok()
+            .flatten()
     }
 
     pub fn bound(&self) -> bool {
@@ -154,7 +187,7 @@ impl Pending {
             "本会话尚未绑定本机目录。如确需操作项目，仍提交对应的项目工具选择，由应用请求目录。独立网页、办公、模型服务和计划无需绑定目录。"
         };
         let context = match self.previous_mode.as_str() {
-            "web" => "上一轮是独立网页任务。继续处理网页成果时选择 web，应用会恢复该任务的独立上下文。用户转而要求操作本地项目时，重新判断。",
+            "web" => "上一轮是网页任务。历史网址可用于理解指代，旧计划不代表当前授权。以本轮目标为准，重新判断是否需要访问网页、由谁操作、使用哪种浏览环境。",
             "browser" => "上一轮仅浏览页面。没有新的明确要求时，继续浏览不可扩大为修改项目。",
             "inspect" => "上一轮只读检查。没有新的明确授权时，继续检查仍为只读。",
             "preview" => "上一轮仅预览差异。只有用户明确同意落地修改时才选择 apply。",
@@ -302,7 +335,7 @@ impl Pending {
         } else {
             decision.mode()
         };
-        let config = if mode == "web" {
+        let mut config = if mode == "web" {
             agent::prepare_web(
                 &tx,
                 chat,
@@ -321,6 +354,13 @@ impl Pending {
                 }),
             )?
         };
+        // An unbound browser task shares web storage for isolation only.
+        // Its capabilities must still match the model's narrower selection.
+        config.browser_scope = match decision {
+            Decision::ExternalBrowser => agent::BrowserScope::SystemOnly,
+            Decision::Browser => agent::BrowserScope::BrowseOnly,
+            _ => agent::BrowserScope::Standard,
+        };
         tx.execute("UPDATE extras SET tool='agent' WHERE mid=?", [mid])
             .map_err(err)?;
         tx.execute(
@@ -329,13 +369,14 @@ impl Pending {
         )
         .map_err(err)?;
         agent::register(&tx, mid, &config, &body)?;
-        if mode == "web" {
-            // The export browser has its own directory and history. Never pass
-            // previous local project runs to that tool.
+        if mode == "web" || self.previous_mode == "web" {
+            // Rebuild the destination history in BOTH directions. The decision
+            // may have needed the old scope, but execution must not inherit it.
             let mut latest = context.pop().ok_or("缺少本轮要求")?;
             // Separate URLs pasted against Chinese text only after the model
             // selects a browser. Keep the stored question byte-for-byte intact.
-            if !self.web_prompt.is_empty()
+            if mode == "web"
+                && !self.web_prompt.is_empty()
                 && self
                     .web_prompt
                     .split_whitespace()
@@ -349,10 +390,11 @@ impl Pending {
                 chat,
                 &self.project,
                 latest,
-                Some(&config.root),
+                (mode == "web").then_some(config.root.as_path()),
                 Some(&self.profile),
             )?;
-        } else {
+        }
+        if mode != "web" {
             tx.execute(
                 "INSERT INTO code_context VALUES(?,?,?,?)",
                 params![mid, self.project, mode, json!(config.paths).to_string()],
@@ -478,6 +520,66 @@ mod tests {
     }
 
     #[test]
+    fn isolated_browser_decisions_preserve_the_selected_capabilities_without_project_access() {
+        for (decision, bound) in [
+            (Decision::ExternalBrowser, true),
+            (Decision::ExternalBrowser, false),
+            (Decision::Web, true),
+            (Decision::Web, false),
+            (Decision::Browser, false),
+        ] {
+            let (dir, memory, mut input) = fixture();
+            let file = dir.path().join("workspace.sqlite3");
+            memory
+                .execute("VACUUM INTO ?", [file.to_string_lossy()])
+                .unwrap();
+            drop(memory);
+            let mut db = Connection::open(file).unwrap();
+            if !bound {
+                db.execute("DELETE FROM projects", []).unwrap();
+                input["agentRoot"] = "".into();
+            }
+            let latest =
+                json!({"user":true,"body":"刚才那个页面交给我自己操作，按这一条最新要求来。"});
+            let mut context = vec![
+                json!({"user":false,"body":"旧项目内容不能传入网页任务"}),
+                latest.clone(),
+            ];
+            let pending = Pending::begin(&db, "p", &input).unwrap();
+            let Action::Agent(config) = pending
+                .activate(&mut db, "c", 2, &decision, &mut context, Channel::Api)
+                .unwrap()
+            else {
+                panic!("expected isolated browser action");
+            };
+            assert_eq!(config.mode, "web");
+            assert_eq!(
+                config.tool_mode(),
+                if decision == Decision::Web {
+                    "web"
+                } else {
+                    "browser"
+                }
+            );
+            assert_eq!(
+                config.browser_scope == agent::BrowserScope::SystemOnly,
+                decision == Decision::ExternalBrowser
+            );
+            assert_eq!(config.approval, "ask");
+            assert!(config.paths.is_empty());
+            assert_ne!(config.root, dir.path());
+            assert_eq!(context.last(), Some(&latest));
+            assert!(!json!(context).to_string().contains("旧项目内容"));
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM code_context", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[test]
     fn unbound_chats_only_request_a_directory_for_a_local_action() {
         for (folder, kind) in [("", "project"), ("p", "group"), ("p", "project")] {
             let (_dir, mut db, mut a) = fixture();
@@ -569,6 +671,7 @@ mod tests {
             Decision::Command,
             Decision::Browser,
             Decision::Web,
+            Decision::ExternalBrowser,
             Decision::Office(6),
             Decision::Schedule("schedule-remove"),
             Decision::Service("search"),
@@ -696,6 +799,103 @@ mod tests {
         let decision = format!(r#"{{"leysena_tool":"apply","ticket":"{}"}}"#, first.ticket);
         assert!(first.instructions().contains(&first.ticket));
         assert!(next.decision(&decision).is_err());
+    }
+
+    #[test]
+    fn switching_from_web_to_project_recovers_project_history_without_replaying_web_data() {
+        let (dir, memory, mut input) = fixture();
+        input["id"] = json!("c");
+        let file = dir.path().join("workspace.sqlite3");
+        memory
+            .execute("VACUUM INTO ?", [file.to_string_lossy()])
+            .unwrap();
+        let mut db = Connection::open(file).unwrap();
+        let export = crate::web_tasks::root(&db, "c", "p", "ai", true).unwrap();
+        db.execute_batch(
+            "UPDATE messages SET state='done',body='project report' WHERE id=2;
+             UPDATE extras SET tool='agent';
+             INSERT INTO agent_runs SELECT 2,'p',root,'inspect','ask' FROM projects;
+             INSERT INTO messages(id,chat,user,body,state) VALUES
+               (3,'c',1,'web target','done'),(4,'c',0,'web report','done');
+             INSERT INTO message_scope(mid,kind) VALUES(1,'private'),(2,'private'),(3,'private'),(4,'private');
+             INSERT INTO extras(mid,tool,profile) VALUES(4,'agent','ai');"
+        ).unwrap();
+        db.execute(
+            "INSERT INTO agent_runs VALUES(4,'p',?,'web','ask')",
+            [export.to_string_lossy()],
+        )
+        .unwrap();
+        let pending = Pending::begin(&db, "p", &input).unwrap();
+        assert_eq!(pending.previous_web_root(&db), Some(export));
+        db.execute_batch(
+            "INSERT INTO messages(id,chat,user,body,state) VALUES
+              (5,'c',1,'back to project','done'),(6,'c',0,'','running');
+             INSERT INTO extras(mid,tool,profile) VALUES(6,'project-pending','ai');",
+        )
+        .unwrap();
+        let latest = json!({"user":true, "body":"back to project","images":["current image"]});
+        let mut context = vec![json!({"user":false,"body":"web report"}), latest.clone()];
+        pending
+            .activate(
+                &mut db,
+                "c",
+                6,
+                &Decision::Inspect,
+                &mut context,
+                Channel::Api,
+            )
+            .unwrap();
+        assert_eq!(context.len(), 3);
+        assert_eq!(context[1]["body"], "project report");
+        assert_eq!(context[2], latest);
+        assert!(!json!(context).to_string().contains("web report"));
+        db.execute_batch(
+            "UPDATE messages SET state='done' WHERE id=6;
+             INSERT INTO messages(id,chat,user,body,state) VALUES
+               (7,'c',1,'another topic','done'),(8,'c',0,'recent report','done');",
+        )
+        .unwrap();
+        let plain = Pending::begin(&db, "p", &input).unwrap();
+        assert!(plain.previous_mode.is_empty());
+        assert!(plain.previous_web_root(&db).is_none());
+    }
+
+    #[test]
+    fn an_interrupted_decision_does_not_erase_the_previous_browser_target_on_retry() {
+        let (_dir, db, mut input) = fixture();
+        input["id"] = json!("c");
+        db.execute_batch(
+            "UPDATE messages SET body='https://example.org/' WHERE id=1;
+             UPDATE messages SET state='stopped' WHERE id=2;
+             UPDATE extras SET tool='agent';
+             INSERT INTO message_scope(mid,kind) VALUES(1,'private'),(2,'private');
+             INSERT INTO agent_runs VALUES(2,'p','export-root','web','ask');
+             INSERT INTO messages(id,chat,user,body,state) VALUES
+                 (3,'c',1,'previous attempt','done'),(4,'c',0,'','failed');
+             INSERT INTO extras(mid,tool,profile) VALUES(4,'','ai');
+             INSERT INTO automatic_retries VALUES(4,'p','root','ask','null');",
+        )
+        .unwrap();
+        let pending = Pending::begin(&db, "p", &input).unwrap();
+        assert_eq!(pending.previous_mid, Some(2));
+        assert_eq!(pending.previous_mode, "web");
+        let latest = json!({"user":true,"body":"corrected request"});
+        let rows = agent::scoped_history(
+            &db,
+            "c",
+            "p",
+            latest.clone(),
+            Some(std::path::Path::new("export-root")),
+            Some("ai"),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(text(&rows[0], "body").ends_with("https://example.org/"));
+        assert_eq!(rows[1], latest);
+        db.execute("UPDATE extras SET profile='another' WHERE mid=4", [])
+            .unwrap();
+        let other = Pending::begin(&db, "p", &input).unwrap();
+        assert!(other.previous_mode.is_empty());
     }
 
     #[test]

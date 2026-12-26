@@ -73,22 +73,42 @@ pub async fn check(
     stop: &CancellationToken,
 ) -> Result<V> {
     let blank = tauri::Url::parse("about:blank").unwrap();
+    // Wry queues JavaScript before the first document commits, dropping
+    // evaluation callbacks. Wait once before inspecting any exported pages.
+    let loaded = std::sync::Arc::new(tokio::sync::Notify::new());
+    let ready = loaded.clone();
     let view = Preview(
         WebviewWindowBuilder::new(
             app,
             format!("web-check-{}", crate::store::id()),
-            WebviewUrl::External(blank),
+            WebviewUrl::External(blank.clone()),
         )
         .visible(false)
         .focused(false)
         .incognito(true)
         .disable_drag_drop_handler()
+        .on_page_load(move |_, page| {
+            if matches!(page.event(), tauri::webview::PageLoadEvent::Finished) {
+                ready.notify_one();
+            }
+        })
         .on_navigation(|url| matches!(url.as_str(), "about:blank" | "about:srcdoc"))
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .on_download(|_, _| false)
         .build()
         .map_err(|_| "无法创建隔离的页面验证窗口")?,
     );
+    // Tauri skips initial navigation for about:blank. Explicitly commit the
+    // same local blank document without enabling IPC or remote navigation.
+    view.0
+        .navigate(blank)
+        .map_err(|_| "无法初始化页面验证窗口")?;
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => return Err("已停止页面验证".into()),
+        _ = loaded.notified() => (),
+        _ = tokio::time::sleep(Duration::from_secs(4)) => return Err("页面验证窗口加载超时".into()),
+    }
     let mut loaded = 0usize;
     let mut failed = vec![];
     let mut bytes = 0u64;
