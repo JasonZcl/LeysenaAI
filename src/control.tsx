@@ -13,6 +13,7 @@ import {
   blank,
   dollars,
   month,
+  providerHost,
   providerKey,
   type Budget,
   type Currency,
@@ -296,7 +297,6 @@ export function Control({
   meta,
   close,
   refresh,
-  info,
   tick,
   initial = 0,
   model,
@@ -345,8 +345,20 @@ export function Control({
     [scope, scopeSet] = useState(embedded && model ? model : "all"),
     [date, setDate] = useState(month()),
     [unit, period] = useState<UsagePeriod>("day"),
-    [metric, metricSet] = useState<UsageMetric>("calls"),
-    [rows, data] = useState<Row[]>([]);
+    [metric, metricSet] = useState<UsageMetric>("calls");
+  const [ledgerAttempt, retryLedger] = useState(0);
+  const annual = unit === "month";
+  const ledgerQuery = useMemo(
+    () => (ready && tab === 1 && date ? range(date, annual) : null),
+    [ready, tab, date, annual, tick, ledgerAttempt],
+  );
+  const [ledger, setLedger] = useState<{
+    query: ReturnType<typeof range>;
+    rows: Row[];
+    error?: string;
+  }>();
+  const currentLedger = ledger?.query === ledgerQuery ? ledger : undefined;
+  const rows = currentLedger?.rows ?? [];
   const [amount, input] = useState(""),
     [resetKey, rekey] = useState(crypto.randomUUID());
   const [separate, setSeparate] = useState<boolean>();
@@ -359,7 +371,7 @@ export function Control({
       ? id
       : "";
 
-  const host = p ? new URL(p.url).hostname : "";
+  const host = providerHost(p?.url);
   const chatgptConnection =
     !!p &&
     p.url === "https://api.openai.com/v1" &&
@@ -379,46 +391,77 @@ export function Control({
   const filtered = rows.filter(
     (x) => scope === "all" || x.profile === scope || x.provider === scope,
   );
+  const [settingsError, setSettingsError] = useState("");
   useEffect(() => {
-    void Promise.all([
-      get<Tools>("tools"),
-      get<string>("approval"),
-      get<MapOf<Rate>>("prices"),
-      get<Currency>("currency"),
-      get<MapOf<Budget>>("budgets"),
-      get<Proxy>("proxy"),
-      get<Billing>("billing"),
-      get<MapOf<Balance>>("services"),
-      get<number | null>("subagentConcurrency"),
-    ]).then(([t, a, r, c, b, n, m, s, concurrent]) => {
-      if (t) routes(t);
-      approve(approvalMode(a));
-      setSavedApproval(approvalMode(a));
-      if (r) fees(r);
-      if (c) convert(c);
-      if (b)
-        limit(
-          Object.fromEntries(
-            Object.entries(b).map(([k, v]) => [providerKey(k), v]),
-          ),
-        );
-      if (n) change(n);
-      if (m) bill(m);
-      if (s) services(s);
-      setConcurrencyText(formatSubagentConcurrency(concurrent));
-      enable(true);
-    });
-  }, []);
-  useEffect(() => {
-    if (tab !== 1 || !date) return;
-    let ok = true;
-    void api<Row[]>("ledger", range(date, unit === "month")).then((r) => {
-      if (ok) data(r.map((x) => ({ ...x, provider: providerKey(x.provider) })));
-    });
+    if (ready || settingsError) return;
+    let active = true;
+    async function loadSettings() {
+      try {
+        const [t, a, r, c, b, n, m, s, concurrent] = await Promise.all([
+          get<Tools>("tools"),
+          get<string>("approval"),
+          get<MapOf<Rate>>("prices"),
+          get<Currency>("currency"),
+          get<MapOf<Budget>>("budgets"),
+          get<Proxy>("proxy"),
+          get<Billing>("billing"),
+          get<MapOf<Balance>>("services"),
+          get<number | null>("subagentConcurrency"),
+        ]);
+        if (!active) return;
+        const mode = approvalMode(a);
+        const normalizedBudgets = b
+          ? Object.fromEntries(
+              Object.entries(b).map(([k, v]) => [providerKey(k), v]),
+            )
+          : {};
+        const concurrencyValue = formatSubagentConcurrency(concurrent);
+        if (t) routes(t);
+        approve(mode);
+        setSavedApproval(mode);
+        if (r) fees(r);
+        if (c) convert(c);
+        limit(normalizedBudgets);
+        if (n) change(n);
+        if (m) bill(m);
+        if (s) services(s);
+        setConcurrencyText(concurrencyValue);
+        enable(true);
+      } catch (error) {
+        if (!active) return;
+        const message = error instanceof Error ? error.message : String(error);
+        setSettingsError(message || "无法读取本机设置");
+      }
+    }
+    void loadSettings();
     return () => {
-      ok = false;
+      active = false;
     };
-  }, [date, tab, unit, tick]);
+  }, [ready, settingsError]);
+  useEffect(() => {
+    if (!ledgerQuery) return;
+    const query = ledgerQuery;
+    let active = true;
+    async function loadLedger() {
+      try {
+        const result = await api<Row[]>("ledger", query);
+        if (!active) return;
+        const rows = result.map((row) => ({
+          ...row,
+          provider: providerKey(row.provider),
+        }));
+        setLedger({ query, rows });
+      } catch (error) {
+        if (!active) return;
+        const message = error instanceof Error ? error.message : String(error);
+        setLedger({ query, rows: [], error: message || "无法读取用量记录" });
+      }
+    }
+    void loadLedger();
+    return () => {
+      active = false;
+    };
+  }, [ledgerQuery]);
   useEffect(() => {
     input(
       budgets[scope]
@@ -509,8 +552,19 @@ export function Control({
           ))}
         </div>
       )}
-      {!ready ? (
-        <small>读取设置中…</small>
+      {settingsError ? (
+        <div className="feedback" role="alert">
+          <p>读取设置失败：{settingsError}</p>
+          <button
+            type="button"
+            className="outline"
+            onClick={() => setSettingsError("")}
+          >
+            重新读取设置
+          </button>
+        </div>
+      ) : !ready ? (
+        <small role="status">读取设置中…</small>
       ) : (
         <div className="panel">
           {tab === 0 && (
@@ -675,8 +729,11 @@ export function Control({
                   <option value="all">全部服务商</option>
                   {Array.from(
                     new Set([
-                      ...ps.map((p) => new URL(p.url).hostname),
+                      ...ps.map((p) => providerHost(p.url)),
                       ...rows.map((r) => r.provider),
+                      ...(scope !== "all" && !ps.some((p) => p.id === scope)
+                        ? [scope]
+                        : []),
                     ]),
                   )
                     .filter(Boolean)
@@ -690,30 +747,6 @@ export function Control({
                   ))}
                 </select>
                 {changeUnit}
-              </div>
-              <div className="metrics">
-                {[
-                  ["调用次数", stats.calls],
-                  [
-                    stats.unreported ? "已上报 Token" : "Token 总量",
-                    stats.calls && !stats.reported
-                      ? "未返回"
-                      : stats.tokens.toLocaleString(),
-                  ],
-                  [
-                    "API 预估费用",
-                    stats.calls && !stats.priced
-                      ? stats.members === stats.calls
-                        ? "会员额度"
-                        : "未估价"
-                      : symbol + (stats.cost * scale).toFixed(5),
-                  ],
-                ].map(([t, v]) => (
-                  <div key={t}>
-                    <small>{t}</small>
-                    <h2>{v}</h2>
-                  </div>
-                ))}
               </div>
               <div className="bar">
                 <select
@@ -734,69 +767,110 @@ export function Control({
                   <option value="week">每周</option>
                   <option value="month">近 12 个月</option>
                 </select>
-                <small>
-                  缓存读取 {stats.cached} · 未返回 Token {stats.unreported} 次 ·
-                  未估价 {stats.unknown} 次
-                  {stats.members > 0 &&
-                    ` · 会员 ${stats.members} 次（不计入 API 费用）`}
-                </small>
               </div>
-              <small>
-                {stats.chart.length
-                  ? `${stats.chart[0].start} – ${stats.chart.at(-1)!.end}`
-                  : "此范围暂无调用记录"}
-                {metric !== "calls" &&
-                  " · — 表示无可用统计值，斜纹表示部分数据缺失"}
-              </small>
-              {stats.chart.length > 0 && (
-                <div
-                  className="chart usageChart"
-                  role="list"
-                  aria-label="用量趋势"
-                >
-                  {stats.chart.map((point) => {
-                    const detail = usageDetail(point, symbol, scale);
-                    return (
-                      <div
-                        className={`usagePoint${point.incomplete ? " incomplete" : ""}`}
-                        title={detail}
-                        aria-label={detail}
-                        role="listitem"
-                        tabIndex={0}
-                        key={point.start}
-                      >
-                        <div className="usageTrack" aria-hidden="true">
-                          {point.value === null ? (
-                            <span>—</span>
-                          ) : point.value === 0 ? (
-                            <span>0</span>
-                          ) : (
-                            <i
-                              style={{
-                                height: Math.max(
-                                  2,
-                                  (90 * point.value) / stats.max,
-                                ),
-                              }}
-                            />
-                          )}
-                        </div>
-                        <small>{point.label}</small>
+              {!currentLedger ? (
+                <small role="status">正在读取用量记录…</small>
+              ) : currentLedger.error ? (
+                <div className="feedback" role="alert">
+                  <p>读取用量失败：{currentLedger.error}</p>
+                  <button
+                    type="button"
+                    className="outline"
+                    onClick={() => retryLedger((attempt) => attempt + 1)}
+                  >
+                    重新读取用量
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div className="metrics">
+                    {[
+                      ["调用次数", stats.calls],
+                      [
+                        stats.unreported ? "已上报 Token" : "Token 总量",
+                        stats.calls && !stats.reported
+                          ? "未返回"
+                          : stats.tokens.toLocaleString(),
+                      ],
+                      [
+                        "API 预估费用",
+                        stats.calls && !stats.priced
+                          ? stats.members === stats.calls
+                            ? "会员额度"
+                            : "未估价"
+                          : symbol + (stats.cost * scale).toFixed(5),
+                      ],
+                    ].map(([t, v]) => (
+                      <div key={t}>
+                        <small>{t}</small>
+                        <h2>{v}</h2>
                       </div>
-                    );
-                  })}
-                </div>
+                    ))}
+                  </div>
+                  <small>
+                    缓存读取 {stats.cached} · 未返回 Token {stats.unreported} 次
+                    · 未估价 {stats.unknown} 次
+                    {stats.members > 0 &&
+                      ` · 会员 ${stats.members} 次（不计入 API 费用）`}
+                  </small>
+                  <small>
+                    {stats.chart.length
+                      ? `${stats.chart[0].start} – ${stats.chart.at(-1)!.end}`
+                      : "此范围暂无调用记录"}
+                    {metric !== "calls" &&
+                      " · — 表示无可用统计值，斜纹表示部分数据缺失"}
+                  </small>
+                  {stats.chart.length > 0 && (
+                    <div
+                      className="chart usageChart"
+                      role="list"
+                      aria-label="用量趋势"
+                    >
+                      {stats.chart.map((point) => {
+                        const detail = usageDetail(point, symbol, scale);
+                        return (
+                          <div
+                            className={`usagePoint${point.incomplete ? " incomplete" : ""}`}
+                            title={detail}
+                            aria-label={detail}
+                            role="listitem"
+                            tabIndex={0}
+                            key={point.start}
+                          >
+                            <div className="usageTrack" aria-hidden="true">
+                              {point.value === null ? (
+                                <span>—</span>
+                              ) : point.value === 0 ? (
+                                <span>0</span>
+                              ) : (
+                                <i
+                                  style={{
+                                    height: Math.max(
+                                      2,
+                                      (90 * point.value) / stats.max,
+                                    ),
+                                  }}
+                                />
+                              )}
+                            </div>
+                            <small>{point.label}</small>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {!stats.calls && stats.chart.length > 0 && (
+                    <small>此范围暂无调用记录</small>
+                  )}
+                  {Object.entries(stats.models).map(([m, n]) => (
+                    <div key={m} className="row">
+                      <span>{m}</span>
+                      <div className="grow" />
+                      <small>{n} 次</small>
+                    </div>
+                  ))}
+                </>
               )}
-              {!stats.calls && stats.chart.length > 0 && (
-                <small>此范围暂无调用记录</small>
-              )}
-              {Object.entries(stats.models).map(([m, n]) => (
-                <div key={m} className="row">
-                  <span>{m}</span>
-                  <div className="grow" />
-                  <small>{n} 次</small>
-                </div>
-              ))}
               <h3>每月预算 · {symbol}</h3>
               <small>
                 按所选范围设置。达到 80% 和 100%

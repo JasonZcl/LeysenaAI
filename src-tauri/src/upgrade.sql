@@ -8,6 +8,10 @@ CREATE TABLE IF NOT EXISTS run_info(
  run INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
  legacy_id TEXT UNIQUE, state TEXT, elapsed INTEGER
 );
+-- Older databases can predate detach_run. Clear dangling message ids before
+-- SQLite can reuse them, retaining existing errors and recorded outcomes.
+UPDATE runs SET mid=NULL, error=coalesce(nullif(error,''),'原会话已删除')
+ WHERE mid IS NOT NULL AND NOT EXISTS(SELECT 1 FROM messages WHERE id=runs.mid);
 -- Startup holds the workspace lock. An attempt with no reply, failure or
 -- recorded outcome was interrupted before a message could be attached.
 UPDATE runs SET error='上次运行在生成回复前中断'
@@ -39,20 +43,31 @@ CREATE TABLE IF NOT EXISTS chat_options(
 );
 -- Repair only the old six-level Responses gateway fallback. A provider's own
 -- list must survive upgrades, even when it contains the same six IDs.
+-- Keep malformed legacy values intact. CASE short-circuits JSON parsing even
+-- when SQLite changes the order of joins or WHERE predicates.
 CREATE TEMP TABLE IF NOT EXISTS legacy_ultra_fallback AS
  SELECT c.profile,m.key AS model FROM model_capabilities c
- JOIN profiles p ON p.id=c.profile, json_each(c.controls) m
+ JOIN profiles p ON p.id=c.profile,
+ json_each(CASE WHEN json_valid(c.controls) THEN c.controls ELSE '{}' END) m
  WHERE p.protocol='responses' AND lower(m.key)='gpt-6.3-astra'
- AND json_extract(m.value,'$.declared')=0
- AND json_extract(m.value,'$.levels')='["low","medium","high","xhigh","max","ultra"]';
+ AND CASE WHEN m.type='object' THEN
+   json_extract(m.value,'$.declared')=0
+   AND json_extract(m.value,'$.levels')='["low","medium","high","xhigh","max","ultra"]'
+ ELSE 0 END;
 UPDATE chat_options SET options=json_set(options,'$.reasoningEffort','max')
  FROM chats c JOIN legacy_ultra_fallback f ON f.profile=c.profile
- WHERE chat_options.chat=c.id AND f.model=json_extract(options,'$.model')
- AND json_extract(options,'$.gatewayOptions')=1 AND json_extract(options,'$.reasoningEffort')='ultra';
+ WHERE chat_options.chat=c.id AND CASE WHEN json_valid(options) THEN
+   f.model=json_extract(options,'$.model')
+   AND json_extract(options,'$.gatewayOptions')=1
+   AND json_extract(options,'$.reasoningEffort')='ultra'
+ ELSE 0 END;
 UPDATE job_context SET options=json_set(options,'$.reasoningEffort','max')
  FROM jobs j JOIN legacy_ultra_fallback f ON f.profile=j.profile
- WHERE job_context.job=j.id AND f.model=json_extract(options,'$.model')
- AND json_extract(options,'$.gatewayOptions')=1 AND json_extract(options,'$.reasoningEffort')='ultra';
+ WHERE job_context.job=j.id AND CASE WHEN json_valid(options) THEN
+   f.model=json_extract(options,'$.model')
+   AND json_extract(options,'$.gatewayOptions')=1
+   AND json_extract(options,'$.reasoningEffort')='ultra'
+ ELSE 0 END;
 DROP TABLE temp.legacy_ultra_fallback;
 CREATE TABLE IF NOT EXISTS snippet_versions(
  snippet INTEGER REFERENCES snippets(id) ON DELETE CASCADE,revision INTEGER,body TEXT,created INTEGER,PRIMARY KEY(snippet,revision)

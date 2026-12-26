@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Image as ImageIcon, RefreshCw } from "lucide-react";
 import { api, type Attachment, type Picture } from "./core";
+import { storedPictures, type StoredAttachments } from "./stored-attachments";
 
 type Props = {
   mid: number;
@@ -21,10 +22,9 @@ export const MessagePictures = React.memo(function MessagePictures({
     let active = true;
     async function load() {
       try {
-        const [row] = await api<{ images: string }[]>("attachments", { mid });
+        const [row] = await api<StoredAttachments[]>("attachments", { mid });
         if (!active) return;
-        const images = JSON.parse(row?.images ?? "[]");
-        setPictures(Array.isArray(images) ? images : []);
+        setPictures(storedPictures(row?.images).slots);
       } catch {
         if (active) setPictures([]);
       }

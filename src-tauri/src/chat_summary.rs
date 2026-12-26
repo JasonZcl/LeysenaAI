@@ -16,16 +16,31 @@ pub(super) fn attachments(db: &Connection, chat: &str) -> Result<V> {
               AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=m.id)
         )
         SELECT m.id AS mid,'file' AS kind,f.key AS ordinal,
-               coalesce(nullif(json_extract(f.value,'$.name'),''),'未命名附件') AS name
+               json_extract(f.value,'$.name') AS name
         FROM inputs m JOIN json_each(CASE WHEN json_valid(m.files) THEN m.files ELSE '[]' END) f
-        WHERE m.files<>'[]' AND f.type='object' AND typeof(f.key)='integer'
+        WHERE m.files<>'[]' AND CASE WHEN f.type='object' AND typeof(f.key)='integer' THEN
+            json_type(f.value,'$.name')='text'
+            AND trim(json_extract(f.value,'$.name'),?2)<>''
+            AND json_type(f.value,'$.text')='text'
+        ELSE 0 END
         UNION ALL
         SELECT m.id AS mid,'image' AS kind,i.key AS ordinal,
-               coalesce(nullif(json_extract(i.value,'$.name'),''),'未命名图片') AS name
+               CASE WHEN json_type(i.value,'$.name')='text'
+                    AND trim(json_extract(i.value,'$.name'),?2)<>''
+                    THEN json_extract(i.value,'$.name') ELSE '未命名图片' END AS name
         FROM inputs m JOIN json_each(CASE WHEN json_valid(m.images) THEN m.images ELSE '[]' END) i
-        WHERE m.images<>'[]' AND i.type='object' AND typeof(i.key)='integer'
+        WHERE m.images<>'[]' AND CASE WHEN i.type='object' AND typeof(i.key)='integer' THEN
+            json_extract(i.value,'$.mediaType') IN ('image/png','image/jpeg')
+            AND json_type(i.value,'$.data')='text'
+            AND length(CAST(json_extract(i.value,'$.data') AS BLOB)) BETWEEN 1 AND 4194304
+            AND trim(json_extract(i.value,'$.data'),?2)<>''
+        ELSE 0 END
         ORDER BY mid DESC,kind,ordinal",
-        [chat],
+        // Match the whitespace characters removed by String.trim() in the preview.
+        [
+            chat,
+            " \t\n\r\u{b}\u{c}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}",
+        ],
     )
 }
 
@@ -229,6 +244,36 @@ mod tests {
         assert!(!items.to_string().contains("private-"));
         assert_eq!(attachments(&db, "b").unwrap()[0]["name"], "其他会话.txt");
         assert_eq!(attachments(&db, "missing").unwrap(), json!([]));
+    }
+
+    #[test]
+    fn attachments_skip_damaged_entries_without_exposing_nested_values() {
+        let db = workspace();
+        db.execute_batch(
+            r#"UPDATE messages SET
+                files='[null,"旧数据",{"name":{"text":"private-name"},"text":"private-body"},{"name":"损坏.txt","text":false},{"name":"   ","text":"private-empty"},{"name":"有效.txt","text":"private-valid"}]',
+                images='[42,{"name":"空图片.png","mediaType":"image/png","data":"  "},{"name":"不支持.gif","mediaType":"image/gif","data":"abc"},{"name":{"data":"private-image-name"},"mediaType":"image/png","data":"YWJj"},{"name":"有效.jpg","mediaType":"image/jpeg","data":"ZGVm"}]'
+                WHERE id=1;
+               INSERT INTO messages(id,chat,user,body,state,files,images) VALUES
+                (5,'a',1,'损坏数据','done','{invalid','[broken'),
+                (6,'a',1,'错误结构','done','{"0":{"name":"错误.txt","text":"private"}}','null'),
+                (7,'a',1,'旧版空值','done',NULL,NULL);"#,
+        )
+        .unwrap();
+        let items = attachments(&db, "a").unwrap();
+        assert_eq!(
+            items,
+            json!([
+                {"mid":1,"kind":"file","ordinal":5,"name":"有效.txt"},
+                {"mid":1,"kind":"image","ordinal":3,"name":"未命名图片"},
+                {"mid":1,"kind":"image","ordinal":4,"name":"有效.jpg"}
+            ])
+        );
+        assert!(!items.to_string().contains("private"));
+        assert_eq!(
+            list(&db, "SELECT files,images FROM messages WHERE id=5", []).unwrap(),
+            json!([{"files":"{invalid","images":"[broken"}])
+        );
     }
 
     #[test]

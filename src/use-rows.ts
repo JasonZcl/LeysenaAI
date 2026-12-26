@@ -1,43 +1,56 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api } from "./core";
 
 export function useRows<T>(op: string, params: object, tick: number) {
   const p = JSON.stringify(params);
-  const key = op + ":" + p;
+  const query = useMemo(() => ({ op, params: p, tick }), [op, p, tick]);
+  const [requested, setRequested] = useState<{
+    query: typeof query;
+    offset: number;
+  }>();
+  const request = requested?.query === query ? requested : undefined;
   const [page, setPage] = useState<{
-    key: string;
-    tick: number;
+    query: typeof query;
+    request: typeof request;
     rows: T[];
     more: boolean;
     error?: string;
   }>();
-  const [requested, setRequested] = useState(0);
-  const current = page?.key === key ? page : undefined;
-  const offset = current?.tick === tick ? requested : 0;
-  useEffect(() => {
-    setRequested(0);
-  }, [key, tick]);
   useEffect(() => {
     let live = true;
-    const args = JSON.parse(p);
+    const args = JSON.parse(query.params);
+    const offset = request?.offset ?? 0;
     const timer = setTimeout(
       async () => {
         try {
-          const result = await api<T[]>(op, { ...args, offset });
+          const result = await api<T[]>(query.op, { ...args, offset });
           if (!live) return;
           setPage((prev) => ({
-            key,
-            tick,
+            query,
+            request,
             rows:
-              offset && prev?.key === key
+              offset && prev?.query === query
                 ? [...prev.rows.slice(0, offset), ...result]
                 : result,
             more: result.length === 50,
           }));
         } catch (error) {
           if (!live) return;
-          setPage({ key, tick, rows: [], more: false, error: String(error) });
-          throw error;
+          const message = error instanceof Error ? error.message : String(error);
+          setPage((prev) => {
+            // A failed refresh must not discard results from the same list.
+            const previous =
+              prev?.query.op === query.op && prev.query.params === query.params
+                ? prev
+                : undefined;
+            return {
+              query,
+              request,
+              rows: previous?.rows ?? [],
+              more: previous?.more ?? false,
+              error: message || "列表加载失败",
+            };
+          });
         }
       },
       args.q ? 150 : 0,
@@ -46,14 +59,20 @@ export function useRows<T>(op: string, params: object, tick: number) {
       live = false;
       clearTimeout(timer);
     };
-  }, [op, key, p, tick, offset]);
-  // Never offer stale results for a different query, even during debounce.
+  }, [query, request]);
+  // Keep visible rows during a refresh, but never across different filters.
+  const current =
+    page?.query.op === op && page.query.params === p ? page : undefined;
+  const loading =
+    !current || current.query !== query || current.request !== request;
   const rows = current?.rows ?? [];
-  return {
-    rows,
-    more: current?.more && current.tick === tick && rows.length > offset,
-    load: () => setRequested(rows.length),
-    loading: !current || current.tick !== tick,
-    error: current?.error,
-  };
+  const error = loading ? undefined : current?.error;
+  const more = !loading && !!current?.more;
+  function load() {
+    if (loading || (!more && !error)) return;
+    // Refresh retries start at zero even when cached rows remain visible.
+    const offset = error ? (request?.offset ?? 0) : rows.length;
+    setRequested({ query, offset });
+  }
+  return { rows, more, load, loading, error, retry: load };
 }

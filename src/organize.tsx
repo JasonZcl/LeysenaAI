@@ -1,6 +1,8 @@
 import { useState, useEffect } from "react";
 import { confirm, Modal } from "./dialogs";
 import { displayProjectPath } from "./project-progress";
+import { useRows } from "./use-rows";
+import { ListFooter } from "./list-footer";
 import {
   api,
   when,
@@ -14,6 +16,12 @@ import {
   formats,
 } from "./core";
 import { track } from "./activity";
+import {
+  analysisFileInfo,
+  readAnalysisFile,
+  storedDownloads,
+  storedGeneratedPictures,
+} from "./stored-attachments";
 type Run = {
   mid: number | null;
   id: number;
@@ -34,23 +42,110 @@ export function Docs({
   change: (s: string) => void;
   max: number;
 }) {
-  const [docs, set] = useState<Doc[]>([]),
+  const [choices, setChoices] = useState<Doc[] | null | "failed">(null),
+    [attempt, retry] = useState(0),
     [q, search] = useState("");
-  const selected = JSON.parse(value || "[]") as string[];
+  let selected: string[] = [];
+  let malformed = false;
+  if (value != null) {
+    try {
+      const parsed: unknown =
+        typeof value === "string" ? JSON.parse(value) : null;
+      if (Array.isArray(parsed)) {
+        selected = [
+          ...new Set(
+            parsed.filter(
+              (id): id is string =>
+                typeof id === "string" && id.trim().length > 0,
+            ),
+          ),
+        ];
+        malformed = selected.length !== parsed.length;
+      } else {
+        malformed = true;
+      }
+    } catch {
+      malformed = true;
+    }
+  }
   useEffect(() => {
-    void api<Doc[]>("docChoices").then(set);
-  }, []);
+    let active = true;
+    void api<Doc[]>("docChoices")
+      .then((rows) => {
+        if (active) setChoices(rows);
+      })
+      .catch(() => {
+        if (active) setChoices("failed");
+      });
+    return () => {
+      active = false;
+    };
+  }, [attempt]);
+  const docs = Array.isArray(choices) ? choices : [];
+  const available = new Set(docs.map((doc) => doc.id));
+  const retained = Array.isArray(choices)
+    ? selected.filter((id) => available.has(id))
+    : selected;
+  const missing = selected.length - retained.length;
   return (
     <details>
       <summary>
         引用资料 · 已选择 {selected.length} / {max}
+        {malformed && " · 引用格式异常，请展开核对"}
+        {missing > 0 && ` · ${missing} 份资料已失效`}
+        {selected.length > max && " · 超出数量限制"}
+        {choices === "failed" && " · 资料列表加载失败"}
       </summary>
+      {malformed && (
+        <div role="alert">
+          <small>
+            部分资料引用损坏或重复，已显示可识别的引用。请核对后移除异常项或重新选择，保存后生效。
+          </small>
+          <button
+            type="button"
+            onClick={() => change(JSON.stringify(selected))}
+          >
+            移除异常引用
+          </button>
+        </div>
+      )}
+      {missing > 0 && (
+        <div role="alert">
+          <small>
+            有 {missing} 份引用的资料已不在资料库中，可移除失效引用并保留其余资料。
+          </small>
+          <button
+            type="button"
+            onClick={() => change(JSON.stringify(retained))}
+          >
+            移除失效引用
+          </button>
+        </div>
+      )}
+      {selected.length > max && (
+        <small role="alert">请减少引用资料，最多可选择 {max} 份。</small>
+      )}
+      {choices === "failed" && (
+        <div role="alert">
+          <small>无法读取资料列表，已保留原有选择。</small>
+          <button
+            type="button"
+            onClick={() => {
+              setChoices(null);
+              retry((n) => n + 1);
+            }}
+          >
+            重新加载资料
+          </button>
+        </div>
+      )}
       <input
         value={q}
         onChange={(e) => search(e.target.value)}
         placeholder="查找资料"
       />
       <div className="filelist">
+        {choices === null && <small>正在加载资料…</small>}
         {docs
           .filter((d) => d.name.includes(q))
           .map((d) => (
@@ -72,7 +167,9 @@ export function Docs({
               {d.name}
             </label>
           ))}
-        {!docs.length && <small>请先在资料库添加文件</small>}
+        {Array.isArray(choices) && !docs.length && (
+          <small>请先在资料库添加文件</small>
+        )}
       </div>
       <button type="button" onClick={() => change("[]")}>
         清空选择
@@ -136,15 +233,14 @@ export function ProjectOptions({
   );
 }
 export function Dest({ j, edit }: { j: Job; edit: (j: Job) => void }) {
-  const [choices, set] = useState<Chat[]>([]),
-    [q, search] = useState("");
-  useEffect(() => {
-    const t = setTimeout(
-      () => void api<Chat[]>("choices", { q }).then(set),
-      120,
-    );
-    return () => clearTimeout(t);
-  }, [q]);
+  const [q, search] = useState("");
+  const {
+    rows: choices,
+    more,
+    load,
+    loading,
+    error,
+  } = useRows<Pick<Chat, "id" | "title">>("choices", { q: q.trim() }, 0);
   function offset(n: number) {
     const d = new Date(),
       time = new Date(j.at || Date.now());
@@ -193,6 +289,7 @@ export function Dest({ j, edit }: { j: Job; edit: (j: Job) => void }) {
           接收结果
           <select
             value={j.delivery || ""}
+            aria-busy={loading}
             onChange={(e) => edit({ ...j, delivery: e.target.value })}
           >
             <option value="">仅保留独立会话</option>
@@ -207,6 +304,16 @@ export function Dest({ j, edit }: { j: Job; edit: (j: Job) => void }) {
           </select>
         </label>
       </div>
+      {!choices.length && !loading && !error && (
+        <small role="status">
+          {q.trim() ? "没有匹配的接收会话" : "暂无可选的接收会话"}
+        </small>
+      )}
+      <ListFooter
+        label="接收会话"
+        hasRows={choices.length > 0}
+        {...{ loading, error, more, load }}
+      />
       <label className="check">
         <input
           type="checkbox"
@@ -237,24 +344,73 @@ export function Runs({
   close: () => void;
   open: (id: string) => void;
 }) {
-  const [rows, set] = useState<Run[]>([]),
-    [id, job] = useState(""),
-    [state, filter] = useState("");
-  useEffect(() => {
-    void api<Run[]>("runs", { id, paused: meta.paused }).then(set);
-  }, [id, tick]);
+  const [id, job] = useState(""),
+    [state, filter] = useState(""),
+    [removing, setRemoving] = useState<number | null>(null),
+    [removeError, setRemoveError] = useState("");
+  const { rows, more, load, loading, error } = useRows<Run>(
+    "runs",
+    { id, state, paused: meta.paused },
+    tick,
+  );
+  async function remove(r: Run) {
+    if (removing !== null) return;
+    setRemoving(r.id);
+    setRemoveError("");
+    try {
+      if (
+        !(await confirm("移除这次运行记录？计划、对话和成果会保留。", {
+          title: "移除运行记录",
+          confirmLabel: "移除记录",
+          tone: "danger",
+        }))
+      )
+        return;
+      await api("removeRun", {
+        id: r.job,
+        run: r.id,
+        mid: r.mid,
+        started: r.started,
+      });
+      refresh();
+    } catch (e) {
+      setRemoveError("移除记录失败 · " + String(e));
+      refresh();
+    } finally {
+      setRemoving(null);
+    }
+  }
   return (
     <Modal title="运行记录" close={close} wide>
       <div className="two">
-        <select value={id} onChange={(e) => job(e.target.value)}>
+        <select
+          aria-label="筛选计划"
+          value={id}
+          disabled={removing !== null}
+          onChange={(e) => {
+            setRemoveError("");
+            job(e.target.value);
+          }}
+        >
           <option value="">全部计划</option>
+          {id && !meta.jobs.some((j) => j.id === id) && (
+            <option value={id}>原计划已不在列表中</option>
+          )}
           {meta.jobs.map((j) => (
             <option key={j.id} value={j.id}>
               {j.name}
             </option>
           ))}
         </select>
-        <select value={state} onChange={(e) => filter(e.target.value)}>
+        <select
+          aria-label="筛选运行状态"
+          value={state}
+          disabled={removing !== null}
+          onChange={(e) => {
+            setRemoveError("");
+            filter(e.target.value);
+          }}
+        >
           <option value="">所有状态</option>
           {Object.entries(labels).map(([k, v]) => (
             <option key={k} value={k}>
@@ -263,57 +419,45 @@ export function Runs({
           ))}
         </select>
       </div>
-      {rows
-        .filter((r) => !state || r.state === state)
-        .map((r) => (
-          <div key={r.id} className="task">
-            <div className="taskbody">
-              <b>{r.title}</b>
-              <small>
-                {when(r.started)} · {labels[r.state]}{" "}
-                {r.elapsed != null ? (r.elapsed / 1000).toFixed(1) + " 秒" : ""}{" "}
-                {r.detail}
-              </small>
-            </div>
-            {r.chat && (
-              <button
-                onClick={() => {
-                  close();
-                  open(r.chat);
-                }}
-              >
-                查看结果
-              </button>
-            )}
-            {r.state !== "running" && r.state !== "paused" && (
-              <button
-                onClick={async () => {
-                  if (
-                    !(await confirm(
-                      "移除这次运行记录？计划、对话和成果会保留。",
-                      {
-                        title: "移除运行记录",
-                        confirmLabel: "移除记录",
-                        tone: "danger",
-                      },
-                    ))
-                  )
-                    return;
-                  await api("removeRun", {
-                    id: r.job,
-                    run: r.id,
-                    mid: r.mid,
-                    started: r.started,
-                  });
-                  refresh();
-                }}
-              >
-                移除记录
-              </button>
-            )}
+      {removeError && <small role="alert">{removeError}</small>}
+      {rows.map((r) => (
+        <div key={r.id} className="task">
+          <div className="taskbody">
+            <b>{r.title || "未命名计划"}</b>
+            <small>
+              {when(r.started)} · {labels[r.state] || r.state}{" "}
+              {r.elapsed != null ? (r.elapsed / 1000).toFixed(1) + " 秒" : ""}{" "}
+              {r.detail}
+            </small>
           </div>
-        ))}
-      {!rows.length && <p>暂无运行记录</p>}
+          {r.chat && (
+            <button
+              onClick={() => {
+                close();
+                open(r.chat);
+              }}
+            >
+              查看结果
+            </button>
+          )}
+          {r.state !== "running" && r.state !== "paused" && (
+            <button
+              disabled={removing !== null || loading}
+              onClick={() => void remove(r)}
+            >
+              {removing === r.id ? "处理中…" : "移除记录"}
+            </button>
+          )}
+        </div>
+      ))}
+      {!rows.length && !loading && !error && (
+        <p>{id || state ? "没有符合筛选条件的运行记录" : "暂无运行记录"}</p>
+      )}
+      <ListFooter
+        label="运行记录"
+        hasRows={rows.length > 0}
+        {...{ loading, error, more, load }}
+      />
     </Modal>
   );
 }
@@ -523,17 +667,22 @@ export function Organize({
       await track(
         "批量导出成果",
         async (stopped) => {
-          const encoded = await bundle(ids, rows, stopped, confirm);
+          let incomplete = 0;
+          const encoded = await bundle(ids, rows, stopped, confirm, (affected) => {
+            incomplete = affected;
+          });
           if (!encoded) return null;
-          if (
-            await api<boolean>("export", {
-              name: "LeysenaAI 成果",
-              ext: "zip",
-              encoded,
-            })
-          )
-            info("已导出所选成果");
-          else return null;
+          const saved = await api<boolean>("export", {
+            name: "LeysenaAI 成果",
+            ext: "zip",
+            encoded,
+          });
+          if (!saved) return null;
+          info(
+            incomplete
+              ? `已导出可用内容。${incomplete} 项成果因记录缺失或损坏，未能完整导出。`
+              : "已导出所选成果",
+          );
         },
         true,
       );
@@ -596,86 +745,100 @@ export async function bundle(
   rows: Task[],
   stopped: () => boolean,
   approve: (message: string) => Promise<boolean>,
+  onIncomplete?: (affected: number) => void,
 ) {
   const { default: Zip } = await import("jszip");
   const zip = new Zip();
+  const incomplete = new Set<number>();
   let allowed = false;
   for (const mid of ids) {
     if (stopped()) return null;
     const [task] = await api<Task[]>("result", { mid });
+    if (!task) {
+      incomplete.add(mid);
+      continue;
+    }
     const [edit] = await api<{ body: string }[]>("versions", { mid });
     const name =
       (task.title || rows.find((x) => x.id === mid)?.title || "成果")
-        .replace(/[\\/:*?"<>|]/g, "_")
+        .replace(/[\u0000-\u001f\\/:*?"<>|]/g, "_")
         .slice(0, 60) +
       "-" +
       mid;
-    if (task.tool === "compute" || task.tool === "auto") {
-      const [media] = await api<{ downloads: string; profile: string }[]>(
-        "media",
-        { mid },
-      );
-      const files = JSON.parse(media?.downloads || "[]") as {
-        name: string;
-        id?: string;
-        container: string;
-        file: string;
-        cached?: boolean;
-        origin?: string;
-      }[];
-      if (!allowed && files.some((f) => !f.cached)) {
-        allowed = await approve(
-          "所选成果含分析文件，允许向各文件的原始服务请求本地未缓存的文件并加入 ZIP？",
+    if (
+      task.tool === "compute" ||
+      task.tool === "auto" ||
+      task.tool === "image"
+    ) {
+      const [media] = await api<
+        { media: string | null; downloads: string | null; profile: string }[]
+      >("media", { mid });
+      if (stopped()) return null;
+      const files = storedDownloads(media?.downloads, media?.profile);
+      const pictures = storedGeneratedPictures(media?.media);
+      if (
+        !media ||
+        files.incomplete ||
+        pictures.incomplete ||
+        (task.tool === "image" && !pictures.items.length)
+      )
+        incomplete.add(mid);
+      for (const [i, f] of files.slots.entries()) {
+        if (!f) continue;
+        const bytes = await readAnalysisFile(
+          f,
+          (request) => api<string | null>("download", request),
+          async () => {
+            if (!allowed) {
+              allowed = await approve(
+                "所选成果中有分析文件缺少本地缓存。允许通过各文件关联的服务连接下载本次导出所需的未缓存文件并加入 ZIP？",
+              );
+            }
+            return allowed;
+          },
+          stopped,
         );
-        if (!allowed) return null;
-      }
-      for (const [i, f] of files.entries()) {
-        if (stopped()) return null;
-        const bytes = await api<string>("download", {
-          id: media.profile,
-          ...f,
+        if (bytes === null || stopped()) return null;
+        const { zipName } = analysisFileInfo(f.name);
+        zip.file(name + "/" + (i + 1) + "-" + zipName, bytes, {
+          base64: true,
         });
-        const base = (f.name || "文件")
-          .split(/[\\/]/)
-          .pop()!
-          .replace(/[\u0000-\u001f:*?"<>|]/g, "_")
-          .slice(-140);
-        zip.file(name + "/" + (i + 1) + "-" + base, bytes, { base64: true });
       }
+      for (const [i, img] of pictures.slots.entries()) {
+        if (!img) continue;
+        if (stopped()) return null;
+        zip.file(name + "-" + (i + 1) + "." + img.extension, img.data, {
+          base64: true,
+        });
+      }
+      if (task.tool === "image") continue;
     }
     if (task.tool === "snippet") {
       const suffix =
         task.filename?.match(/\.([a-z0-9]+(?:\.txt)?)$/i)?.[1] || "txt";
       zip.file(name + "." + suffix, edit?.body ?? task.body);
-    } else if (task.tool === "image") {
-      const [row] = await api<{ media: string }[]>("media", { mid });
-      for (const [i, img] of JSON.parse(row.media).entries())
-        zip.file(
-          name + "-" + (i + 1) + "." + img.name.split(".").pop(),
-          img.data,
-          {
-            base64: true,
-          },
-        );
     } else if (task.original && !edit) {
+      const suffix = task.original.match(/\.([a-z0-9]+)$/i)?.[1] || "bin";
       zip.file(
-        name + "." + task.original.split(".").pop(),
+        name + "." + suffix,
         await api<string>("original", { mid }),
         { base64: true },
       );
     } else {
-      const ext = formats[task.workflow ?? 0];
-      const format = ext || "md";
+      const format = formats[task.workflow ?? 0] || "md";
       zip.file(
         name + "." + format,
         await (
           await import("./export")
-        ).encode(edit?.body || task.body, format),
+        ).encode(edit?.body ?? task.body, format),
       );
     }
   }
   if (stopped()) return null;
+  if (!Object.values(zip.files).some((entry) => !entry.dir))
+    throw Error("所选成果中没有可导出的内容，请检查成果和附件是否仍然可用。");
   const encoded = await zip.generateAsync({ type: "base64" });
   if (stopped()) return null;
+  if (incomplete.size) onIncomplete?.(incomplete.size);
   return encoded;
 }

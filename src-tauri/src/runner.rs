@@ -96,6 +96,15 @@ fn attachments(v: &V, k: &str) -> Result<Vec<V>> {
         _ => Err("每轮最多四份资料和四张图片".into()),
     }
 }
+
+// Keep usable historical attachments without changing the original database row.
+// Current inputs and explicit retries have their own validation requirements.
+pub(crate) fn history_files(raw: &str) -> V {
+    let mut files = serde_json::from_str::<Vec<V>>(raw).unwrap_or_default();
+    files.retain(|file| !text(file, "name").trim().is_empty() && file["text"].is_string());
+    V::Array(files)
+}
+
 // Build context newest first. Previous pictures remain local, current pictures are explicit inputs.
 fn history(db: &Connection, key: &str, latest: V) -> Result<Vec<V>> {
     let mut left = 170_000usize.saturating_sub(
@@ -106,13 +115,13 @@ fn history(db: &Connection, key: &str, latest: V) -> Result<Vec<V>> {
     let mut rows = stmt.query([key]).map_err(err)?;
     while let Some(r) = rows.next().map_err(err)? {
         let body: String = r.get(1).map_err(err)?;
-        let files: String = r.get(2).map_err(err)?;
-        let size = body.chars().count() + files.chars().count();
+        let raw = r.get_ref(2).map_err(err)?.as_str().unwrap_or("[]");
+        let size = body.chars().count() + raw.chars().count();
         if size > left {
             break;
         }
         left -= size;
-        let files: V = serde_json::from_str(&files).map_err(err)?;
+        let files = history_files(raw);
         context.push(json!({"user":r.get::<_,bool>(0).map_err(err)?,"body":body,"files":files}));
     }
     while context.last().is_some_and(|x| x["user"] != true) {
@@ -816,7 +825,12 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
             filter.finish(|chunk| {
                 let _ = app.emit_to("main", "delta", json!({"id":key,"mid":mid,"chunk":chunk}));
             });
-            if matches!(completion, Some(Ok(()))) && !stop.is_cancelled() {
+            // Cancellation can arrive after the first response but before routing.
+            // A discarded decision is not a successful reply. Preserve real errors.
+            if matches!(completion, Some(Ok(()))) && stop.is_cancelled() {
+                completion = None;
+            }
+            if matches!(completion, Some(Ok(()))) {
                 let selection = pending.decision(&reply.body).and_then(|decision| {
                     let Some(decision) = decision else {
                         return Ok(None);
@@ -1045,11 +1059,23 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
           }
           tx.commit().map_err(err)
         });
+        // A failed ledger, report or index write rolls back the whole reply.
+        // Settle the original message independently before releasing the chat.
+        let save_error = saved.err().map(|cause| {
+            let recovery = connect(&ws.path)
+                .and_then(|db| mark_reply_save_failed(&db, &key, mid, created));
+            match recovery {
+                Ok(()) => format!("回复保存失败：{cause}"),
+                Err(error) => format!(
+                    "回复保存失败：{cause}；任务状态恢复失败：{error}。请检查存储空间和数据库状态后重启应用。"
+                ),
+            }
+        });
         if let Ok(mut active) = ws.active.lock() {
             active.remove(&key);
         }
-        if let Err(e) = saved {
-            let _ = app.emit_to("main", "workspace-error", format!("回复保存失败：{e}"));
+        if let Some(error) = save_error {
+            let _ = app.emit_to("main", "workspace-error", error);
         }
         let _ = app.emit_to(
             "main",
@@ -1059,6 +1085,20 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
     });
     Ok(out)
 }
+
+fn mark_reply_save_failed(db: &Connection, chat: &str, mid: i64, created: i64) -> Result<()> {
+    // Do not retry auxiliary writes or overwrite an already settled message.
+    // SQLite can reuse deleted row ids, so also verify the chat and timestamp.
+    db.execute(
+        "UPDATE messages SET state='failed',
+            notice=coalesce(nullif(notice,'') || ' · ','') || '回复保存失败，重试前请核对执行结果'
+         WHERE id=?1 AND chat=?2 AND created=?3 AND user=0 AND state='running'",
+        params![mid, chat, created],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
 pub(crate) fn next(at: i64, repeat: &str, current: i64) -> Option<i64> {
     if repeat == "once" {
         return None;
@@ -1155,23 +1195,51 @@ pub fn job(app: &AppHandle, db: &mut Connection, k: &str, manual: bool) -> Resul
     let Some(run) = claim_run(db, job, manual, now())? else {
         return Ok(V::Null);
     };
+    // All errors after claiming a run must reach terminal-state handling,
+    // including failures loading documents or reading preferences.
+    let outcome = prepare_run(db, job, run, manual).and_then(|request| start(app, db, &request));
+    let out = match outcome {
+        Ok(v) => v,
+        Err(e) => {
+            let state = if e.contains("需要本次") {
+                "skipped"
+            } else {
+                "failed"
+            };
+            let dest = record_failure(db, run, job, state, &e)?;
+            let _ = app.emit_to("main", "changed", json!({"id":dest,"mid":0}));
+            return Err(e);
+        }
+    };
+    // Generation has already started. A navigation metadata failure must
+    // not be reported as a failed launch and invite a duplicate execution.
+    if let Err(e) = db.execute(
+        "UPDATE jobs SET last_chat=? WHERE id=?",
+        params![text(&out, "id"), k],
+    ) {
+        let _ = app.emit_to(
+            "main",
+            "workspace-error",
+            format!("计划已启动，但最近会话记录保存失败：{e}"),
+        );
+    }
+    Ok(out)
+}
+
+fn prepare_run(db: &Connection, job: &V, run: i64, manual: bool) -> Result<V> {
+    let k = text(job, "id");
     // Resolve the document ids from the same job snapshot as the recipient.
     let raw_docs = job["docs"].as_str().unwrap_or("[]");
-    let Ok(expected) = serde_json::from_str::<Vec<String>>(raw_docs) else {
-        let reason = "计划引用资料格式无效，请重新编辑";
-        let dest = record_failure(db, run, job, "failed", reason)?;
-        let _ = app.emit_to("main", "changed", json!({"id":dest,"mid":0}));
-        return Err(reason.into());
-    };
+    let expected = serde_json::from_str::<Vec<String>>(raw_docs)
+        .map_err(|_| "计划引用资料格式无效，请重新编辑".to_owned())?;
     let docs = list(
         db,
         "SELECT name,body AS text FROM library WHERE id IN (SELECT value FROM json_each(?))",
         [raw_docs],
     )?;
+    let documents = docs.as_array().ok_or("计划资料查询结果无效")?;
     if !expected.is_empty() {
-        let names = docs
-            .as_array()
-            .unwrap()
+        let names = documents
             .iter()
             .map(|d| text(d, "name"))
             .collect::<Vec<_>>();
@@ -1184,7 +1252,7 @@ pub fn job(app: &AppHandle, db: &mut Connection, k: &str, manual: bool) -> Resul
     let approval = crate::store::pref(db, "approval")?;
     let permission = approval.as_str().unwrap_or("ask");
     let project = text(job, "project");
-    let outcome = if !project.is_empty()
+    if !project.is_empty()
         && !db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
@@ -1211,34 +1279,11 @@ pub fn job(app: &AppHandle, db: &mut Connection, k: &str, manual: bool) -> Resul
         )
     {
         Err("联网操作需要本次批准，请选择立即执行".to_string())
-    } else if docs.as_array().unwrap().len() != expected.len() {
+    } else if documents.len() != expected.len() {
         Err("引用的资料已删除，请重新选择".to_string())
     } else {
-        start(
-            app,
-            db,
-            &json!({"body":job["prompt"],"folder":project,"delivery":job["delivery"],"jobName":job["name"],"selection":job["options"],"fixedModel":job["fixed_model"],"profile":job["profile"],"workflow":job["workflow"],"tool":job["tool"],"files":docs,"run":run,"service":job["service"],"serviceModel":job["service_model"]}),
-        )
-    };
-    let out = match outcome {
-        Ok(v) => v,
-        Err(e) => {
-            let state = if e.contains("需要本次") {
-                "skipped"
-            } else {
-                "failed"
-            };
-            let dest = record_failure(db, run, job, state, &e)?;
-            let _ = app.emit_to("main", "changed", json!({"id":dest,"mid":0}));
-            return Err(e);
-        }
-    };
-    db.execute(
-        "UPDATE jobs SET last_chat=? WHERE id=?",
-        params![text(&out, "id"), k],
-    )
-    .map_err(err)?;
-    Ok(out)
+        Ok(json!({"body":job["prompt"],"folder":project,"delivery":job["delivery"],"jobName":job["name"],"selection":job["options"],"fixedModel":job["fixed_model"],"profile":job["profile"],"workflow":job["workflow"],"tool":job["tool"],"files":docs,"run":run,"service":job["service"],"serviceModel":job["service_model"]}))
+    }
 }
 fn record_failure(
     db: &mut Connection,
@@ -1247,21 +1292,49 @@ fn record_failure(
     state: &str,
     reason: &str,
 ) -> Result<String> {
+    let target = if state == "failed" { text(job, "delivery") } else { "" };
+    match save_failure(db, run, job, state, reason, target) {
+        Err(first) if !target.is_empty() => {
+            // The first transaction has rolled back, including any partial notice.
+            // Retry only the outcome, never the job or the delivery itself.
+            save_failure(db, run, job, state, reason, "").map_err(|second| {
+                format!("{reason}；保存失败通知时出错：{first}；单独保存运行记录也失败：{second}")
+            })
+        }
+        result => result,
+    }
+}
+
+fn save_failure(
+    db: &mut Connection,
+    run: i64,
+    job: &V,
+    state: &str,
+    reason: &str,
+    target: &str,
+) -> Result<String> {
     let tx = db.transaction().map_err(err)?;
+    let changed = tx.execute(
+        "UPDATE runs SET error=? WHERE id=? AND job=? AND mid IS NULL AND error IS NULL",
+        params![reason, run, text(job, "id")],
+    ).map_err(err)?;
+    if changed != 1 {
+        return Err("计划运行记录已变更，无法保存失败状态".into());
+    }
     tx.execute(
         "INSERT INTO run_info(run,state) VALUES(?,?)",
         params![run, state],
     )
     .map_err(err)?;
     let mut dest = String::new();
-    let mut mid = None;
-    let target = text(job, "delivery");
-    if state == "failed" && !target.is_empty() && chat_exists(&tx, target)? {
+    if !target.is_empty() && chat_exists(&tx, target)? {
         let created = now();
         tx.execute("INSERT INTO messages(chat,user,body,created,model,state,notice) VALUES(?,0,'',?,'','failed',?)",
             params![target,created,format!("定时投递 · {} · 执行失败，请在运行记录中查看详情",text(job,"name"))]).map_err(err)?;
-        mid = Some(tx.last_insert_rowid());
+        let mid = tx.last_insert_rowid();
         tx.execute("INSERT INTO message_scope(mid,kind) VALUES(?,'run')", [mid])
+            .map_err(err)?;
+        tx.execute("UPDATE runs SET mid=? WHERE id=?", params![mid, run])
             .map_err(err)?;
         tx.execute(
             "UPDATE chats SET updated=? WHERE id=?",
@@ -1275,11 +1348,6 @@ fn record_failure(
         .map_err(err)?;
         dest = target.to_owned();
     }
-    tx.execute(
-        "UPDATE runs SET error=?,mid=? WHERE id=?",
-        params![reason, mid, run],
-    )
-    .map_err(err)?;
     tx.commit().map_err(err)?;
     Ok(dest)
 }
@@ -1307,12 +1375,55 @@ mod tests {
              INSERT INTO projects(id,root) VALUES('p','root');
              INSERT INTO chats(id,folder,profile) VALUES('c','p','ai');
              INSERT INTO messages(id,chat,user,body,state,files,images) VALUES
-             (1,'c',1,'继续','done','[{\"name\":\"note\"}]','[{\"data\":\"pic\"}]'),
+             (1,'c',1,'继续','done','[{\"name\":\"note\",\"text\":\"原始内容\"}]','[{\"name\":\"截图.png\",\"mediaType\":\"image/png\",\"data\":\"pic\"}]'),
              (2,'c',0,'','running','[]','[]');
              INSERT INTO extras(mid,tool,profile) VALUES(2,'project-pending','ai');",
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn retry_accepts_legacy_empty_attachments_and_rejects_damaged_content() {
+        let db = retry_fixture();
+        db.execute_batch(
+            "UPDATE messages SET state='failed' WHERE id=2;
+             UPDATE extras SET tool='' WHERE mid=2;",
+        )
+        .unwrap();
+        for empty in [None, Some("null"), Some("[]")] {
+            db.execute(
+                "UPDATE messages SET files=?1,images=?1 WHERE id=1",
+                [empty],
+            )
+            .unwrap();
+            let request = retry_request(&db, 2).unwrap();
+            assert_eq!(request["body"], "继续");
+            assert_eq!(request["files"], json!([]));
+            assert_eq!(request["images"], json!([]));
+        }
+        for (files, images) in [
+            ("{broken", "[]"),
+            ("[]", "[broken"),
+            ("{}", "[]"),
+            ("[]", "false"),
+            (r#"[{"name":"保留.txt","text":"正文"},null]"#, "[]"),
+            (r#"[{"name":"坏文件","text":false}]"#, "[]"),
+            (r#"[{"name":"   ","text":"正文"}]"#, "[]"),
+            ("[]", r#"[{"mediaType":"image/png","data":""}]"#),
+            ("[]", r#"[{"mediaType":"image/png","data":42}]"#),
+            ("[]", r#"[{"mediaType":"image/gif","data":"abc"}]"#),
+        ] {
+            db.execute(
+                "UPDATE messages SET files=?1,images=?2 WHERE id=1",
+                params![files, images],
+            )
+            .unwrap();
+            let error = retry_request(&db, 2).unwrap_err();
+            assert!(error.contains("重新编辑"), "{error}");
+            let stored = list(&db, "SELECT files,images FROM messages WHERE id=1", []).unwrap();
+            assert_eq!(stored, json!([{"files":files,"images":images}]));
+        }
     }
 
     fn record_retry(db: &Connection) {
@@ -1323,6 +1434,48 @@ mod tests {
                     "startPaths":["src/test.ts"]}),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn history_isolates_malformed_attachments_and_preserves_valid_files() {
+        let db = retry_fixture();
+        db.execute_batch(
+            "UPDATE messages SET state='done',body='原回复' WHERE id=2;
+             INSERT INTO messages(id,chat,user,body,state,files) VALUES
+               (3,'c',1,'私有资料','done','[{\"name\":\"private.txt\",\"text\":\"不可带入\"}]');
+             INSERT INTO message_scope(mid,kind) VALUES(3,'private');",
+        )
+        .unwrap();
+        let latest = json!({"user":true,"body":"继续提问","files":[]});
+        for (raw, expected) in [
+            (Some("{invalid"), json!([])),
+            (None, json!([])),
+            (Some("null"), json!([])),
+            (Some(r#"{"name":"错误.txt","text":"错误格式"}"#), json!([])),
+            (
+                Some(r#"[null,42,"旧数据",{}, {"name":"坏文件","text":false},{"id":"d1","name":"有效.txt","text":"保留正文"}]"#),
+                json!([{"id":"d1","name":"有效.txt","text":"保留正文"}]),
+            ),
+        ] {
+            db.execute("UPDATE messages SET files=? WHERE id=1", [raw])
+                .unwrap();
+            let expected_history = json!([
+                {"user":true,"body":"继续","files":expected},
+                {"user":false,"body":"原回复","files":[]},
+                latest
+            ]);
+            let ordinary = history(&db, "c", latest.clone()).unwrap();
+            let project = crate::agent::scoped_history(
+                &db, "c", "p", latest.clone(), None, "ai",
+            )
+            .unwrap();
+            assert_eq!(json!(ordinary), expected_history);
+            assert_eq!(json!(project), expected_history);
+            let stored: Option<String> = db
+                .query_row("SELECT files FROM messages WHERE id=1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(stored.as_deref(), raw);
+        }
     }
 
     #[test]
@@ -1445,6 +1598,84 @@ mod tests {
                 assert!(retry_request(&db, 6).unwrap()["retryWorkflowFrom"].is_null());
             }
         }
+    }
+
+    #[test]
+    fn project_references_ignore_invalid_ids_and_preserve_project_boundaries() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::store::setup(&db).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO folders VALUES('p','当前项目','project',''),('other','其他项目','project','');
+             INSERT INTO projects(id,docs,recent) VALUES('p','[]',0),('other','["other-doc"]',0);
+             INSERT INTO library(id,name,body,created) VALUES
+               ('valid','有效资料','保留的正文',1),
+               ('other-doc','其他项目资料','其他项目的正文',2),
+               ('42','数字编号资料','错误的数字引用',3),
+               ('1','布尔编号资料','错误的布尔引用',4),
+               (' ','空白编号资料','错误的空白引用',5);
+             INSERT INTO chats(id,title,folder) VALUES
+               ('current','当前对话','p'),('recent','近期对话','p'),('outside','其他对话','other');
+             INSERT INTO messages(id,chat,user,body,state) VALUES
+               (1,'current',1,'当前对话内容','done'),
+               (2,'recent',1,'允许引用的近期内容','done'),
+               (3,'recent',0,'私有消息','done'),
+               (4,'outside',1,'其他项目的消息','done'),
+               (5,'recent',0,'尚未完成的回复','running');
+             INSERT INTO message_scope(mid,kind) VALUES(3,'private');"#,
+        )
+        .unwrap();
+        let read = |folder: &str| references(&db, folder, "current", "资料").unwrap();
+        for raw in [
+            "",
+            "{broken",
+            "null",
+            "false",
+            "42",
+            r#""valid""#,
+            r#"{"id":"valid"}"#,
+            r#"[null,42,true,false,{},["valid"]," ","\t","\u3000","missing"]"#,
+        ] {
+            db.execute("UPDATE projects SET docs=? WHERE id='p'", [raw])
+                .unwrap();
+            assert_eq!(read("p"), "", "{raw}");
+        }
+        let mixed = r#"[null,42,true,"valid","missing","valid",{}," "]"#;
+        db.execute("UPDATE projects SET docs=? WHERE id='p'", [mixed])
+            .unwrap();
+        assert_eq!(read("p"), "\n【项目资料 有效资料】\n保留的正文");
+        assert_eq!(read("other"), "\n【项目资料 其他项目资料】\n其他项目的正文");
+        assert_eq!(read(""), "");
+        assert_eq!(read("missing"), "");
+        db.execute("UPDATE projects SET docs='{broken',recent=1 WHERE id='p'", [])
+            .unwrap();
+        assert_eq!(read("p"), "\n【近期对话片段】允许引用的近期内容");
+        let stored: String = db
+            .query_row("SELECT docs FROM projects WHERE id='p'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, "{broken");
+    }
+
+    #[test]
+    fn project_references_keep_the_relevance_and_content_limits() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::store::setup(&db).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO folders VALUES('p','项目','project','');
+             INSERT INTO projects(id,docs,recent) VALUES('p','["a","b","c","d","e"]',0);
+             INSERT INTO library(id,name,body,created) VALUES
+               ('a','资料甲','普通内容',1),('b','资料乙','普通内容',2),
+               ('c','资料丙','普通内容',3),('d','资料丁','普通内容',4),
+               ('e','重点报告','待更新',5);"#,
+        )
+        .unwrap();
+        let long_body = format!("{}不应出现的尾部", "文".repeat(8000));
+        db.execute("UPDATE library SET body=? WHERE id='e'", [&long_body])
+            .unwrap();
+        let result = references(&db, "p", "current", "重点报告").unwrap();
+        assert_eq!(result.matches("【项目资料 ").count(), 4);
+        assert!(result.starts_with("\n【项目资料 重点报告】\n"));
+        assert!(result.contains(&"文".repeat(8000)));
+        assert!(!result.contains("不应出现的尾部"));
     }
 
     #[test]
@@ -1613,6 +1844,53 @@ mod tests {
     }
 
     #[test]
+    fn failed_delivery_does_not_roll_back_the_run_outcome() {
+        use crate::store::{query, setup};
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        setup(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO chats(id,updated) VALUES('c',10);
+             INSERT INTO jobs(id,name) VALUES('j','晨报');
+             INSERT INTO runs(id,job,started) VALUES(1,'j',100),(2,'j',200);
+             CREATE TRIGGER reject_scope BEFORE INSERT ON message_scope
+             BEGIN SELECT RAISE(ABORT,'cannot save notification'); END;",
+        )
+        .unwrap();
+        let job = json!({"id":"j","name":"晨报","delivery":"c"});
+        let reason = "引用的资料已删除，请重新选择";
+        assert_eq!(
+            record_failure(&mut db, 1, &job, "failed", reason).unwrap(),
+            ""
+        );
+        let history = json!({"op":"runs","id":"j"});
+        let rows = query(&mut db, &history).unwrap();
+        assert_eq!(rows[1]["state"], "failed");
+        assert_eq!(rows[1]["detail"], reason);
+        assert!(rows[1]["mid"].is_null());
+        assert_eq!(list(&db, "SELECT id FROM messages", []).unwrap(), json!([]));
+        assert_eq!(
+            list(&db, "SELECT updated FROM chats", []).unwrap()[0]["updated"],
+            10
+        );
+        assert!(list(&db, "SELECT last_chat FROM jobs", []).unwrap()[0]["last_chat"].is_null());
+
+        db.execute_batch("DROP TRIGGER reject_scope").unwrap();
+        assert_eq!(
+            record_failure(&mut db, 2, &job, "failed", reason).unwrap(),
+            "c"
+        );
+        let rows = query(&mut db, &history).unwrap();
+        assert_eq!(rows[0]["state"], "failed");
+        assert_eq!(rows[0]["chat"], "c");
+        assert_eq!(rows[0]["detail"], reason);
+        assert_eq!(
+            list(&db, "SELECT kind FROM message_scope", []).unwrap(),
+            json!([{"kind":"run"}])
+        );
+    }
+
+    #[test]
     fn claiming_a_run_rolls_back_the_schedule_if_recording_fails() {
         let mut db = Connection::open_in_memory().unwrap();
         crate::store::setup(&db).unwrap();
@@ -1641,6 +1919,42 @@ mod tests {
             list(&db, "SELECT started FROM runs ORDER BY id", []).unwrap(),
             json!([{"started":1100},{"started":1200}])
         );
+    }
+
+    #[test]
+    fn reply_save_failure_settles_only_the_original_running_reply() {
+        use crate::store::{query, setup};
+        let mut db = Connection::open_in_memory().unwrap();
+        setup(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO chats(id) VALUES('c');
+             INSERT INTO messages(id,chat,user,body,created,state,notice) VALUES
+              (1,'c',1,'用户要求',1000,'done',''),
+              (2,'c',0,'',1000,'running','定时投递 · 晨报'),
+              (3,'c',0,'原回复',1000,'done','原提示');
+             INSERT INTO runs(id,job,started,mid) VALUES(1,'j',900,2);",
+        )
+        .unwrap();
+        let running = json!({"op":"runs","id":"j","state":"running"});
+        mark_reply_save_failed(&db, "other", 2, 1000).unwrap();
+        mark_reply_save_failed(&db, "c", 2, 999).unwrap();
+        mark_reply_save_failed(&db, "c", 3, 1000).unwrap();
+        assert_eq!(query(&mut db, &running).unwrap()[0]["mid"], 2);
+        assert_eq!(
+            list(&db, "SELECT body,state,notice FROM messages WHERE id=3", []).unwrap(),
+            json!([{"body":"原回复","state":"done","notice":"原提示"}])
+        );
+
+        mark_reply_save_failed(&db, "c", 2, 1000).unwrap();
+        assert_eq!(query(&mut db, &running).unwrap(), json!([]));
+        let history = json!({"op":"runs","id":"j"});
+        let rows = query(&mut db, &history).unwrap();
+        assert_eq!(rows[0]["state"], "failed");
+        assert!(text(&rows[0], "detail").starts_with("定时投递 · 晨报 · 回复保存失败"));
+        let tasks = query(&mut db, &json!({"op":"tasks","kind":"scheduled"})).unwrap();
+        assert_eq!(tasks[0]["state"], "failed");
+        mark_reply_save_failed(&db, "c", 2, 1000).unwrap();
+        assert_eq!(query(&mut db, &history).unwrap(), rows);
     }
 
     #[test]
@@ -1683,7 +1997,22 @@ fn references(db: &Connection, folder: &str, chat: &str, body: &str) -> Result<S
     if folder.is_empty() {
         return Ok(out);
     }
-    let rows=list(db,"SELECT name,body FROM library WHERE id IN (SELECT value FROM projects,json_each(docs) WHERE projects.id=?)",[folder])?;
+    // Only accept explicit document IDs from an array. Malformed legacy data
+    // must not prevent a conversation or select unrelated library entries.
+    let rows = list(
+        db,
+        "SELECT name,body FROM library WHERE id IN (
+            SELECT item.value FROM projects AS p
+            CROSS JOIN json_each(
+                CASE WHEN json_valid(p.docs) THEN
+                    CASE WHEN json_type(p.docs)='array' THEN p.docs END
+                END
+            ) AS item
+            WHERE p.id=?1 AND item.type='text'
+              AND trim(item.value,char(9,10,11,12,13,32,160,12288))<>''
+        )",
+        [folder],
+    )?;
     let mut refs = rows.as_array().unwrap().iter().collect::<Vec<_>>();
     refs.sort_by_key(|r| {
         std::cmp::Reverse(
@@ -1832,8 +2161,37 @@ fn retry_request(db: &Connection, mid: i64) -> Result<V> {
     if row.is_null() {
         return Err("此任务需在原会话中重新核对".into());
     }
-    let files: V = serde_json::from_str(text(row, "files")).map_err(err)?;
-    let images: V = serde_json::from_str(text(row, "images")).map_err(err)?;
+    // Legacy rows may store an empty collection as SQL NULL or JSON null.
+    // A retry must never silently discard part of the original request.
+    const INVALID_ATTACHMENTS: &str =
+        "原消息的附件已损坏或格式不受支持，请重新编辑并核对附件后发送";
+    let decode = |raw: &V| -> Result<Vec<V>> {
+        if raw.is_null() {
+            return Ok(Vec::new());
+        }
+        let encoded = raw.as_str().ok_or(INVALID_ATTACHMENTS)?;
+        let items = serde_json::from_str::<Option<Vec<V>>>(encoded)
+            .map_err(|_| INVALID_ATTACHMENTS)?
+            .unwrap_or_default();
+        if items.len() > 4 {
+            return Err("原消息的附件数量超限，请重新编辑，每轮最多四份资料和四张图片".into());
+        }
+        Ok(items)
+    };
+    let files = decode(&row["files"])?;
+    let images = decode(&row["images"])?;
+    if files
+        .iter()
+        .any(|file| text(file, "name").trim().is_empty() || !file["text"].is_string())
+        || images.iter().any(|image| {
+            let data = text(image, "data");
+            !matches!(text(image, "mediaType"), "image/png" | "image/jpeg")
+                || data.trim().is_empty()
+                || data.len() > 4_194_304
+        })
+    {
+        return Err(INVALID_ATTACHMENTS.into());
+    }
     let mut request = json!({
         "id":row["chat"], "profile":row["profile"], "body":row["body"],
         "workflow":row["workflow"], "files":files, "images":images

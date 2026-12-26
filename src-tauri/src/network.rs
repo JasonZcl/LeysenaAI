@@ -573,12 +573,15 @@ pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
     if op == "download" {
         let db = store::connect(&ws.path)?;
         let args = rusqlite::params![cache_profile, text(a, "container"), text(a, "file")];
-        if let Ok(bytes) = db.query_row(
+        match db.query_row(
             "SELECT data FROM cloud WHERE profile=? AND container=? AND file=?",
             args,
             |r| r.get::<_, Vec<u8>>(0),
         ) {
-            return Ok(STANDARD.encode(bytes).into());
+            Ok(bytes) => return Ok(STANDARD.encode(bytes).into()),
+            Err(rusqlite::Error::QueryReturnedNoRows) if a["cached"] == false => {}
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(V::Null),
+            Err(error) => return Err(err(error)),
         }
     }
     let (p, c) = {

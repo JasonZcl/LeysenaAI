@@ -9,6 +9,7 @@ import {
 import { AppWindow, TriangleAlert } from "lucide-react";
 import { api } from "./core";
 import { Modal } from "./dialogs";
+import { isDarkAppearance, readAppearance, savePreference } from "./preferences";
 import "./startup.css";
 
 type Status = "checking" | "ready" | "locked" | "error";
@@ -53,20 +54,11 @@ export function StartupGate({
     if (status === "ready") return;
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const sync = () => {
-      const appearance = ["system", "light", "dark"].includes(
-        localStorage.appearance,
-      )
-        ? localStorage.appearance
-        : localStorage.getItem("dark") == null
-          ? "system"
-          : localStorage.dark === "true"
-            ? "dark"
-            : "light";
-      const dark =
-        appearance === "system" ? media.matches : appearance === "dark";
+      const appearance = readAppearance();
+      const dark = isDarkAppearance(appearance, media.matches);
       document.documentElement.dataset.mode = dark ? "dark" : "light";
-      localStorage.appearance = appearance;
-      localStorage.dark = String(dark);
+      savePreference("appearance", appearance);
+      savePreference("dark", String(dark));
       void api("appearance", { dark }).catch(() => {});
     };
     sync();

@@ -188,21 +188,19 @@ pub fn reports(db: &Connection, mid: i64, body: &str, files: &[V]) -> Result<()>
     }
     Ok(())
 }
-pub fn upgrade(db: &Connection) -> Result<()> {
-    if store::pref(db, "snippetIndex")? == true {
+pub fn upgrade(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    if store::pref(tx, "snippetIndex")? == true {
         return Ok(());
     }
-    let tx = db.unchecked_transaction().map_err(err)?;
     {
         let mut q=tx.prepare("SELECT id,body FROM messages WHERE user=0 AND state='done' AND (instr(body,'~~~') OR instr(body,'\x60\x60\x60')) AND NOT EXISTS (SELECT 1 FROM extras WHERE mid=messages.id AND tool='code')").map_err(err)?;
         let mut rows = q.query([]).map_err(err)?;
         while let Some(row) = rows.next().map_err(err)? {
             let body: String = row.get(1).map_err(err)?;
-            index(&tx, row.get(0).map_err(err)?, &body, None)?;
+            index(tx, row.get(0).map_err(err)?, &body, None)?;
         }
     }
-    store::save_pref(&tx, "snippetIndex", &V::Bool(true))?;
-    tx.commit().map_err(err)
+    store::save_pref(tx, "snippetIndex", &V::Bool(true))
 }
 // Snippets occupy negative IDs in the combined library, leaving message IDs unchanged.
 pub const LIBRARY:&str=" UNION ALL
@@ -257,8 +255,11 @@ print(3)
  DELETE FROM prefs WHERE name='snippetIndex';",
         )
         .unwrap();
-        upgrade(&db).unwrap();
-        upgrade(&db).unwrap();
+        for _ in 0..2 {
+            let tx = db.transaction().unwrap();
+            upgrade(&tx).unwrap();
+            tx.commit().unwrap();
+        }
         let items = store::query(&mut db, &json!({"op":"artifacts","kind":"snippet"})).unwrap();
         assert_eq!(items.as_array().unwrap().len(), 2);
         let id = &items[0]["id"];

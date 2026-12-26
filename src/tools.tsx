@@ -7,9 +7,19 @@ import {
 } from "./actions";
 import { webInstruction } from "./web-url";
 import { track } from "./activity";
+import {
+  analysisExport,
+  analysisFileInfo,
+  readAnalysisFile,
+  storedDownloads,
+  storedGeneratedPictures,
+  type AnalysisDownload,
+  type GeneratedPicture,
+} from "./stored-attachments";
 import { slashQuery } from "./composer-input";
 import { approvalMode, automaticWrite, type ApprovalMode } from "./approval";
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
+import { VoiceSession } from "./voice-session";
 import { confirm, Modal } from "./dialogs";
 import { displayProjectPath } from "./project-progress";
 import { diffLines } from "diff";
@@ -23,7 +33,7 @@ import {
   type Msg,
   workflows,
 } from "./core";
-import { Mic, ShieldCheck, FileCode2 } from "lucide-react";
+import { Mic, FileCode2 } from "lucide-react";
 import "./project-run.css";
 export const toolLabels: Record<string, string> = {
   quotes: "行情播报",
@@ -606,32 +616,73 @@ export function Media({
   mid: number;
   edit?: (p: Picture) => void;
 }) {
-  const [images, set] = useState<Picture[]>([]),
-    [files, list] = useState<
-      {
-        name: string;
-        file: string;
-        container: string;
-        id?: string;
-        origin?: string;
-        cached?: boolean;
-      }[]
-    >([]),
-    [id, profile] = useState("");
+  return <MediaContent key={mid} mid={mid} edit={edit} />;
+}
+
+function MediaContent({
+  mid,
+  edit,
+}: {
+  mid: number;
+  edit?: (p: Picture) => void;
+}) {
+  const [content, setContent] = useState<{
+    images: GeneratedPicture[];
+    files: (AnalysisDownload | null)[];
+    incomplete: boolean;
+  } | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, retry] = useState(0);
+  const [error, setError] = useState("");
   useEffect(() => {
-    void api<{ media: string; downloads: string; profile: string }[]>("media", {
-      mid,
-    }).then(([e]) => {
-      if (e) {
-        set(JSON.parse(e.media));
-        list(JSON.parse(e.downloads));
-        profile(e.profile);
-      }
-    });
-  }, [mid]);
+    let active = true;
+    setFailed(false);
+    void api<{ media: string | null; downloads: string | null; profile: string }[]>(
+      "media",
+      { mid },
+    )
+      .then(([row]) => {
+        if (!active) return;
+        const pictures = storedGeneratedPictures(row?.media);
+        const downloads = storedDownloads(row?.downloads, row?.profile);
+        setContent({
+          images: pictures.items,
+          files: downloads.slots,
+          incomplete: pictures.incomplete || downloads.incomplete,
+        });
+      })
+      .catch(() => {
+        if (active) setFailed(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [mid, attempt]);
+  async function perform(action: () => Promise<unknown>) {
+    setError("");
+    try {
+      await action();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+  if (failed)
+    return (
+      <div className="bar wrap">
+        <small className="danger" role="alert">附件加载失败</small>
+        <button onClick={() => retry((n) => n + 1)}>重新加载</button>
+      </div>
+    );
+  if (!content) return null;
   return (
     <>
-      {images.map((img, i) => (
+      {content.incomplete && (
+        <small className="danger" role="status">
+          部分图片或分析文件的记录已损坏，已保留可用附件。
+        </small>
+      )}
+      {error && <small className="danger" role="alert">{error}</small>}
+      {content.images.map((img, i) => (
         <div key={i} className="mediaCard">
           <img
             alt={img.name}
@@ -639,86 +690,115 @@ export function Media({
           />
           <div className="bar">
             <button
-              onClick={() =>
+              onClick={() => void perform(() =>
                 api("export", {
-                  ext: img.name.split(".").pop(),
+                  ext: img.extension,
                   name: "LeysenaAI",
                   encoded: img.data,
-                })
-              }
+                }),
+              )}
             >
               另存图片
             </button>
             <button
-              onClick={async () => {
+              onClick={() => void perform(async () => {
                 const blob = await (
                   await fetch("data:" + img.mediaType + ";base64," + img.data)
                 ).blob();
                 const canvas = document.createElement("canvas");
                 const bmp = await createImageBitmap(blob);
-                canvas.width = bmp.width;
-                canvas.height = bmp.height;
-                canvas.getContext("2d")?.drawImage(bmp, 0, 0);
-                bmp.close();
+                try {
+                  canvas.width = bmp.width;
+                  canvas.height = bmp.height;
+                  const context = canvas.getContext("2d");
+                  if (!context) throw Error("无法复制图片");
+                  context.drawImage(bmp, 0, 0);
+                } finally {
+                  bmp.close();
+                }
                 const png = await new Promise<Blob>((r, j) =>
                   canvas.toBlob((b) => (b ? r(b) : j(Error("无法复制图片")))),
                 );
                 await navigator.clipboard.write([
                   new ClipboardItem({ "image/png": png }),
                 ]);
-              }}
+              })}
             >
               复制图片
             </button>
-            {edit && <button onClick={() => edit(img)}>继续编辑</button>}
+            {edit && (
+              img.extension !== "webp" && img.data.length <= 4_194_304 ? (
+                <button onClick={() => edit({ name: img.name, mediaType: img.mediaType, data: img.data })}>
+                  继续编辑
+                </button>
+              ) : (
+                <small className="hint">继续编辑仅支持 3 MB 以内的 PNG 或 JPEG 图片</small>
+              )
+            )}
           </div>
         </div>
       ))}
-      {files.map((f, ordinal) => (
-        <div
-          className="bar wrap"
-          key={[f.id, f.container, f.file, ordinal].join("/")}
-        >
-          <button
-            onClick={async () => {
-              const encoded = await track("下载分析文件 · " + f.name, () =>
-                api<string>("download", { id, ...f }),
-              );
-              const ext = f.name?.split(".").pop()?.toLowerCase();
-              await api("export", {
-                name: f.name.replace(/\.[^.]+$/, ""),
-                ext,
-                encoded,
-              });
-            }}
-          >
-            {f.cached ? "导出本地缓存" : "下载分析文件"} · {f.name}
-          </button>
-          <button
-            onClick={async () => {
-              if (
-                !f.cached &&
-                !(await confirm("下载此文件并作为独立成果保存在本机？"))
-              )
-                return;
-              const child = await track("归档 · " + f.name, async () => {
-                const encoded = await api<string>("download", { id, ...f });
-                return api<number>("saveAnalysis", {
-                  mid,
-                  ordinal,
-                  file: f,
-                  encoded,
-                });
-              });
-              window.dispatchEvent(
-                new CustomEvent("analysis-saved", { detail: child }),
-              );
-            }}
-          >
-            单独归档
-          </button>
-        </div>
-      ))}
+      {content.files.map((f, ordinal) => {
+        if (!f) return null;
+        const { ext, canArchive } = analysisFileInfo(f.name);
+        const read = (purpose: string) =>
+          readAnalysisFile(
+            f,
+            (request) => api<string | null>("download", request),
+            () =>
+              confirm(
+                `本地没有可用缓存。允许通过关联的服务连接下载「${f.name}」并${purpose}？`,
+              ),
+          );
+        return (
+          <div className="bar wrap" key={ordinal}>
+            <button
+              onClick={() =>
+                void perform(() =>
+                  track("导出分析文件 · " + f.name, async () => {
+                    const encoded = await read(ext ? "导出到本机" : "打包为 ZIP 导出");
+                    if (encoded === null) return null;
+                    return api<boolean>(
+                      "export",
+                      await analysisExport(f.name, encoded),
+                    );
+                  }),
+                )
+              }
+            >
+              {!ext ? "导出为 ZIP" : f.cached ? "导出本地缓存" : "下载分析文件"} · {f.name}
+            </button>
+            {canArchive ? (
+              <button
+                onClick={() =>
+                  void perform(async () => {
+                    const child = await track("归档 · " + f.name, async () => {
+                      const encoded = await read("作为独立成果保存在本机");
+                      if (encoded === null) return null;
+                      return api<number>("saveAnalysis", {
+                        mid,
+                        ordinal,
+                        file: f.source,
+                        encoded,
+                      });
+                    });
+                    if (child === null) return;
+                    window.dispatchEvent(
+                      new CustomEvent("analysis-saved", { detail: child }),
+                    );
+                  })
+                }
+              >
+                单独归档
+              </button>
+            ) : (
+              <small className="hint">
+                {ext ? "文件名过长，暂不支持单独归档" : "此格式支持 ZIP 导出，暂不支持单独归档"}
+              </small>
+            )}
+          </div>
+        );
+      })}
     </>
   );
 }
@@ -736,167 +816,116 @@ export function Voice({
     [muted, mute] = useState(false),
     [captions, subtitle] = useState(""),
     [live, toggle] = useState(false);
-  const session = useRef<{
-    pc: RTCPeerConnection;
-    stream?: MediaStream;
-    audio: HTMLAudioElement;
-    timer?: number;
-    talking?: boolean;
-    muted?: boolean;
-  } | null>(null);
-  function stop() {
-    const s = session.current;
-    session.current = null;
-    if (s) {
-      s.stream?.getTracks().forEach((t) => t.stop());
-      s.pc.close();
-      s.audio.pause();
-      s.audio.srcObject = null;
-      clearTimeout(s.timer);
-    }
-    toggle(false);
-    mute(false);
-    set("通话已结束");
-  }
-  useEffect(() => {
-    const end = () => {
-      if (document.hidden) stop();
+  const [session] = useState(() => new VoiceSession());
+  const [usageFailed, setUsageFailed] = useState(false);
+  useLayoutEffect(() => {
+    const end = () => session.stop();
+    const visibilityChanged = () => {
+      if (document.hidden) end();
     };
-    document.addEventListener("visibilitychange", end);
+    document.addEventListener("visibilitychange", visibilityChanged);
+    window.addEventListener("pagehide", end);
     return () => {
-      document.removeEventListener("visibilitychange", end);
-      stop();
+      document.removeEventListener("visibilitychange", visibilityChanged);
+      window.removeEventListener("pagehide", end);
+      session.dispose();
     };
-  }, []);
-  function sync() {
-    const s = session.current;
-    if (s?.stream)
-      for (const t of s.stream.getTracks()) t.enabled = !(s.muted || s.talking);
+  }, [session]);
+  function dismiss() {
+    session.stop();
+    close();
   }
-  async function start() {
-    const tool = (await pref<Tools>("tools"))?.voice;
-    const profile = tool?.id ? profiles.find((x) => x.id === tool.id) : p;
-    if (profile?.url !== "https://api.openai.com/v1")
-      throw Error("请在工具与计价中为语音选择 OpenAI 官方连接");
-    if (!navigator.mediaDevices?.getUserMedia)
-      throw Error("当前 WebView 不支持麦克风，请检查系统权限");
-    if (session.current) return;
-    const pc = new RTCPeerConnection(),
-      audio = new Audio();
-    session.current = { pc, audio };
-    toggle(true);
-    set("等待麦克风授权…");
-    subtitle("");
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true },
-      });
-      if (session.current?.pc !== pc) {
-        stream.getTracks().forEach((t) => t.stop());
-        return;
-      }
-      session.current.stream = stream;
-      sync();
-      set("正在连接…");
-      stream.getTracks().forEach((t) => pc.addTrack(t, stream));
-      pc.ontrack = (e) => {
-        audio.srcObject = e.streams[0];
-        void audio.play();
-      };
-      const events = pc.createDataChannel("oai-events");
-      events.onopen = () => {
-        if (session.current?.pc === pc) set("等待说话");
-      };
-      events.onclose = () => {
-        if (session.current?.pc === pc) {
-          stop();
-          set("语音连接已断开");
-        }
-      };
-      events.onmessage = (e) => {
-        if (session.current?.pc !== pc) return;
-        const v = JSON.parse(e.data);
-        if (v.type === "response.done" && v.response?.usage) {
-          const u = v.response.usage;
-          void api("voiceUsage", {
-            id: profile.id,
-            model: tool?.model || "gpt-realtime-2.1-mini",
-            input: u.input_tokens,
-            output: u.output_tokens,
-            cached: u.input_token_details?.cached_tokens,
-          });
-        }
-        if (v.type === "input_audio_buffer.speech_started") set("正在听…");
-        if (
-          v.type === "input_audio_buffer.speech_stopped" ||
-          v.type === "response.created"
-        )
-          set("正在思考…");
-        if (
-          v.type === "response.done" &&
-          ["failed", "incomplete", "cancelled"].includes(v.response?.status)
-        ) {
-          session.current.talking = false;
-          sync();
-          set(
-            v.response.status === "failed"
-              ? "语音回复失败，请重试"
-              : "语音回复未完成",
-          );
-          return;
-        }
-        if (v.type === "error") {
-          stop();
-          set("语音服务返回错误");
-          return;
-        }
-        if (
-          v.type === "output_audio_buffer.started" ||
-          v.type === "output_audio_buffer.stopped"
-        ) {
-          session.current.talking = v.type.endsWith("started");
-          set(session.current.talking ? "正在回答…" : "等待说话");
-          sync();
-        }
-        if (v.type === "conversation.item.input_audio_transcription.completed")
-          subtitle((s) => s + "\n我  " + v.transcript + "\n");
-        if (v.type === "response.output_audio_transcript.delta")
-          subtitle((s) => s + v.delta);
-      };
-      pc.onconnectionstatechange = () => {
-        if (
-          session.current?.pc === pc &&
-          ["disconnected", "failed", "closed"].includes(pc.connectionState)
-        )
-          stop();
-      };
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      const answer = await api<string>("voice", {
-        id: profile.id,
-        voiceModel: tool?.model || "",
-        sdp: offer.sdp,
-      });
-      if (session.current?.pc !== pc) return;
-      await pc.setRemoteDescription({ type: "answer", sdp: answer });
-      if (session.current?.pc === pc)
-        session.current.timer = window.setTimeout(stop, 1800000);
-    } catch (e) {
-      if (session.current?.pc === pc) {
-        stop();
-        set(String(e));
-      }
-    }
+  function start() {
+    return session.start({
+      status: set,
+      live: (active) => {
+        toggle(active);
+        mute(false);
+        if (active) subtitle("");
+      },
+      prepare: async () => {
+        const tool = (await pref<Tools>("tools"))?.voice;
+        const profile = tool?.id ? profiles.find((x) => x.id === tool.id) : p;
+        if (profile?.url !== "https://api.openai.com/v1")
+          throw Error("请在工具与计价中为语音选择 OpenAI 官方连接");
+        const model = tool?.model || "";
+        return {
+          answer: (sdp) =>
+            api<string>("voice", {
+              id: profile.id,
+              voiceModel: model,
+              sdp,
+            }),
+          message: (v) => {
+            if (v.type === "response.done" && v.response?.usage) {
+              const u = v.response.usage;
+              void api("voiceUsage", {
+                id: profile.id,
+                model: model || "gpt-realtime-2.1-mini",
+                input: u.input_tokens,
+                output: u.output_tokens,
+                cached: u.input_token_details?.cached_tokens,
+              }).catch(() => setUsageFailed(true));
+            }
+            if (v.type === "input_audio_buffer.speech_started") set("正在听…");
+            if (
+              v.type === "input_audio_buffer.speech_stopped" ||
+              v.type === "response.created"
+            )
+              set("正在思考…");
+            const status = v.response?.status;
+            if (
+              v.type === "response.done" &&
+              ["failed", "incomplete", "cancelled"].includes(status ?? "")
+            ) {
+              session.setTalking(false);
+              set(
+                status === "failed"
+                  ? "语音回复失败，请重试"
+                  : "语音回复未完成",
+              );
+              return;
+            }
+            if (v.type === "error") {
+              session.stop("语音服务返回错误");
+              return;
+            }
+            if (
+              v.type === "output_audio_buffer.started" ||
+              v.type === "output_audio_buffer.stopped" ||
+              v.type === "output_audio_buffer.cleared"
+            ) {
+              const talking = v.type === "output_audio_buffer.started";
+              session.setTalking(talking);
+              set(talking ? "正在回答…" : "等待说话");
+            }
+            if (
+              v.type === "conversation.item.input_audio_transcription.completed" &&
+              typeof v.transcript === "string"
+            )
+              subtitle((s) => s + "\n我  " + v.transcript + "\n");
+            if (
+              v.type === "response.output_audio_transcript.delta" &&
+              typeof v.delta === "string"
+            )
+              subtitle((s) => s + v.delta);
+          },
+        };
+      },
+    });
   }
   return (
-    <Modal title="实时语音" close={close}>
+    <Modal title="实时语音" close={dismiss}>
       <div className="voicePanel">
         <Mic size={36} />
-        <h3>{state}</h3>
+        <h3 role="status">{state}</h3>
         <small>
           使用 OpenAI 独立语音会话。开始后将发送麦克风音频并可能产生费用。最长
           30 分钟，本机不保存录音。
         </small>
+        {usageFailed && (
+          <small role="alert">部分语音用量未能保存，本机统计可能不完整。</small>
+        )}
         <pre>{captions}</pre>
         <div className="bar">
           {!live ? (
@@ -906,17 +935,16 @@ export function Voice({
           ) : (
             <>
               <button
+                aria-pressed={muted}
                 onClick={() => {
-                  if (session.current) {
-                    session.current.muted = !muted;
-                    mute(!muted);
-                    sync();
-                  }
+                  if (!session.active) return;
+                  session.setMuted(!muted);
+                  mute(!muted);
                 }}
               >
                 {muted ? "取消静音" : "静音"}
               </button>
-              <button className="danger" onClick={stop}>
+              <button className="danger" onClick={() => session.stop()}>
                 结束通话
               </button>
             </>

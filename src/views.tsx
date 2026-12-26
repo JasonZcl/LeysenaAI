@@ -15,7 +15,6 @@ import {
 } from "./providers";
 import { toolLabels } from "./tools";
 import {
-  Docs,
   Dest,
   ProjectOptions,
   Runs,
@@ -34,7 +33,6 @@ import {
   type ReactNode,
 } from "react";
 import {
-  X,
   KeyRound,
   LogIn,
   UserRound,
@@ -74,6 +72,7 @@ import {
   type Chat,
 } from "./core";
 import { useRows } from "./use-rows";
+import { ListFooter } from "./list-footer";
 export { Message } from "./deferred-ui";
 
 export type Shared = {
@@ -1228,29 +1227,30 @@ function LibraryGrid({
           );
         })}
       </div>
-      {!rows.length && !loading && (
+      {!rows.length && !loading && !error && (
         <Empty
           icon={<Folder />}
           title={
-            error
-              ? "资料加载失败"
-              : q.trim()
-                ? "没有匹配的结果"
-                : section === "all"
-                  ? "资料库还是空的"
-                  : "还没有导入资料"
+            q.trim()
+              ? "没有匹配的结果"
+              : section === "all"
+                ? "资料库还是空的"
+                : "还没有导入资料"
           }
           body={
-            error ||
-            (q.trim()
+            q.trim()
               ? "试试其他关键词或切换分类。"
               : section === "all"
                 ? "导入的资料、生成的文档和收藏的回复都会显示在这里。"
-                : "导入 Word、Excel、PPT、PDF、文本或 CSV，在对话中引用正文。")
+                : "导入 Word、Excel、PPT、PDF、文本或 CSV，在对话中引用正文。"
           }
         />
       )}
-      {more && <button onClick={load}>加载更多</button>}
+      <ListFooter
+        label="资料"
+        hasRows={rows.length > 0}
+        {...{ loading, error, more, load }}
+      />
     </>
   );
 }
@@ -1299,18 +1299,31 @@ export function Tasks(props: TaskViewProps) {
   const favoritesOnly = props.artifacts && props.favoritesOnly;
   const kind = favoritesOnly ? "favorites" : filterKind;
   useEffect(() => {
-    if (artifacts) {
-      void api<{ category: string }[]>("categories").then((a) =>
-        folders(a.map((v) => v.category)),
-      );
-      void api<Chat[]>("choices").then(options);
-    }
-  }, [tick, artifacts]);
+    if (!artifacts) return;
+    let active = true;
+    void api<{ category: string }[]>("categories")
+      .then((items) => {
+        if (active) folders(items.map((item) => item.category));
+      })
+      .catch((error) => {
+        if (active) info("文件夹列表加载失败 · " + String(error));
+      });
+    void api<Chat[]>("choices")
+      .then((items) => {
+        if (active) options(items);
+      })
+      .catch((error) => {
+        if (active) info("会话筛选选项加载失败 · " + String(error));
+      });
+    return () => {
+      active = false;
+    };
+  }, [tick, artifacts, info]);
   useEffect(
     () => pick([]),
     [kind, category, project, trash, q, from, to, model, chat],
   );
-  const { rows, more, load } = useRows<Task>(
+  const { rows, more, load, loading, error } = useRows<Task>(
     artifacts ? "artifacts" : "tasks",
     {
       q,
@@ -1328,6 +1341,14 @@ export function Tasks(props: TaskViewProps) {
     },
     tick,
   );
+  useEffect(() => {
+    if (!artifacts || !batch || loading || error) return;
+    const visibleIds = new Set(rows.map((row) => row.id));
+    pick((ids) => {
+      const retained = ids.filter((id) => visibleIds.has(id));
+      return retained.length === ids.length ? ids : retained;
+    });
+  }, [artifacts, batch, loading, error, rows]);
   return (
     <div className={artifacts ? "libraryResults" : "page"}>
       <div className="toolbar">
@@ -1490,16 +1511,30 @@ export function Tasks(props: TaskViewProps) {
           info={info}
         />
       )}
-      {!rows.length && (
+      {!rows.length && !loading && !error && (
         <Empty
           icon={<Bookmark />}
           title={
-            q || id ? "没有匹配的结果" : artifacts ? "还没有成果" : "还没有任务"
+            q.trim() || id || filterKind || category || project || from || to || model || chat
+              ? "没有匹配的结果"
+              : trash
+                ? "回收站为空"
+                : favoritesOnly
+                  ? "还没有收藏"
+                  : artifacts
+                    ? "还没有成果"
+                    : "还没有任务"
           }
           body={
-            artifacts
-              ? "生成的文档和收藏的回复会显示在这里。"
-              : "发起对话后，在这里查看进度、耗时和模型用量。"
+            q.trim() || id || filterKind || category || project || from || to || model || chat
+              ? "试试其他关键词或调整筛选条件。"
+              : trash
+                ? "移入回收站的成果会显示在这里。"
+                : favoritesOnly
+                  ? "收藏的回复和成果会显示在这里。"
+                  : artifacts
+                    ? "生成的文档和收藏的回复会显示在这里。"
+                    : "发起对话后，在这里查看进度、耗时和模型用量。"
           }
         />
       )}
@@ -1659,7 +1694,11 @@ export function Tasks(props: TaskViewProps) {
           </button>
         </div>
       ))}
-      {more && <button onClick={load}>加载更多</button>}
+      <ListFooter
+        label={artifacts ? "成果" : "任务"}
+        hasRows={rows.length > 0}
+        {...{ loading, error, more, load }}
+      />
     </div>
   );
 }
@@ -2101,9 +2140,16 @@ export function Result({
   );
 }
 function localDate(at: number) {
-  return new Date(at - new Date(at).getTimezoneOffset() * 60000)
-    .toISOString()
-    .slice(0, 16);
+  if (!Number.isSafeInteger(at) || at <= 0) return "";
+  const date = new Date(at);
+  if (!Number.isFinite(date.getTime())) return "";
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const day = [
+    date.getFullYear(),
+    pad(date.getMonth() + 1),
+    pad(date.getDate()),
+  ].join("-");
+  return `${day}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 export function Jobs({
   meta,
@@ -2121,7 +2167,7 @@ export function Jobs({
   }, []);
   const [history, runs] = useState(false),
     [batch, manage] = useState(false),
-    [selected, pick] = useState<string[]>([]);
+    [checkedIds, pick] = useState<string[]>([]);
   const [editing, edit] = useState<Job | null>(initial);
   const add = () => {
     if (!meta.profiles.length) {
@@ -2149,11 +2195,17 @@ export function Jobs({
       : !t.at || (t.repeat === "once" && t.at <= Date.now())
         ? "已结束"
         : "已暂停";
+  const keyword = query.trim().toLowerCase();
   const shown = meta.jobs.filter(
     (t) =>
       (!status || state(t) === status) &&
-      t.name.toLowerCase().includes(query.trim().toLowerCase()),
+      t.name.toLowerCase().includes(keyword),
   );
+  const visibleIds = new Set(shown.map((job) => job.id));
+  const selected = checkedIds.filter((id) => visibleIds.has(id));
+  useEffect(() => {
+    if (selected.length !== checkedIds.length) pick(selected);
+  }, [checkedIds, selected]);
   const j = editing;
   return (
     <div className="page">
@@ -2270,9 +2322,22 @@ export function Jobs({
           {state(t) !== "已结束" && !t.locked && (
             <button
               title={t.enabled ? "暂停" : "恢复"}
-              onClick={async () => {
-                await api("toggleJob", { id: t.id });
-                refresh();
+              onClick={async (event) => {
+                const button = event.currentTarget;
+                if (button.disabled) return;
+                button.disabled = true;
+                try {
+                  await api("toggleJob", {
+                    id: t.id,
+                    expected: t.enabled,
+                    expectedAt: t.at,
+                  });
+                } catch (error) {
+                  info(String(error));
+                } finally {
+                  button.disabled = false;
+                  refresh();
+                }
               }}
             >
               {t.enabled ? <Pause /> : <Check />}

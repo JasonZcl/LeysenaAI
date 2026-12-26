@@ -31,8 +31,15 @@ pub fn connect(p: &Path) -> Result<Connection> {
     Ok(db)
 }
 pub fn setup(db: &Connection) -> Result<()> {
+    // SQLite requires journal mode changes to happen outside a transaction.
+    db.execute_batch("PRAGMA journal_mode=WAL;").map_err(err)?;
+    let tx = db.unchecked_transaction().map_err(err)?;
+    setup_workspace(&tx)?;
+    tx.commit().map_err(err)
+}
+
+fn setup_workspace(db: &rusqlite::Transaction<'_>) -> Result<()> {
     db.execute_batch("
- PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,name TEXT,protocol TEXT,url TEXT,model TEXT,remember INTEGER);
  CREATE TABLE IF NOT EXISTS folders(id TEXT PRIMARY KEY,name TEXT,kind TEXT,instructions TEXT);
  CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,title TEXT,updated INTEGER,pinned INTEGER DEFAULT 0,folder TEXT,profile TEXT);
@@ -125,35 +132,121 @@ pub fn list(db: &Connection, sql: &str, p: impl Params) -> Result<V> {
     }
     Ok(V::Array(data))
 }
-fn resume(db: &Connection, key: &str) -> Result<usize> {
-    let rows=list(db,"SELECT j.*,p.minutes,x.locked,b.model,b.service FROM jobs j LEFT JOIN plans p ON p.id=j.id LEFT JOIN job_context x ON x.job=j.id LEFT JOIN bindings b ON b.job=j.id WHERE j.id=?",[key])?;
-    let job = &rows[0];
-    if job.is_null() || job["locked"] == 1 {
-        return Err("请先编辑计划并确认模型和服务".into());
-    }
-    if !crate::stock::is_job(db, key)?
+fn validate_job_references(
+    db: &Connection,
+    project: &str,
+    delivery: &str,
+    docs: &str,
+) -> Result<()> {
+    if !project.is_empty()
         && !db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM profiles p JOIN profiles s ON s.id=?2 WHERE p.id=?1)",
-                params![text(job, "profile"), text(job, "service")],
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
+                [project],
                 |r| r.get::<_, bool>(0),
             )
             .map_err(err)?
     {
-        return Err("请重新绑定计划的模型和服务".into());
+        return Err("关联项目不存在，请重新编辑计划".into());
     }
-    let at = job["at"].as_i64().unwrap_or_default();
+    if !delivery.is_empty() && !chat_exists(db, delivery)? {
+        return Err("结果接收会话已删除，请重新绑定".into());
+    }
+    let expected = serde_json::from_str::<Vec<String>>(docs)
+        .map_err(|_| "计划引用资料格式无效，请重新编辑")?;
+    if expected.len() > 4 || expected.iter().any(|id| id.trim().is_empty()) {
+        return Err("请重新选择计划引用的资料，最多可引用 4 份".into());
+    }
+    if !expected.is_empty() {
+        let found = db
+            .query_row(
+                "SELECT count(*) FROM library WHERE id IN (SELECT value FROM json_each(?))",
+                [docs],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(err)?;
+        if found != expected.len() as i64 {
+            return Err("引用资料已删除或重复，请重新选择".into());
+        }
+    }
+    Ok(())
+}
+
+fn job_schedule(at: i64, repeat: &str, minutes: i64, enabled: bool) -> Result<i64> {
+    if at <= 0
+        || chrono::DateTime::from_timestamp_millis(at).is_none()
+        || !matches!(repeat, "once" | "daily" | "weekdays" | "weekly" | "interval")
+        || (repeat == "interval" && !(1..=525600).contains(&minutes))
+    {
+        return Err("请检查计划的执行时间、周期和间隔".into());
+    }
     let current = now();
-    let at = if at == 0 {
-        None
-    } else if at > current {
-        Some(at)
-    } else if job["repeat"] == "interval" {
-        crate::runner::interval(at, current, job["minutes"].as_i64().unwrap_or(5))
-    } else {
-        crate::runner::next(at, text(job, "repeat"), current)
+    if !enabled || at > current {
+        return Ok(at);
     }
-    .ok_or("请先重新设置执行时间")?;
+    let next = if repeat == "interval" {
+        crate::runner::interval(at, current, minutes)
+    } else {
+        crate::runner::next(at, repeat, current)
+    };
+    next.filter(|time| {
+        *time > current && chrono::DateTime::from_timestamp_millis(*time).is_some()
+    })
+    .ok_or_else(|| "请为启用的计划选择有效的未来执行时间".to_owned())
+}
+
+fn resume(db: &Connection, key: &str) -> Result<usize> {
+    let rows = list(
+        db,
+        "SELECT j.*,p.minutes,p.delivery,p.docs,x.project,x.locked,
+                b.model,b.service,b.service_model
+         FROM jobs j LEFT JOIN plans p ON p.id=j.id
+         LEFT JOIN job_context x ON x.job=j.id
+         LEFT JOIN bindings b ON b.job=j.id WHERE j.id=?",
+        [key],
+    )?;
+    let job = &rows[0];
+    if job.is_null() || job["locked"] == 1 {
+        return Err("请先编辑计划并确认模型和服务".into());
+    }
+    let prompt = text(job, "prompt").trim();
+    if prompt.is_empty() || prompt.chars().count() > 128000 {
+        return Err("请重新编辑计划的任务要求".into());
+    }
+    // Only explicitly migrated quote jobs can run without model bindings.
+    if !crate::stock::is_job(db, key)? {
+        let available = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM profiles p JOIN profiles s ON s.id=?2
+                 WHERE p.id=?1 AND p.protocol<>'acp' AND s.protocol<>'acp')",
+                params![text(job, "profile"), text(job, "service")],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(err)?;
+        if !available
+            || !crate::model::valid_model(text(job, "model"))
+            || !crate::model::valid_model(text(job, "service_model"))
+        {
+            return Err("请重新绑定计划的模型和服务".into());
+        }
+    }
+    let docs = match &job["docs"] {
+        V::Null => "[]",
+        V::String(value) => value.as_str(),
+        _ => return Err("计划引用资料格式无效，请重新编辑".into()),
+    };
+    validate_job_references(db, text(job, "project"), text(job, "delivery"), docs)?;
+    let minutes = if job["minutes"].is_null() {
+        5
+    } else {
+        job["minutes"].as_i64().ok_or("请检查执行间隔")?
+    };
+    let at = job_schedule(
+        job["at"].as_i64().unwrap_or_default(),
+        text(job, "repeat"),
+        minutes,
+        true,
+    )?;
     db.execute(
         "UPDATE jobs SET enabled=1,at=? WHERE id=?",
         params![at, key],
@@ -202,10 +295,10 @@ fn move_chat(tx: &rusqlite::Transaction<'_>, a: &V) -> Result<()> {
     Ok(())
 }
 
-const CHAT_FIELDS: &str = "c.*,json_extract(o.options,'$.model') fixedModel,
-    json_extract(o.options,'$.reasoningEffort') reasoningEffort,
-    json_extract(o.options,'$.serviceTier') serviceTier,
-    json_extract(o.options,'$.gatewayOptions') gatewayOptions,
+const CHAT_FIELDS: &str = "c.*,CASE WHEN json_valid(o.options) THEN json_extract(o.options,'$.model') END fixedModel,
+    CASE WHEN json_valid(o.options) THEN json_extract(o.options,'$.reasoningEffort') END reasoningEffort,
+    CASE WHEN json_valid(o.options) THEN json_extract(o.options,'$.serviceTier') END serviceTier,
+    CASE WHEN json_valid(o.options) THEN json_extract(o.options,'$.gatewayOptions') END gatewayOptions,
     (SELECT folder FROM groups WHERE chat=c.id) secondary";
 
 pub fn query(db: &mut Connection, a: &V) -> Result<V> {
@@ -223,14 +316,22 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
      if !matches!(key,"tools"|"prices"|"budgets"|"currency"|"billing"|"approval"|"services"|"subagentConcurrency")||a["value"].to_string().len()>PREF_LIMIT{return Err("设置无效".into())}
      save_pref(db,key,&a["value"])?;return Ok(V::Null)
   }
-  "choices"=>return list(db,"SELECT c.id,c.title||coalesce(' · '||f.name,'')||coalesce(' · '||g.name,'') title FROM chats c LEFT JOIN folders f ON f.id=c.folder LEFT JOIN groups s ON s.chat=c.id LEFT JOIN folders g ON g.id=s.folder WHERE instr(lower(c.title),lower(?1)) OR instr(lower(f.name),lower(?1)) OR instr(lower(g.name),lower(?1)) ORDER BY c.updated DESC LIMIT 300",[term]),
+  "choices"=>{
+    // Keep the original limit for callers that do not request a page.
+    let limit=if a["offset"].as_i64().is_some(){50}else{300};
+    return list(db,"SELECT c.id,coalesce(nullif(c.title,''),'未命名会话')||coalesce(' · '||f.name,'')||coalesce(' · '||g.name,'') title
+      FROM chats c LEFT JOIN folders f ON f.id=c.folder LEFT JOIN groups s ON s.chat=c.id LEFT JOIN folders g ON g.id=s.folder
+      WHERE ?1='' OR instr(lower(c.title),lower(?1)) OR instr(lower(f.name),lower(?1)) OR instr(lower(g.name),lower(?1))
+      ORDER BY c.updated DESC,c.id DESC LIMIT ?2 OFFSET ?3",params![term,limit,offset])
+  },
   "docChoices"=>return list(db,"SELECT id,name FROM library ORDER BY name",[]),
   "removeRun"=>{
     let tx=db.transaction().map_err(err)?;
     let run=a["run"].as_i64().ok_or("请选择运行记录")?;
     let deleted=tx.execute("DELETE FROM runs WHERE id=?1 AND job=?2 AND started=?3
-      AND (mid IS NOT NULL OR error IS NOT NULL OR EXISTS(SELECT 1 FROM run_info WHERE run=?1))
-      AND NOT EXISTS(SELECT 1 FROM messages WHERE id=runs.mid AND state='running')
+      AND (mid IS NOT NULL OR error IS NOT NULL OR EXISTS(SELECT 1 FROM run_info WHERE run=?1 AND state IS NOT NULL))
+      AND NOT EXISTS(SELECT 1 FROM messages WHERE id=runs.mid AND state IN ('running','paused','waiting','queued','pending'))
+      AND NOT EXISTS(SELECT 1 FROM run_info WHERE run=?1 AND state IN ('running','paused','waiting','queued','pending'))
       AND mid IS ?4",params![run,key,a["started"].as_i64(),a["mid"].as_i64()]).map_err(err)?;
     if deleted!=1{return Err("该记录已变化或仍在运行".into())}
     if mid>0{
@@ -240,7 +341,21 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     tx.commit().map_err(err)?;
     return Ok(V::Null)
   }
-  "runs"=>return list(db,"SELECT r.*,m.chat,coalesce(i.elapsed,m.elapsed) elapsed,CASE WHEN m.state='running' AND m.chat IN(SELECT value FROM json_each(?2)) THEN 'paused' ELSE coalesce(i.state,m.state,'failed') END AS state,coalesce(nullif(r.error,''),m.notice) AS detail FROM runs r LEFT JOIN messages m ON m.id=r.mid LEFT JOIN run_info i ON i.run=r.id WHERE ?1='' OR job=?1 ORDER BY r.id DESC LIMIT 200",params![key,a["paused"].to_string()]),
+  "runs"=>{
+    // Preserve the existing 200-row response for callers without pagination.
+    let limit=if a["offset"].as_i64().is_some(){50}else{200};
+    return list(db,"WITH history AS (
+      SELECT r.*,m.chat,coalesce(i.elapsed,m.elapsed) elapsed,
+        CASE WHEN m.state='running' AND m.chat IN(SELECT value FROM json_each(?2)) THEN 'paused'
+             WHEN m.state IN ('running','paused') THEN m.state
+             WHEN m.state IN ('waiting','queued','pending') THEN 'running'
+             ELSE coalesce(i.state,m.state,CASE WHEN r.mid IS NULL AND r.error IS NULL THEN 'running' ELSE 'failed' END)
+        END AS state,coalesce(nullif(r.error,''),m.notice) AS detail
+      FROM runs r LEFT JOIN messages m ON m.id=r.mid LEFT JOIN run_info i ON i.run=r.id
+      WHERE ?1='' OR r.job=?1
+    ) SELECT * FROM history WHERE ?3='' OR state=?3 ORDER BY id DESC LIMIT ?4 OFFSET ?5",
+      params![key,a["paused"].to_string(),text(a,"state"),limit,offset])
+  },
   "ledger"=>return list(db,"SELECT date(created/1000,'unixepoch','localtime') day,profile,provider,model,tool,count(*) calls,count(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN 1 END) reported,sum(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN input+output END) tokens,sum(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN input END) input,sum(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN cached END) cached,sum(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN output END) output,sum(cost) cost,count(cost) priced FROM ledger WHERE created>=? AND created<? GROUP BY day,profile,provider,model,tool ORDER BY day",[a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX)]),
   "pendingOriginals"=>return list(db,"SELECT m.id,m.workflow,m.body FROM archive_queue q JOIN messages m ON m.id=q.mid ORDER BY m.id",[]),
   "saveOriginal"=>{
@@ -390,18 +505,28 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     tx.commit().map_err(err)?;return Ok(json!({"skipped":skipped}))
   }
   "overview"=>return Ok(json!({
-   "profiles":list(db,"SELECT p.*,EXISTS(SELECT 1 FROM prefs b,json_each(b.value) a WHERE b.name='billing' AND a.key=p.id AND json_extract(a.value,'$.mode')='member') AS member,json_extract(o.options,'$.access') access,json_extract(o.options,'$.family') family,json_extract(o.options,'$.requestStreamUsage') requestStreamUsage,json_extract(o.options,'$.envKey') envKey,json_extract(o.options,'$.serviceTier') serviceTier,json_extract(o.options,'$.reasoningEffort') reasoningEffort FROM profiles p LEFT JOIN profile_options o ON o.profile=p.id ORDER BY p.rowid",[])?,
+   "profiles":list(db,"SELECT p.*,EXISTS(
+      SELECT 1 FROM prefs b,json_each(CASE WHEN json_valid(b.value) THEN b.value ELSE '{}' END) a
+      WHERE b.name='billing' AND a.key=p.id AND typeof(a.key)='text'
+        AND CASE WHEN a.type='object' THEN json_extract(a.value,'$.mode')='member' ELSE 0 END
+    ) AS member,
+    json_extract(o.options,'$.access') access,json_extract(o.options,'$.family') family,
+    json_extract(o.options,'$.requestStreamUsage') requestStreamUsage,json_extract(o.options,'$.envKey') envKey,
+    json_extract(o.options,'$.serviceTier') serviceTier,json_extract(o.options,'$.reasoningEffort') reasoningEffort
+    FROM profiles p LEFT JOIN profile_options o ON o.profile=p.id AND json_valid(o.options)
+    ORDER BY p.rowid",[])?,
    "folders":list(db,"SELECT f.*,p.root,p.docs,p.recent FROM folders f LEFT JOIN projects p ON p.id=f.id ORDER BY f.name",[])?,
    "jobs":list(db,"SELECT j.*,p.minutes,p.delivery,p.docs,p.tool,x.project,x.locked,b.model fixedModel,b.service,b.service_model,EXISTS(SELECT 1 FROM legacy_quote_jobs q WHERE q.job=j.id AND q.prompt=j.prompt) quoteJob FROM jobs j LEFT JOIN plans p ON p.id=j.id LEFT JOIN job_context x ON x.job=j.id LEFT JOIN bindings b ON b.job=j.id ORDER BY at",[])?,
   })),
   "chats"=>{
    let cols=format!("SELECT {CHAT_FIELDS},f.name AS folderName FROM chats c LEFT JOIN chat_options o ON o.chat=c.id LEFT JOIN folders f ON f.id=c.folder");
-   let order="ORDER BY c.pinned DESC,c.updated DESC LIMIT 50 OFFSET ?";
+   let order="ORDER BY c.pinned DESC,c.updated DESC,c.id DESC LIMIT 50 OFFSET ?";
    return if term.is_empty() && key.is_empty(){
     let scope=if a["personal"]==true {"WHERE coalesce(c.folder,'')='' AND NOT EXISTS(SELECT 1 FROM groups WHERE chat=c.id)"}else{""};
     list(db,&format!("{cols} {scope} {order}"),[offset])
    }else{
-    list(db,&format!("{cols} WHERE (?1='' OR c.folder=?1 OR EXISTS(SELECT 1 FROM groups WHERE chat=c.id AND folder=?1)) AND (?2='' OR instr(lower(c.title),lower(?2)) OR instr(lower(f.name),lower(?2)) OR EXISTS(SELECT 1 FROM groups g JOIN folders gf ON gf.id=g.folder WHERE g.chat=c.id AND instr(lower(gf.name),lower(?2))) OR EXISTS(SELECT 1 FROM messages m WHERE m.chat=c.id AND instr(lower(m.body),lower(?2)))) {order}"),params![key,term,offset])
+    list(db,&format!("{cols} WHERE (?1='' OR c.folder=?1 OR EXISTS(SELECT 1 FROM groups WHERE chat=c.id AND folder=?1)) AND (?2='' OR instr(lower(c.title),lower(?2)) OR instr(lower(f.name),lower(?2)) OR EXISTS(SELECT 1 FROM groups g JOIN folders gf ON gf.id=g.folder WHERE g.chat=c.id AND instr(lower(gf.name),lower(?2))) OR EXISTS(SELECT 1 FROM messages m WHERE m.chat=c.id AND instr(lower(m.body),lower(?2))
+      AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=m.id))) {order}"),params![key,term,offset])
    }
   }
   "chat"=>return list(db,&format!("SELECT {CHAT_FIELDS} FROM chats c LEFT JOIN chat_options o ON o.chat=c.id WHERE c.id=?"),[key]),
@@ -452,12 +577,29 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
       FROM extras x JOIN chats c ON c.id=messages.chat AND c.profile=x.profile
       JOIN projects p ON p.id=c.folder AND p.root<>'' LEFT JOIN agent_runs a ON a.mid=x.mid
       LEFT JOIN agent_tasks t ON t.mid=x.mid WHERE x.mid=messages.id AND messages.user=0) resumeKind,
-    (SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)) AS filenames, json_array_length(images) AS pictures,(SELECT tool FROM extras WHERE mid=messages.id) tool
-    FROM messages WHERE chat=? AND id<? AND id>? AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=messages.id) ORDER BY id DESC LIMIT 41) ORDER BY id",params![key,before,after.unwrap_or(i64::MIN)])?;
+    (SELECT json_group_array(json_extract(f.value,'$.name'))
+     FROM json_each(CASE WHEN json_valid(messages.files) THEN messages.files ELSE '[]' END) AS f
+     WHERE CASE WHEN typeof(f.key)='integer' AND f.type='object' THEN
+       json_type(f.value,'$.name')='text'
+       AND trim(json_extract(f.value,'$.name'),?4)<>''
+       AND json_type(f.value,'$.text')='text'
+     ELSE 0 END) AS filenames,
+    CASE WHEN json_valid(images) THEN json_array_length(images) ELSE 0 END AS pictures,
+    (SELECT tool FROM extras WHERE mid=messages.id) tool
+    FROM messages WHERE chat=?1 AND id<?2 AND id>?3 AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=messages.id) ORDER BY id DESC LIMIT 41) ORDER BY id",params![key,before,after.unwrap_or(i64::MIN)," \t\n\r\u{b}\u{c}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}"])?;
    if let V::Array(rows)=&mut page {
     let more=rows.len()>40;
     if more { rows.remove(0); }
-    if let Some(first)=rows.first_mut() { first["hasOlder"]=more.into(); }
+    if let Some(first)=rows.first_mut() {
+     // Forward pages are bounded to 40 rows before fetching. Check the
+     // visible history preceding the cursor instead of relying on a 41st row.
+     let has_older=if let Some(cursor)=after {
+      db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE chat=?1 AND id<=?2
+       AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=messages.id))",
+       params![key,cursor],|r|r.get::<_,bool>(0)).map_err(err)?
+     }else{more};
+     first["hasOlder"]=has_older.into();
+    }
    }
    return Ok(page)
   }
@@ -569,12 +711,15 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
   "job"=>{
    let at=a["at"].as_i64().unwrap_or(0);let repeat=text(a,"repeat");
    let prompt=text(a,"prompt").trim();let profile=text(a,"profile");
-   if at<=0||chrono::DateTime::from_timestamp_millis(at).is_none()||prompt.is_empty()||!matches!(repeat,"once"|"daily"|"weekdays"|"weekly"|"interval")||prompt.chars().count()>128000{return Err("请检查执行时间、周期和任务要求".into())}
-   if db.query_row("SELECT EXISTS(SELECT 1 FROM profiles WHERE protocol='acp' AND id IN (?1,?2))",params![profile,text(a,"service")],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("官方客户端连接使用当前登录账号，不支持后台定时任务".into())}
+   if prompt.is_empty()||prompt.chars().count()>128000{return Err("请检查计划的任务要求".into())}
    let jid=if key.is_empty(){id()}else{key.into()};
-   let minutes=a["minutes"].as_i64().unwrap_or(5);
+   let minutes=match a.get("minutes") {
+       None|Some(V::Null)=>5,
+       Some(value)=>value.as_i64().ok_or("请检查执行间隔")?,
+   };
+   if !(1..=525600).contains(&minutes){return Err("请检查执行间隔".into())}
    let delivery=text(a,"delivery");
-   if !(1..=525600).contains(&minutes)||(!delivery.is_empty()&&!chat_exists(db,delivery)?) {return Err("请检查执行间隔和接收会话".into())}
+   let project=text(a,"project");
    let tx=db.transaction().map_err(err)?;
    if a["editing"]==true && !tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?)",[&jid],|r|r.get::<_,bool>(0)).map_err(err)?{
        return Err("计划已删除，请关闭编辑器".into())
@@ -586,40 +731,77 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
        Some(value) if value.as_i64()==Some(1)=>true,
        _=>return Err("请检查计划的启用状态".into()),
    };
-   let current=now();
-   let at=if enabled && at<=current {
-       if repeat=="interval" {crate::runner::interval(at,current,minutes)}
-       else {crate::runner::next(at,repeat,current)}
-       .filter(|next| chrono::DateTime::from_timestamp_millis(*next).is_some())
-       .ok_or("请为启用的计划选择有效的未来执行时间")?
-   } else {at};
+   let at=job_schedule(at,repeat,minutes,enabled)?;
    let docs=ids(&a["docs"],4)?;
-   if !tx.query_row("SELECT count(*)=json_array_length(?1) FROM library WHERE id IN(SELECT value FROM json_each(?1))",[&docs],|r|r.get::<_,bool>(0)).map_err(err)? {
-       return Err("引用资料已删除或重复，请重新选择".into())
-   }
+   validate_job_references(&tx,project,delivery,&docs)?;
+   // Resolve the actual service before validating it. A disabled search tool
+   // must not retain a previous search connection or model.
+   let search=text(a,"tool")=="search";
+   let fixed=text(a,"fixedModel").trim();
+   let routes=if search {pref(&tx,"tools")?} else {V::Null};
+   let route=&routes["search"];
+   let service=if !search {profile}
+       else if !text(a,"service").is_empty(){text(a,"service")}
+       else if !text(route,"id").is_empty(){text(route,"id")}
+       else {profile};
+   let requested=text(a,"service_model").trim();
+   let sm=if !search {fixed}
+       else if !requested.is_empty(){requested}
+       else if service==text(route,"id"){text(route,"model").trim()}
+       else {""};
+   let (model,service_model,acp):(String,String,bool)=tx.query_row(
+       "SELECT coalesce(nullif(?3,''),p.model,''),coalesce(nullif(?4,''),s.model,''),
+               coalesce(p.protocol='acp' OR s.protocol='acp',0)
+        FROM profiles p JOIN profiles s ON s.id=?2 WHERE p.id=?1",
+       params![profile,service,fixed,sm],
+       |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+   ).optional().map_err(err)?.ok_or("请重新选择定时任务的模型和工具连接")?;
+   if acp{return Err("官方客户端连接使用当前登录账号，不支持后台定时任务".into())}
+   if !crate::model::valid_model(&model){return Err("请检查计划的模型 ID".into())}
+   if !crate::model::valid_model(&service_model){return Err("请检查计划的搜索模型 ID".into())}
    changed=tx.execute("INSERT INTO jobs(id,name,prompt,profile,workflow,repeat,at,enabled) SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM profiles WHERE id=?4) ON CONFLICT(id) DO UPDATE SET name=excluded.name,prompt=excluded.prompt,profile=excluded.profile,workflow=excluded.workflow,repeat=excluded.repeat,at=excluded.at,enabled=excluded.enabled",params![jid,name(a)?,prompt,profile,a["workflow"].as_i64(),repeat,at,enabled]).map_err(err)?;
    if changed>0{
-      let project=text(a,"project");
-      if !project.is_empty() && !tx.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",[project],|r|r.get::<_,bool>(0)).map_err(err)? {return Err("项目不存在".into())}
-      tx.execute("INSERT OR REPLACE INTO job_context(job,project,options) VALUES(?1,?2,coalesce((SELECT o.options FROM chat_options o JOIN chats c ON o.chat=c.id WHERE c.id=?4 AND c.profile=?3 AND json_extract(o.options,'$.model')=?5),(SELECT x.options FROM job_context x JOIN bindings b ON b.job=x.job WHERE x.job=?1 AND b.model=?5 AND x.locked=0),(SELECT options FROM profile_options WHERE profile=?3)))",params![jid,project,profile,text(a,"originChat"),text(a,"fixedModel")]).map_err(err)?;
-      let routes=pref(&tx,"tools")?;
-      let route=&routes["search"];
-      let service=if text(a,"tool")=="search"&&!text(route,"id").is_empty(){text(route,"id")}else{profile};
-      let fixed=text(a,"fixedModel").trim();
-      if !fixed.is_empty()&&!crate::model::valid_model(fixed){return Err("请检查计划的模型 ID".into())}
-      let service=if text(a,"tool")=="search"&&!text(a,"service").is_empty(){text(a,"service")}else{service};
-      let sm=if text(a,"tool")!="search"{fixed}else if !text(a,"service_model").is_empty(){text(a,"service_model")}else if service==text(route,"id"){text(route,"model")}else{""};
-      let n=tx.execute("INSERT OR REPLACE INTO bindings SELECT ?1,coalesce(nullif(?5,''),p.model),s.id,coalesce(nullif(?2,''),s.model) FROM profiles p JOIN profiles s ON s.id=?3 WHERE p.id=?4",params![jid,sm,service,profile,fixed]).map_err(err)?;
-      if n==0{return Err("请重新选择定时任务的工具连接".into())}
+      // Preserve valid choices in priority order. CASE keeps malformed legacy
+      // JSON away from SQLite's JSON functions even if predicates are reordered.
+      tx.execute(
+        "INSERT OR REPLACE INTO job_context(job,project,options) VALUES(?1,?2,coalesce(
+          (SELECT o.options FROM chat_options o JOIN chats c ON o.chat=c.id
+           WHERE c.id=?4 AND c.profile=?3 AND CASE WHEN json_valid(o.options) THEN
+             json_type(o.options,'$.model')='text' AND json_extract(o.options,'$.model')=?5
+           ELSE 0 END),
+          (SELECT x.options FROM job_context x JOIN bindings b ON b.job=x.job
+           WHERE x.job=?1 AND b.model=?5 AND x.locked=0 AND CASE WHEN json_valid(x.options) THEN
+             json_type(x.options)='object' AND (json_type(x.options,'$.model') IS NULL OR
+               (json_type(x.options,'$.model')='text' AND json_extract(x.options,'$.model')=?5))
+           ELSE 0 END),
+          (SELECT options FROM profile_options WHERE profile=?3 AND CASE WHEN json_valid(options) THEN
+             json_type(options)='object'
+           ELSE 0 END)
+        ))",
+        params![jid,project,profile,text(a,"originChat"),fixed],
+      ).map_err(err)?;
+      tx.execute(
+          "INSERT OR REPLACE INTO bindings(job,model,service,service_model) VALUES(?1,?2,?3,?4)",
+          params![jid,model,service,service_model],
+      ).map_err(err)?;
       tx.execute("INSERT OR REPLACE INTO plans VALUES(?,?,?,?,?)",params![jid,minutes,delivery,docs,text(a,"tool")]).map_err(err)?;
    }
    tx.commit().map_err(err)?;
   }
   "toggleJob"=>{
     let tx=db.transaction().map_err(err)?;
-    if let Some(expected)=a["expected"].as_i64(){
-       if !tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND enabled=?2 AND (SELECT id FROM runs WHERE job=?1 ORDER BY started DESC,id DESC LIMIT 1)=?3)",params![key,expected,a["run"].as_i64()],|r|r.get::<_,bool>(0)).map_err(err)? {
-           return Err("计划状态或最新记录已变化，请重新选择".into())
+    // A stale click must never reverse an earlier pause or resume. The task
+    // center also checks the latest run, while the plan list checks its date.
+    if a.get("expected").is_some() || a.get("run").is_some() || a.get("expectedAt").is_some(){
+       let expected=a["expected"].as_i64().filter(|v| matches!(*v,0|1)).ok_or("请核对计划的启用状态")?;
+       let run=a.get("run").map(|v|v.as_i64().ok_or("请核对最新运行记录")).transpose()?;
+       let at=a.get("expectedAt").map(|v|v.as_i64().ok_or("请核对计划的执行时间")).transpose()?;
+       if (run.is_none() && at.is_none()) || !tx.query_row(
+           "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND enabled=?2
+            AND (?3 IS NULL OR (SELECT id FROM runs WHERE job=?1 ORDER BY started DESC,id DESC LIMIT 1)=?3)
+            AND (?4 IS NULL OR at=?4))",
+           params![key,expected,run,at],|r|r.get::<_,bool>(0)).map_err(err)? {
+           return Err("计划状态、执行时间或最新记录已变化，请刷新后重试".into())
        }
     }
     changed=if tx.execute("UPDATE jobs SET enabled=0 WHERE id=? AND enabled=1",[key]).map_err(err)?==1{1}else{resume(&tx,key)?};
@@ -704,6 +886,383 @@ pub fn save_pref(db: &Connection, key: &str, value: &V) -> Result<()> {
 }
 
 #[test]
+fn job_resume_rejects_invalid_settings_and_rolls_back_batch_changes() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO profiles(id,protocol,model) VALUES
+             ('main','responses','main-model'),
+             ('search','chat','search-model'),
+             ('official','acp','official-model');
+         INSERT INTO folders(id,name,kind) VALUES('project','测试项目','project');
+         INSERT INTO projects(id) VALUES('project');
+         INSERT INTO chats(id,title) VALUES('dest','接收会话');
+         INSERT INTO library(id,name,body) VALUES('doc','测试资料','正文');",
+    )
+    .unwrap();
+    let mut job = json!({
+        "op":"job", "id":"a", "name":"恢复测试", "prompt":"整理资料",
+        "profile":"main", "tool":"search", "service":"search",
+        "project":"project", "delivery":"dest", "docs":["doc"],
+        "at":now()-3600000, "repeat":"interval", "minutes":5, "enabled":false
+    });
+    query(&mut db, &job).unwrap();
+    job["id"] = json!("b");
+    job["at"] = json!(now()+3600000);
+    let toggle = json!({"op":"toggleJob","id":"b"});
+    let batch = json!({"op":"jobBatch","mode":"resume","ids":["a","b"]});
+    let status = |db: &Connection| {
+        list(db, "SELECT id,enabled,at FROM jobs ORDER BY id", []).unwrap()
+    };
+    for invalid in [
+        "UPDATE jobs SET profile='official' WHERE id='b'",
+        "UPDATE jobs SET profile='missing' WHERE id='b'",
+        "UPDATE jobs SET prompt='   ' WHERE id='b'",
+        "UPDATE jobs SET repeat='unknown' WHERE id='b'",
+        "UPDATE jobs SET at=-1 WHERE id='b'",
+        "UPDATE jobs SET at=9223372036854775807 WHERE id='b'",
+        "UPDATE plans SET minutes=0 WHERE id='b'",
+        "UPDATE plans SET minutes=525601 WHERE id='b'",
+        "UPDATE plans SET minutes='invalid' WHERE id='b'",
+        "UPDATE plans SET delivery='missing' WHERE id='b'",
+        "UPDATE plans SET docs='{broken' WHERE id='b'",
+        "UPDATE plans SET docs='null' WHERE id='b'",
+        "UPDATE plans SET docs='[1]' WHERE id='b'",
+        r#"UPDATE plans SET docs='["missing"]' WHERE id='b'"#,
+        r#"UPDATE plans SET docs='["doc","doc"]' WHERE id='b'"#,
+        r#"UPDATE plans SET docs='[" "]' WHERE id='b'"#,
+        "UPDATE job_context SET project='missing' WHERE job='b'",
+        "UPDATE job_context SET locked=1 WHERE job='b'",
+        "UPDATE bindings SET model='bad model' WHERE job='b'",
+        "UPDATE bindings SET service='official' WHERE job='b'",
+        "UPDATE bindings SET service='missing' WHERE job='b'",
+        "UPDATE bindings SET service_model='bad model' WHERE job='b'",
+        "UPDATE bindings SET service_model=NULL WHERE job='b'",
+        "DELETE FROM bindings WHERE job='b'",
+    ] {
+        query(&mut db, &job).unwrap();
+        db.execute(invalid, []).unwrap();
+        let before = status(&db);
+        assert!(query(&mut db, &toggle).is_err(), "accepted {invalid}");
+        assert_eq!(status(&db), before, "single resume changed {invalid}");
+        assert!(query(&mut db, &batch).is_err(), "batch accepted {invalid}");
+        assert_eq!(status(&db), before, "batch failed to roll back {invalid}");
+    }
+    query(&mut db, &job).unwrap();
+    assert_eq!(query(&mut db, &batch).unwrap()["skipped"], json!([]));
+    let resumed = status(&db);
+    assert_eq!(resumed[0]["enabled"], 1);
+    assert!(resumed[0]["at"].as_i64().unwrap() > now());
+    assert_eq!(resumed[1]["enabled"], 1);
+    assert_eq!(resumed[1]["at"], job["at"]);
+    assert_eq!(list(&db, "SELECT id FROM runs", []).unwrap(), json!([]));
+}
+
+#[test]
+fn job_resume_only_exempts_registered_legacy_quotes_from_model_bindings() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    setup(&db).unwrap();
+    let prompt = "交易日行情播报 https://qt.gtimg.cn/q=sh600000,sz000001";
+    let future = now() + 3600000;
+    db.execute(
+        "INSERT INTO jobs(id,prompt,repeat,at,enabled) VALUES
+             ('legacy',?1,'daily',?2,0),('ordinary',?1,'daily',?2,0)",
+        params![prompt, future],
+    )
+    .unwrap();
+    db.execute_batch(
+        "INSERT INTO job_context(job,locked) VALUES('legacy',0),('ordinary',0);",
+    )
+    .unwrap();
+    assert!(crate::stock::register_legacy(&db, "legacy", prompt).unwrap());
+    setup(&db).unwrap();
+    let legacy = json!({"op":"toggleJob","id":"legacy"});
+    let ordinary = json!({"op":"toggleJob","id":"ordinary"});
+    assert!(query(&mut db, &ordinary).is_err());
+    query(&mut db, &legacy).unwrap();
+    assert_eq!(
+        list(&db, "SELECT id,enabled FROM jobs ORDER BY id", []).unwrap(),
+        json!([{"id":"legacy","enabled":1},{"id":"ordinary","enabled":0}])
+    );
+    query(&mut db, &legacy).unwrap();
+    db.execute(
+        "UPDATE jobs SET prompt='普通模型任务' WHERE id='legacy'",
+        [],
+    )
+    .unwrap();
+    assert!(!crate::stock::is_job(&db, "legacy").unwrap());
+    assert!(query(&mut db, &legacy).is_err());
+    assert_eq!(
+        list(&db, "SELECT id FROM jobs WHERE enabled=1", []).unwrap(),
+        json!([])
+    );
+}
+
+#[test]
+fn job_validates_resolved_search_connections_and_preserves_saved_bindings() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO profiles(id,protocol,model) VALUES
+             ('main','responses','main-model'),
+             ('search','chat','search-model'),
+             ('official','acp','official-model'),
+             ('invalid','chat','bad model');",
+    )
+    .unwrap();
+    let mut job = json!({
+        "op":"job", "id":"j", "name":"搜索测试", "prompt":"整理资料",
+        "profile":"main", "tool":"search", "at":now()+3600000,
+        "repeat":"daily", "enabled":false
+    });
+    let saved = |db: &Connection| {
+        list(
+            db,
+            "SELECT j.name,j.enabled,p.tool,b.model,b.service,b.service_model
+             FROM jobs j JOIN plans p ON p.id=j.id JOIN bindings b ON b.job=j.id
+             WHERE j.id='j'",
+            [],
+        )
+        .unwrap()
+    };
+    save_pref(&db, "tools", &json!({"search":{"id":"official"}})).unwrap();
+    assert!(query(&mut db, &job).unwrap_err().contains("官方客户端"));
+    assert_eq!(list(&db, "SELECT id FROM jobs", []).unwrap(), json!([]));
+
+    job["service"] = json!("search");
+    job["service_model"] = json!("  custom-search  ");
+    query(&mut db, &job).unwrap();
+    let original = saved(&db);
+    assert_eq!(
+        original,
+        json!([{"name":"搜索测试","enabled":0,"tool":"search","model":"main-model",
+            "service":"search","service_model":"custom-search"}])
+    );
+    for (field, value) in [
+        ("profile", json!("official")),
+        ("profile", json!("invalid")),
+        ("profile", json!("missing")),
+        ("service", json!("official")),
+        ("service", json!("missing")),
+        ("service", json!("")),
+        ("fixedModel", json!("bad model")),
+        ("service_model", json!("bad model")),
+        ("service_model", json!("x".repeat(201))),
+    ] {
+        let mut change = job.clone();
+        change["editing"] = json!(true);
+        change["name"] = json!("不应保存");
+        change["enabled"] = json!(true);
+        change[field] = value;
+        assert!(query(&mut db, &change).is_err(), "accepted invalid {field}");
+        assert_eq!(saved(&db), original, "changed saved job for {field}");
+    }
+
+    job["service"] = json!("");
+    job["service_model"] = json!("");
+    for route in [
+        json!({"id":"missing"}),
+        json!({"id":"invalid"}),
+        json!({"id":"search","model":"bad model"}),
+    ] {
+        save_pref(&db, "tools", &json!({"search":route})).unwrap();
+        assert!(query(&mut db, &job).is_err());
+        assert_eq!(saved(&db), original);
+    }
+    save_pref(
+        &db,
+        "tools",
+        &json!({"search":{"id":"search","model":"  route-model  "}}),
+    )
+    .unwrap();
+    query(&mut db, &job).unwrap();
+    assert_eq!(saved(&db)[0]["service"], "search");
+    assert_eq!(saved(&db)[0]["service_model"], "route-model");
+    job["service"] = json!("main");
+    query(&mut db, &job).unwrap();
+    assert_eq!(saved(&db)[0]["service"], "main");
+    assert_eq!(saved(&db)[0]["service_model"], "main-model");
+
+    save_pref(&db, "tools", &json!({"search":{"id":"official"}})).unwrap();
+    job["tool"] = json!("");
+    job["service"] = json!("official");
+    job["service_model"] = json!("bad model");
+    job["fixedModel"] = json!("  selected-model  ");
+    query(&mut db, &job).unwrap();
+    assert_eq!(
+        saved(&db),
+        json!([{"name":"搜索测试","enabled":0,"tool":"","model":"selected-model",
+            "service":"main","service_model":"selected-model"}])
+    );
+}
+
+#[test]
+fn job_options_skip_damaged_sources_and_preserve_valid_choices() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO profiles(id,protocol,model) VALUES('p','responses','model-a');
+         INSERT INTO chats(id,profile) VALUES('c','p');
+         INSERT INTO jobs(id,profile,enabled) VALUES('j','p',0);
+         INSERT INTO bindings(job,model,service,service_model) VALUES('j','model-a','p','model-a');
+         INSERT INTO job_context(job) VALUES('j');",
+    )
+    .unwrap();
+    let defaults = r#"{"reasoningEffort":"medium"}"#;
+    let previous = r#"{"reasoningEffort":"high"}"#;
+    let selected = r#"{"model":"model-a","reasoningEffort":"low"}"#;
+    let other = r#"{"model":"model-b","reasoningEffort":"high"}"#;
+    let job = json!({
+        "op":"job", "id":"j", "name":"配置测试", "prompt":"整理资料",
+        "profile":"p", "originChat":"c", "fixedModel":" model-a ",
+        "at":now()+3600000, "repeat":"daily", "enabled":false
+    });
+    for (chat, old, locked, profile, expected) in [
+        (selected, previous, 0, defaults, Some(selected)),
+        ("{broken", previous, 0, defaults, Some(previous)),
+        (other, selected, 0, defaults, Some(selected)),
+        ("{broken", "{broken", 0, defaults, Some(defaults)),
+        ("false", "false", 0, defaults, Some(defaults)),
+        ("[]", "[]", 0, defaults, Some(defaults)),
+        ("null", other, 0, defaults, Some(defaults)),
+        ("{}", previous, 1, defaults, Some(defaults)),
+        ("{}", r#"{"model":false}"#, 0, defaults, Some(defaults)),
+        ("{broken", "{broken", 0, "{broken", None),
+        ("null", "null", 0, "false", None),
+    ] {
+        db.execute(
+            "INSERT OR REPLACE INTO chat_options(chat,options) VALUES('c',?)",
+            [chat],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE job_context SET options=?1,locked=?2 WHERE job='j'",
+            params![old, locked],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO profile_options(profile,options) VALUES('p',?)",
+            [profile],
+        )
+        .unwrap();
+        query(&mut db, &job).unwrap();
+        let saved = list(
+            &db,
+            "SELECT x.options,x.locked,b.model,j.enabled FROM job_context x
+             JOIN bindings b ON b.job=x.job JOIN jobs j ON j.id=x.job WHERE x.job='j'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            saved,
+            json!([{"options":expected,"locked":0,"model":"model-a","enabled":0}]),
+            "chat={chat}, old={old}, locked={locked}, profile={profile}"
+        );
+        assert_eq!(
+            list(&db, "SELECT options FROM chat_options WHERE chat='c'", []).unwrap()[0]["options"],
+            chat
+        );
+        assert_eq!(
+            list(&db, "SELECT options FROM profile_options WHERE profile='p'", []).unwrap()[0]["options"],
+            profile
+        );
+    }
+}
+
+#[test]
+fn startup_preserves_malformed_options_and_upgrades_valid_fallbacks() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        r#"INSERT INTO profiles(id,protocol) VALUES
+             ('valid','responses'),('broken','responses'),('scalar','responses');
+           INSERT INTO model_capabilities(profile,ticket,controls) VALUES
+             ('valid','t','{"gpt-6.3-astra":{"declared":false,"levels":["low","medium","high","xhigh","max","ultra"]}}'),
+             ('broken','t','{invalid'),
+             ('scalar','t','{"gpt-6.3-astra":"invalid"}');
+           INSERT INTO chats(id,title,profile) VALUES
+             ('good','正常会话','valid'),('bad','损坏配置','valid'),('other','其他会话','scalar');
+           INSERT INTO chat_options(chat,options) VALUES
+             ('good','{"model":"gpt-6.3-astra","gatewayOptions":true,"reasoningEffort":"ultra"}'),
+             ('bad','{invalid'),
+             ('other','{"model":"gpt-6.3-astra","gatewayOptions":true,"reasoningEffort":"ultra"}');
+           INSERT INTO jobs(id,profile) VALUES ('good-job','valid'),('bad-job','valid');
+           INSERT INTO job_context(job,options) VALUES
+             ('good-job','{"model":"gpt-6.3-astra","gatewayOptions":true,"reasoningEffort":"ultra"}'),
+             ('bad-job','{invalid');"#,
+    )
+    .unwrap();
+    setup(&db).unwrap();
+    setup(&db).unwrap();
+    let chats = query(&mut db, &json!({"op":"chats"})).unwrap();
+    assert_eq!(chats.as_array().unwrap().len(), 3);
+    let bad = query(&mut db, &json!({"op":"chat","id":"bad"})).unwrap();
+    assert_eq!(bad[0]["title"], "损坏配置");
+    for field in ["fixedModel", "reasoningEffort", "serviceTier", "gatewayOptions"] {
+        assert!(bad[0][field].is_null());
+    }
+    let good = query(&mut db, &json!({"op":"chat","id":"good"})).unwrap();
+    assert_eq!(good[0]["reasoningEffort"], "max");
+    let other = query(&mut db, &json!({"op":"chat","id":"other"})).unwrap();
+    assert_eq!(other[0]["reasoningEffort"], "ultra");
+    assert_eq!(
+        list(&db, "SELECT json_extract(options,'$.reasoningEffort') effort FROM job_context WHERE job='good-job'", []).unwrap()[0]["effort"],
+        "max"
+    );
+    for sql in [
+        "SELECT options raw FROM chat_options WHERE chat='bad'",
+        "SELECT options raw FROM job_context WHERE job='bad-job'",
+        "SELECT controls raw FROM model_capabilities WHERE profile='broken'",
+    ] {
+        assert_eq!(list(&db, sql, []).unwrap()[0]["raw"], "{invalid");
+    }
+}
+
+#[test]
+fn failed_startup_rolls_back_recovery_and_migration_markers() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO chats(id) VALUES('c');
+         INSERT INTO messages(id,chat,user,state,notice) VALUES(1,'c',0,'running','原始状态');
+         INSERT INTO extras(mid,category) VALUES(1,'待归档');
+         INSERT INTO runs(id,job,started) VALUES(1,'j',1000);
+         DELETE FROM prefs WHERE name='snippetIndex';
+         DROP TRIGGER clear_legacy_quote_type;
+         DROP TABLE legacy_quote_jobs;
+         CREATE TRIGGER reject_startup BEFORE INSERT ON filed_artifacts
+         BEGIN SELECT RAISE(ABORT,'模拟升级末尾失败'); END;",
+    )
+    .unwrap();
+    assert!(setup(&db).unwrap_err().contains("模拟升级末尾失败"));
+    assert!(db.is_autocommit());
+    assert_eq!(
+        list(&db, "SELECT state,notice FROM messages WHERE id=1", []).unwrap(),
+        json!([{"state":"running","notice":"原始状态"}])
+    );
+    assert!(list(&db, "SELECT error FROM runs WHERE id=1", []).unwrap()[0]["error"].is_null());
+    assert_eq!(pref(&db, "snippetIndex").unwrap(), V::Null);
+    assert_eq!(
+        list(&db, "SELECT name FROM sqlite_master WHERE name='legacy_quote_jobs'", []).unwrap(),
+        json!([])
+    );
+    assert_eq!(list(&db, "SELECT name FROM artifact_folders", []).unwrap(), json!([]));
+    db.execute_batch("DROP TRIGGER reject_startup").unwrap();
+    setup(&db).unwrap();
+    setup(&db).unwrap();
+    assert_eq!(list(&db, "SELECT state FROM messages WHERE id=1", []).unwrap()[0]["state"], "stopped");
+    assert!(!list(&db, "SELECT error FROM runs WHERE id=1", []).unwrap()[0]["error"].is_null());
+    assert_eq!(pref(&db, "snippetIndex").unwrap(), true);
+    assert_eq!(list(&db, "SELECT mid FROM filed_artifacts", []).unwrap(), json!([{"mid":1}]));
+}
+
+#[test]
 fn tool_settings_commit_together_and_preserve_unchanged_approval() {
     let mut db = Connection::open_in_memory().unwrap();
     setup(&db).unwrap();
@@ -759,6 +1318,87 @@ fn subagent_concurrency_uses_a_persistent_integer_or_automatic() {
     db.execute("UPDATE prefs SET value='-1' WHERE name=?", [key])
         .unwrap();
     assert_eq!(pref(&db, key).unwrap(), V::Null);
+}
+
+#[test]
+fn overview_isolates_malformed_billing_and_connection_options() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        r#"INSERT INTO profiles(id,name,protocol) VALUES
+             ('good','正常连接','responses'),('bad','异常连接','chat'),('old','旧连接','chat');
+           INSERT INTO profile_options(profile,options) VALUES
+             ('good','{"access":"api","family":"openai","requestStreamUsage":true,"envKey":true,"serviceTier":"fast","reasoningEffort":"high"}'),
+             ('bad','{invalid');
+           INSERT OR REPLACE INTO prefs(name,value) VALUES
+             ('billing','{"good":{"mode":"member"},"bad":"invalid","old":null}');"#,
+    )
+    .unwrap();
+    let overview = query(&mut db, &json!({"op":"overview"})).unwrap();
+    let profiles = overview["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 3);
+    assert_eq!(profiles[0]["member"], 1);
+    assert_eq!(profiles[0]["access"], "api");
+    assert_eq!(profiles[0]["family"], "openai");
+    assert_eq!(profiles[0]["requestStreamUsage"], 1);
+    assert_eq!(profiles[0]["envKey"], 1);
+    assert_eq!(profiles[0]["serviceTier"], "fast");
+    assert_eq!(profiles[0]["reasoningEffort"], "high");
+    for profile in &profiles[1..] {
+        assert_eq!(profile["member"], 0);
+        for field in ["access", "family", "requestStreamUsage", "envKey", "serviceTier", "reasoningEffort"] {
+            assert!(profile[field].is_null());
+        }
+    }
+    db.execute("UPDATE prefs SET value='{broken' WHERE name='billing'", [])
+        .unwrap();
+    let overview = query(&mut db, &json!({"op":"overview"})).unwrap();
+    let profiles = overview["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 3);
+    assert!(profiles.iter().all(|p| p["member"] == 0));
+    assert_eq!(profiles[0]["reasoningEffort"], "high");
+    assert_eq!(
+        list(&db, "SELECT options FROM profile_options WHERE profile='bad'", []).unwrap()[0]["options"],
+        "{invalid"
+    );
+    assert_eq!(
+        list(&db, "SELECT value FROM prefs WHERE name='billing'", []).unwrap()[0]["value"],
+        "{broken"
+    );
+}
+
+#[test]
+fn message_pages_isolate_malformed_attachment_metadata() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        r#"INSERT INTO chats(id,title) VALUES('c','附件测试');
+           INSERT INTO messages(id,chat,user,body,files,images) VALUES
+             (1,'c',1,'正常附件','[{"name":"正常.txt","text":"内容"}]','[{"name":"图片.png"}]'),
+             (2,'c',1,'损坏数据','{invalid','[broken'),
+             (3,'c',1,'格式不符','{"name":"错误.txt"}','{"name":"错误.png"}'),
+             (4,'c',1,'混合数据','[{"name":"保留.txt","text":"正文"},"旧数据",null,{},42,{"name":{"text":"private-name"},"text":"private-body"},{"name":"损坏.txt","text":false},{"name":"缺少正文.md"},{"name":"   ","text":"空白名称"},{"name":"\t\u3000\n","text":"空白名称"},{"name":"第二份.md","text":"内容"}]','[]'),
+             (5,'c',1,'空值',NULL,NULL),
+             (6,'c',0,'正常回复','[]','[]');"#,
+    )
+    .unwrap();
+    let rows = query(&mut db, &json!({"op":"messages","id":"c"})).unwrap();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    let names = |i: usize| serde_json::from_str::<V>(text(&rows[i], "filenames")).unwrap();
+    assert_eq!(names(0), json!(["正常.txt"]));
+    assert_eq!(rows[0]["pictures"], 1);
+    for i in [1, 2, 4, 5] {
+        assert_eq!(names(i), json!([]));
+        assert_eq!(rows[i]["pictures"], 0);
+    }
+    assert_eq!(names(3), json!(["保留.txt", "第二份.md"]));
+    assert_eq!(rows[5]["body"], "正常回复");
+    assert_eq!(
+        list(&db, "SELECT files,images FROM messages WHERE id=2", []).unwrap(),
+        json!([{"files":"{invalid","images":"[broken"}])
+    );
 }
 
 #[test]
@@ -1215,6 +1855,39 @@ mod chat_timeline_tests {
     use super::*;
 
     #[test]
+    fn chat_pages_are_stable_when_updated_times_match() {
+        let mut db = Connection::open_in_memory().unwrap();
+        setup(&db).unwrap();
+        db.execute_batch(
+            "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<102)
+             INSERT INTO chats(id,title,updated,pinned,folder)
+             SELECT printf('chat-%03d',i),'分页测试',
+                    CASE i WHEN 1 THEN 1 WHEN 2 THEN 3 ELSE 2 END,i=1,'' FROM seq;",
+        )
+        .unwrap();
+        let expected: Vec<String> = [1, 2]
+            .into_iter()
+            .chain((3..=102).rev())
+            .map(|i| format!("chat-{i:03}"))
+            .collect();
+        for mut args in [
+            json!({"op":"chats"}),
+            json!({"op":"chats","personal":true}),
+            json!({"op":"chats","q":"分页测试"}),
+        ] {
+            let mut actual = Vec::new();
+            for (offset, size) in [(0, 50), (50, 50), (100, 2), (150, 0)] {
+                args["offset"] = json!(offset);
+                let page = query(&mut db, &args).unwrap();
+                let rows = page.as_array().unwrap();
+                assert_eq!(rows.len(), size, "{args}");
+                actual.extend(rows.iter().map(|row| row["id"].as_str().unwrap().to_owned()));
+            }
+            assert_eq!(actual, expected, "{args}");
+        }
+    }
+
+    #[test]
     fn matches_and_context_stay_in_visible_chat_and_page_both_ways() {
         let mut db = Connection::open_in_memory().unwrap();
         setup(&db).unwrap();
@@ -1255,9 +1928,51 @@ mod chat_timeline_tests {
         assert_eq!(earlier[28]["id"], 58);
         let next = fetch(json!({"op":"messages","after":140}));
         assert_eq!(next[0]["id"], 142);
+        assert_eq!(next[0]["hasOlder"], true);
         assert_eq!(next[39]["id"], 220);
         let end = fetch(json!({"op":"messages","after":220}));
         assert_eq!(end.as_array().unwrap().len(), 5);
+        assert_eq!(end[0]["hasOlder"], true);
         assert_eq!(end[4]["id"], 230);
+        let first = fetch(json!({"op":"messages","after":1}));
+        assert_eq!(first[0]["id"], 2);
+        assert_eq!(first[0]["hasOlder"], false);
+        assert_eq!(query(&mut db, &json!({"op":"chats","q":"序号102"})).unwrap(), json!([]));
+        let visible = query(&mut db, &json!({"op":"chats","q":"序号104"})).unwrap();
+        assert_eq!(visible[0]["id"], "a");
+    }
+
+    #[test]
+    fn startup_detaches_missing_run_messages_before_ids_are_reused() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        setup(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO runs(id,job,started,mid,error) VALUES
+             (1,'j',100,1,NULL),(2,'j',200,2,'原有错误');
+             INSERT INTO run_info(run,state,elapsed) VALUES(2,'stopped',17);",
+        )
+        .unwrap();
+        setup(&db).unwrap();
+        setup(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO chats(id) VALUES('new');
+             INSERT INTO messages(id,chat,user,state) VALUES(1,'new',0,'done');",
+        )
+        .unwrap();
+        let rows = query(&mut db, &json!({"op":"runs","id":"j"})).unwrap();
+        assert_eq!(rows[0]["state"], "stopped");
+        assert_eq!(rows[0]["elapsed"], 17);
+        assert_eq!(rows[0]["detail"], "原有错误");
+        assert_eq!(rows[1]["state"], "failed");
+        assert_eq!(rows[1]["detail"], "原会话已删除");
+        assert!(rows[1]["mid"].is_null());
+        assert!(rows[1]["chat"].is_null());
+        assert_eq!(
+            list(&db, "SELECT mid,state FROM task_center_entries WHERE run=1", []).unwrap(),
+            json!([{"mid":null,"state":"failed"}])
+        );
+        query(&mut db, &json!({"op":"removeRun","id":"j","run":1,"started":100,"mid":null})).unwrap();
+        assert_eq!(list(&db, "SELECT id FROM messages", []).unwrap(), json!([{"id":1}]));
     }
 }

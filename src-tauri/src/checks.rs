@@ -576,6 +576,95 @@ fn files_and_partial_runs_are_filterable_without_duplicate_tasks() {
     );
 }
 #[test]
+fn damaged_task_attachments_preserve_valid_names_and_search_results() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        r#"INSERT INTO chats(id,title) VALUES('c','测试会话');
+        INSERT INTO messages(id,chat,user,body,created,model,state,files) VALUES
+          (1,'c',1,'用户要求',1,'','done','[]'),
+          (2,'c',0,'保留正文',2,'m','done','[]');
+        INSERT INTO message_scope(mid,kind) VALUES(1,'run');
+        INSERT INTO extras(mid,downloads) VALUES(2,'[]');
+        INSERT INTO runs(id,job,title,started,mid) VALUES(1,'j','测试计划',2,2);
+        INSERT INTO run_documents VALUES(1,'[]');"#,
+    )
+    .unwrap();
+    for (docs, uploads, downloads, expected) in [
+        ("{broken", "[]", "[]", None),
+        ("[]", "{broken", "[]", None),
+        ("[]", "[]", "{broken", None),
+        ("{}", "null", "false", None),
+        (
+            r#"["\u1680","\u2000\u2009","\u202f"]"#,
+            r#"[{"name":"\u2002\u2003","text":"hidden-content"},{"name":"\ufeff"}]"#,
+            r#"[{"name":"\u2028\u2029"},{"name":"\u205f"}]"#,
+            None,
+        ),
+        (
+            r#"["\u200a","Daily.md"]"#,
+            r#"[{"name":"\u2007"},{"name":"Report.PDF","text":"hidden-content"}]"#,
+            r#"[{"name":"\ufeff\u3000"},{"name":"Data.csv"}]"#,
+            Some("Daily.md · Data.csv · Report.PDF"),
+        ),
+        (
+            r#"[null,12,{}," ","\t","\u3000"]"#,
+            r#"[{"name":false},{"name":{}},{"name":"\n"}]"#,
+            r#"[null,42,"legacy"]"#,
+            None,
+        ),
+        (
+            "{broken",
+            r#"[{"name":"Report.PDF","text":"hidden-content"}]"#,
+            "broken",
+            Some("Report.PDF"),
+        ),
+        (
+            r#"[null,42,"Daily.md","Report.PDF"]"#,
+            r#"["legacy",null,{"name":"Report.PDF"},{"name":false}]"#,
+            r#"[false,{"name":"Data.csv"},{"name":"Daily.md"}]"#,
+            Some("Daily.md · Data.csv · Report.PDF"),
+        ),
+        (
+            "[]",
+            r#"["{\"name\":\"Fake.txt\"}",{"name":"Report.PDF"}]"#,
+            "[]",
+            Some("Report.PDF"),
+        ),
+    ] {
+        db.execute("UPDATE run_documents SET names=?", [docs])
+            .unwrap();
+        db.execute("UPDATE messages SET files=? WHERE id=1", [uploads])
+            .unwrap();
+        db.execute("UPDATE extras SET downloads=?", [downloads])
+            .unwrap();
+        let rows = query(&mut db, &json!({"op":"tasks"})).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["fileNames"], json!(expected));
+        assert_eq!(rows[0]["hasFiles"], i64::from(expected.is_some()));
+        let files = query(&mut db, &json!({"op":"tasks","kind":"files"})).unwrap();
+        assert_eq!(files.as_array().unwrap().len(), usize::from(expected.is_some()));
+        for keyword in ["report.pdf", "DAILY.MD", "data.csv", "Fake.txt", "hidden-content"] {
+            let matches = expected.is_some_and(|names| {
+                names.to_lowercase().contains(&keyword.to_lowercase())
+            });
+            let hits = query(
+                &mut db,
+                &json!({"op":"tasks","kind":"files","q":keyword}),
+            )
+            .unwrap();
+            assert_eq!(hits.as_array().unwrap().len(), usize::from(matches), "{keyword}");
+        }
+        let scheduled = query(
+            &mut db,
+            &json!({"op":"tasks","kind":"scheduled","q":"用户要求"}),
+        )
+        .unwrap();
+        assert_eq!(scheduled.as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn stale_picker_and_missing_document_do_not_modify_a_plan() {
     let mut db = Connection::open_in_memory().unwrap();
     setup(&db).unwrap();
@@ -769,6 +858,149 @@ fn removing_connection_invalidates_old_chat_selection() {
     .unwrap();
     let rows = query(&mut db, &json!({"op":"chat","id":"c"})).unwrap();
     assert!(rows[0]["profile"].is_null() && rows[0]["fixedModel"].is_null());
+}
+
+#[test]
+fn delivery_choices_page_stably_and_search_beyond_the_legacy_limit() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE seq(n) AS (
+           SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<305
+         ) INSERT INTO chats
+         SELECT printf('c%03d',n),
+                CASE WHEN n=1 THEN '旧会话' WHEN n=2 THEN '' ELSE '简报' END,
+                7,0,'','' FROM seq;",
+    )
+    .unwrap();
+    let legacy = query(&mut db, &json!({"op":"choices"})).unwrap();
+    assert_eq!(legacy.as_array().unwrap().len(), 300);
+    let mut ids = Vec::new();
+    for offset in (0..305).step_by(50) {
+        let page = query(&mut db, &json!({"op":"choices","offset":offset})).unwrap();
+        let rows = page.as_array().unwrap();
+        assert_eq!(rows.len(), (305 - offset).min(50));
+        ids.extend(rows.iter().map(|row| row["id"].as_str().unwrap().to_owned()));
+        if offset == 300 {
+            assert_eq!(rows[3]["title"], "未命名会话");
+            assert_eq!(rows[4]["title"], "旧会话");
+        }
+    }
+    let expected: Vec<_> = (1..=305).rev().map(|n| format!("c{n:03}")).collect();
+    assert_eq!(ids, expected);
+    let matched = query(
+        &mut db,
+        &json!({"op":"choices","q":" 旧会话 ","offset":0}),
+    )
+    .unwrap();
+    assert_eq!(matched, json!([{"id":"c001","title":"旧会话"}]));
+    assert_eq!(
+        query(&mut db, &json!({"op":"choices","offset":305})).unwrap(),
+        json!([])
+    );
+}
+
+#[test]
+fn run_history_filters_before_paging_and_preserves_legacy_limits() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO runs(id,job,title,started) VALUES(1,'j','历史跳过记录',1);
+         INSERT INTO run_info(run,state) VALUES(1,'skipped');
+         WITH RECURSIVE seq(n) AS (
+           SELECT 2 UNION ALL SELECT n+1 FROM seq WHERE n<206
+         ) INSERT INTO runs(id,job,title,started,error)
+           SELECT n,'j','简报',n,'执行失败' FROM seq;
+         INSERT INTO runs(id,job,title,started) VALUES(207,'other','其他计划',207);
+         INSERT INTO run_info(run,state) VALUES(207,'skipped');",
+    )
+    .unwrap();
+    let legacy = query(&mut db, &json!({"op":"runs","id":"j"})).unwrap();
+    assert_eq!(legacy.as_array().unwrap().len(), 200);
+    assert_eq!(legacy[0]["id"], 206);
+    let skipped = query(
+        &mut db,
+        &json!({"op":"runs","id":"j","state":"skipped","offset":0}),
+    )
+    .unwrap();
+    assert_eq!(skipped.as_array().unwrap().len(), 1);
+    assert_eq!(skipped[0]["id"], 1);
+    assert_eq!(skipped[0]["state"], "skipped");
+    let mut ids = Vec::new();
+    for offset in (0..205).step_by(50) {
+        let page = query(
+            &mut db,
+            &json!({"op":"runs","id":"j","state":"failed","offset":offset}),
+        )
+        .unwrap();
+        let rows = page.as_array().unwrap();
+        assert_eq!(rows.len(), (205 - offset).min(50));
+        assert!(rows.iter().all(|row| row["state"] == "failed"));
+        ids.extend(rows.iter().map(|row| row["id"].as_i64().unwrap()));
+    }
+    assert_eq!(ids, (2_i64..=206).rev().collect::<Vec<_>>());
+    assert_eq!(
+        query(
+            &mut db,
+            &json!({"op":"runs","id":"j","state":"done","offset":0}),
+        )
+        .unwrap(),
+        json!([])
+    );
+}
+
+#[test]
+fn unfinished_runs_are_visible_and_protected_until_completion() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO chats VALUES('c','会话',1,0,'','');
+         INSERT INTO messages(id,chat,user,body,created,model,state)
+           VALUES(1,'c',0,'',2,'model','running');
+         INSERT INTO runs(id,job,title,started,mid)
+           VALUES(1,'j','准备执行',1,NULL),(2,'j','正在执行',2,1);",
+    )
+    .unwrap();
+    let claim = json!({"op":"removeRun","id":"j","run":1,"started":1,"mid":null});
+    let attached = json!({"op":"removeRun","id":"j","run":2,"started":2,"mid":1});
+    let active = query(
+        &mut db,
+        &json!({"op":"runs","id":"j","state":"running","offset":0}),
+    )
+    .unwrap();
+    assert_eq!(active.as_array().unwrap().len(), 2);
+    assert_eq!(active[1]["id"], 1);
+    assert!(query(&mut db, &claim).is_err());
+    let paused = query(
+        &mut db,
+        &json!({"op":"runs","state":"paused","paused":["c"],"offset":0}),
+    )
+    .unwrap();
+    assert_eq!(paused.as_array().unwrap().len(), 1);
+    assert_eq!(paused[0]["id"], 2);
+    assert_eq!(paused[0]["state"], "paused");
+    for state in ["running", "paused", "waiting", "queued", "pending"] {
+        db.execute("UPDATE messages SET state=? WHERE id=1", [state])
+            .unwrap();
+        assert!(query(&mut db, &attached).is_err(), "removed {state} message");
+        db.execute(
+            "INSERT INTO run_info(run,state) VALUES(1,?)
+             ON CONFLICT(run) DO UPDATE SET state=excluded.state",
+            [state],
+        )
+        .unwrap();
+        assert!(query(&mut db, &claim).is_err(), "removed {state} run");
+    }
+    db.execute_batch(
+        "UPDATE messages SET state='done' WHERE id=1;
+         UPDATE run_info SET state='skipped' WHERE run=1;",
+    )
+    .unwrap();
+    query(&mut db, &claim).unwrap();
+    query(&mut db, &attached).unwrap();
+    assert_eq!(query(&mut db, &json!({"op":"runs"})).unwrap(), json!([]));
+    assert_eq!(list(&db, "SELECT id FROM messages", []).unwrap(), json!([{"id":1}]));
 }
 
 #[test]

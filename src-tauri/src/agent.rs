@@ -727,7 +727,11 @@ pub(crate) fn scoped_history(
         } else {
             text(row, "body").to_owned()
         };
-        history.push(json!({"user":row["user"]==1,"body":body,"files":serde_json::from_str::<V>(files).unwrap_or(json!([]))}));
+        history.push(json!({
+            "user": row["user"] == 1,
+            "body": body,
+            "files": crate::runner::history_files(files)
+        }));
     }
     history.reverse();
     while history.first().is_some_and(|m| m["user"] != true) {

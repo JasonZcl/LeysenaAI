@@ -18,6 +18,12 @@ import type { Reading } from "./chat-scroll";
 import type { TimelineHandle } from "./chat-timeline";
 import { useChatSummary } from "./chat-summary";
 import { MessagePictures } from "./MessagePictures";
+import {
+  restoreAttachments,
+  storedFileLabel,
+  storedFiles,
+  type StoredAttachments,
+} from "./stored-attachments";
 import { StreamingBody } from "./streaming-body";
 import { BrowserShell, useBrowserPane } from "./browser-pane";
 import { CommandMenu, MessageSearch } from "./command-menu";
@@ -32,6 +38,13 @@ import { PromptHistory, promptKey, readAttachments } from "./composer-input";
 import { peekModelCatalog } from "./model-catalog-cache";
 import { modelControls } from "./model-controls";
 import type { Appearance } from "./AppSettings";
+import {
+  isDarkAppearance,
+  preference,
+  readAppearance,
+  readExpandedFolders,
+  savePreference,
+} from "./preferences";
 import { UsageQuick } from "./UsageQuick";
 import { StartupGate } from "./Startup";
 import { BindJobs, scheduleDraft } from "./schedule";
@@ -70,7 +83,6 @@ import {
   ArrowUp,
   BookOpen,
   Braces,
-  Check,
   ChevronDown,
   ChevronRight,
   Clock3,
@@ -178,8 +190,12 @@ function FolderChats({
     rows,
     more: hasMore,
     load,
+    loading,
+    error,
+    retry,
   } = useRows<Chat>("chats", { id: folder }, tick);
   const entries = all ? [...rows] : folderPreview(rows, activity);
+  const hasHiddenRows = rows.length > entries.length;
   if (
     active &&
     (active.folder === folder || active.secondary === folder) &&
@@ -187,7 +203,7 @@ function FolderChats({
   )
     entries.push(active);
   return (
-    <div data-folder-chats={folder} style={{ paddingLeft: 18 }}>
+    <div data-folder-chats={folder} style={{ paddingLeft: 18 }} aria-busy={loading}>
       {entries.map((c) => (
         <SidebarEntry
           key={c.id}
@@ -198,9 +214,21 @@ function FolderChats({
           manage={manage}
         />
       ))}
-      {!entries.length && <small className="hint">暂无会话</small>}
-      {all && hasMore && <button onClick={load}>加载更多会话</button>}
-      {(all || hasMore || rows.length > entries.length) && (
+      {error ? (
+        <>
+          <small className="hint" role="alert" title={error}>
+            {rows.length ? "更多会话加载失败" : "会话加载失败"}
+          </small>
+          <button type="button" onClick={retry}>重新加载会话</button>
+        </>
+      ) : loading ? (
+        <small className="hint" role="status">加载中…</small>
+      ) : !entries.length ? (
+        <small className="hint">暂无会话</small>
+      ) : (
+        all && hasMore && <button onClick={load}>加载更多会话</button>
+      )}
+      {(all || hasMore || hasHiddenRows) && (
         <button onClick={() => expand(!all)}>
           {all ? "收起会话" : "查看全部会话"}
         </button>
@@ -209,13 +237,7 @@ function FolderChats({
   );
 }
 function App() {
-  const [expanded, expandFolder] = useState<string[]>(() => {
-    try {
-      return JSON.parse(localStorage.expandedFolders || "[]");
-    } catch {
-      return [];
-    }
-  });
+  const [expanded, expandFolder] = useState<string[]>(readExpandedFolders);
 
   const [quick, plan] = useState<ReturnType<typeof scheduleDraft> | null>(null);
   const [page, go] = useState(0),
@@ -230,19 +252,16 @@ function App() {
     [folder, group] = useState("");
   const [messages, loadMessages] = useState<Msg[]>([]);
   const hasOld = !!messages[0]?.hasOlder;
-  const [model, choose] = useState<string>(localStorage.model || ""),
-    [dark, theme] = useState(localStorage.dark === "true");
-  const [appearance, setAppearance] = useState<Appearance>(() =>
-    ["system", "light", "dark"].includes(localStorage.appearance)
-      ? (localStorage.appearance as Appearance)
-      : localStorage.getItem("dark") == null
-        ? "system"
-        : localStorage.dark === "true"
-          ? "dark"
-          : "light",
+  const [model, choose] = useState<string>(() => preference("model") || "");
+  const [appearance, setAppearance] = useState<Appearance>(readAppearance);
+  const [dark, theme] = useState(() =>
+    isDarkAppearance(
+      appearance,
+      window.matchMedia("(prefers-color-scheme: dark)").matches,
+    ),
   );
   const [replyDetails, setReplyDetails] = useState(
-    localStorage.replyDetails === "true",
+    () => preference("replyDetails") === "true",
   );
   const [selections, setSelections] = useState<Record<string, Selection>>({});
   const [savingApproval, setSavingApproval] = useState(false);
@@ -429,6 +448,8 @@ function App() {
     more,
     load,
     loading: searching,
+    error: chatListError,
+    retry: retryChatList,
   } = useRows<Chat>("chats", { q, personal: !q.trim() }, tick);
   const refresh = useCallback(() => update((v) => v + 1), []);
   function markSelectionPending(key: string, delta: number) {
@@ -534,29 +555,28 @@ function App() {
     }
   }
   useEffect(() => {
-    localStorage.appearance = appearance;
+    savePreference("appearance", appearance);
     const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const sync = () =>
-      theme(appearance === "system" ? media.matches : appearance === "dark");
+    const sync = () => theme(isDarkAppearance(appearance, media.matches));
     sync();
     if (appearance === "system") media.addEventListener("change", sync);
     return () => media.removeEventListener("change", sync);
   }, [appearance]);
   useEffect(() => {
-    localStorage.replyDetails = String(replyDetails);
+    savePreference("replyDetails", String(replyDetails));
   }, [replyDetails]);
   useEffect(() => {
     document.documentElement.dataset.mode = dark ? "dark" : "light";
-    localStorage.dark = String(dark);
+    savePreference("dark", String(dark));
     void api("appearance", { dark }).catch((e) =>
       info("窗口外观同步失败 · " + String(e)),
     );
   }, [dark]);
   useEffect(() => {
-    localStorage.expandedFolders = JSON.stringify(expanded);
+    savePreference("expandedFolders", JSON.stringify(expanded));
   }, [expanded]);
   useEffect(() => {
-    if (model) localStorage.model = model;
+    if (model) savePreference("model", model);
   }, [model]);
   useEffect(() => {
     if (!toast) return;
@@ -982,26 +1002,26 @@ function App() {
     if (action === "project" && !project) return startInProject();
     setRestoringSuggestion(previous.id);
     try {
-      const [raw] = await api<{ files: string; images: string }[]>(
-        "attachments",
-        {
-          mid: previous.id,
-        },
-      );
+      const [raw] = await api<StoredAttachments[]>("attachments", {
+        mid: previous.id,
+      });
       if (!unchanged()) return;
       if (!raw) return info("原消息已移除");
-      const restored = suggestionDraft(
-        previous,
-        action,
-        JSON.parse(raw.files),
-        JSON.parse(raw.images),
-      );
+      const { files, images, incomplete } = restoreAttachments(raw);
+      const restored = incomplete
+        ? draftForEditing(previous, files, images)
+        : suggestionDraft(previous, action, files, images);
       const restore = () => {
         if (!unchanged()) return false;
         write((value) => (value === draftAtClick ? restored : value));
         focus.current?.focus();
         return true;
       };
+      if (incomplete) {
+        if (restore())
+          info("部分附件无法读取，已恢复可用内容。请核对草稿并补充缺失的附件。");
+        return;
+      }
       if (action === "project" && project) {
         const root = project.root || (await bindCurrentProject(project));
         if (!root || !unchanged()) return;
@@ -1135,16 +1155,24 @@ function App() {
               className="chip"
               onClick={async () => {
                 const version = visit.current;
-                const [r] = await api<{ files: string }[]>("attachments", {
-                  mid: m.id,
-                });
-                if (visit.current !== version || idRef.current !== id) return;
-                if (!r) return info("原消息已移除");
-                show({ pictures: [], files: JSON.parse(r.files) });
+                const here = () => visit.current === version && idRef.current === id;
+                try {
+                  const [raw] = await api<StoredAttachments[]>("attachments", {
+                    mid: m.id,
+                  });
+                  if (!here()) return;
+                  if (!raw) return info("原消息已移除");
+                  const { items, incomplete } = storedFiles(raw.files);
+                  if (!items.length) return info("没有可预览的附件，原文件可能已损坏或移除。");
+                  show({ pictures: [], files: items });
+                  if (incomplete) info("部分附件无法读取，仅显示可用的文件。");
+                } catch (error) {
+                  if (here()) info("读取附件失败。" + String(error));
+                }
               }}
             >
               <Paperclip />
-              {JSON.parse(m.filenames).filter(Boolean).join(" · ")}
+              {storedFileLabel(m.filenames)}
             </button>
           )}
           {projectReply ? (
@@ -1357,26 +1385,34 @@ function App() {
                       !(await confirm("要用原消息和附件替换当前草稿吗？"))
                     )
                       return;
-                    const [raw] = await api<
-                      { files: string; images: string }[]
-                    >("attachments", { mid: previous.id });
-                    if (visit.current !== version || idRef.current !== id)
-                      return;
-                    if (!raw) return info("原消息已移除");
-                    if (
-                      latestComposer.current.draft !== draftAtClick ||
-                      pendingFiles.current
-                    )
-                      return info("草稿已更新，已保留当前输入内容。");
-                    const restored = draftForEditing(
-                      previous,
-                      JSON.parse(raw.files),
-                      JSON.parse(raw.images),
-                    );
-                    write((value) =>
-                      value === draftAtClick ? restored : value,
-                    );
-                    focus.current?.focus();
+                    try {
+                      const [raw] = await api<StoredAttachments[]>(
+                        "attachments",
+                        { mid: previous.id },
+                      );
+                      if (visit.current !== version || idRef.current !== id)
+                        return;
+                      if (!raw) return info("原消息已移除");
+                      if (
+                        latestComposer.current.draft !== draftAtClick ||
+                        pendingFiles.current
+                      )
+                        return info("草稿已更新，已保留当前输入内容。");
+                      const { files, images, incomplete } =
+                        restoreAttachments(raw);
+                      if (!previous.body?.trim() && !files.length && !images.length)
+                        return info("原消息没有可恢复的内容，已保留当前草稿。");
+                      const restored = draftForEditing(previous, files, images);
+                      write((value) =>
+                        value === draftAtClick ? restored : value,
+                      );
+                      focus.current?.focus();
+                      if (incomplete)
+                        info("部分附件无法读取，已恢复可用内容。请核对草稿并补充缺失的附件。");
+                    } catch (error) {
+                      if (visit.current === version && idRef.current === id)
+                        info("读取原消息失败，已保留当前草稿。" + String(error));
+                    }
                   }}
                 >
                   <RotateCcw /> 重新编辑
@@ -1905,11 +1941,6 @@ function App() {
             <div className="heading recent">
               {q.trim() ? "搜索结果" : "最近会话"}
             </div>
-            {!rows.length && (
-              <small className="hint">
-                {searching ? "加载中…" : q ? "没有匹配的会话" : "暂无会话"}
-              </small>
-            )}
             {rows.map((c) => (
               <SidebarEntry
                 key={c.id}
@@ -1920,7 +1951,26 @@ function App() {
                 manage={(chat) => show({ chat })}
               />
             ))}
-            {more && <button onClick={load}>更多会话</button>}
+            {chatListError ? (
+              <>
+                <small className="hint" role="alert" title={chatListError}>
+                  {rows.length ? "更多会话加载失败" : "会话加载失败"}
+                </small>
+                <button type="button" onClick={retryChatList}>
+                  重新加载会话
+                </button>
+              </>
+            ) : searching ? (
+              <small className="hint" role="status">
+                {q.trim() ? "正在搜索…" : "加载中…"}
+              </small>
+            ) : !rows.length ? (
+              <small className="hint">
+                {q.trim() ? "没有匹配的会话" : "暂无会话"}
+              </small>
+            ) : (
+              more && <button onClick={load}>更多会话</button>
+            )}
           </div>
           <footer>
             <button

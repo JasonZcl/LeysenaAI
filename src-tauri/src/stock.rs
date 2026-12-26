@@ -13,17 +13,16 @@ fn legacy_prompt(prompt: &str) -> bool {
         && symbols(prompt).is_ok()
 }
 
-pub fn migrate_legacy(db: &Connection) -> Result<()> {
-    let exists: bool = db.query_row(
+pub fn migrate_legacy(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_quote_jobs')",
         [], |row| row.get(0),
     ).map_err(err)?;
     if exists {
         return Ok(());
     }
-    // Table creation and classification are one transaction. Its existence is
-    // the one-time migration marker; future ordinary jobs are never classified.
-    let tx = db.unchecked_transaction().map_err(err)?;
+    // The workspace transaction commits the marker and classification together.
+    // Future ordinary jobs must never be classified by their prompt text.
     tx.execute_batch("CREATE TABLE legacy_quote_jobs(
       job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
       prompt TEXT NOT NULL
@@ -32,21 +31,19 @@ pub fn migrate_legacy(db: &Connection) -> Result<()> {
     WHEN OLD.prompt IS NOT NEW.prompt
     BEGIN DELETE FROM legacy_quote_jobs WHERE job=NEW.id; END;")
         .map_err(err)?;
-    {
-        let mut statement = tx
-            .prepare("SELECT id,prompt FROM jobs WHERE id IS NOT NULL AND prompt IS NOT NULL")
-            .map_err(err)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(err)?;
-        for row in rows {
-            let (job, prompt) = row.map_err(err)?;
-            register_legacy(&tx, &job, &prompt)?;
-        }
+    let mut statement = tx
+        .prepare("SELECT id,prompt FROM jobs WHERE id IS NOT NULL AND prompt IS NOT NULL")
+        .map_err(err)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(err)?;
+    for row in rows {
+        let (job, prompt) = row.map_err(err)?;
+        register_legacy(tx, &job, &prompt)?;
     }
-    tx.commit().map_err(err)
+    Ok(())
 }
 
 // A legacy workspace import is an explicit compatibility boundary. Ordinary
@@ -219,6 +216,12 @@ mod tests {
     use super::*;
 
     const LEGACY: &str = "交易日行情播报 https://qt.gtimg.cn/q=sh600000,sz000001";
+
+    fn migrate_legacy(db: &Connection) -> Result<()> {
+        let tx = db.unchecked_transaction().map_err(err)?;
+        super::migrate_legacy(&tx)?;
+        tx.commit().map_err(err)
+    }
 
     fn quote_store() -> Connection {
         let db = Connection::open_in_memory().unwrap();

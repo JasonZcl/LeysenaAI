@@ -27,6 +27,11 @@ import {
   type Folder,
   type Picture,
 } from "./core";
+import {
+  storedFiles,
+  storedPictures,
+  type StoredAttachments,
+} from "./stored-attachments";
 import { ChangeNumbers, ChangeReview, ReviewPath } from "./change-review";
 import { reviewCounts, type GitSummary, type ReviewScope } from "./review-data";
 import { createSummaryQuery, type SummaryState } from "./summary-query";
@@ -594,22 +599,19 @@ function ChatSummary({
     setPreviewError(false);
     setOpening(`${source.mid}:${source.kind}:${source.ordinal}`);
     try {
-      const [row] = await api<{ images: string; files: string }[]>(
-        "attachments",
-        {
-          mid: source.mid,
-        },
-      );
+      const [row] = await api<StoredAttachments[]>("attachments", {
+        mid: source.mid,
+      });
       if (token !== previewRequest.current) return;
       if (!row) throw new Error("附件已不存在");
       if (source.kind === "image") {
-        const picture = (JSON.parse(row.images) as Picture[])[source.ordinal];
-        if (!picture?.data || !picture.mediaType) throw new Error("图片不存在");
+        const picture = storedPictures(row.images).slots[source.ordinal];
+        if (!picture) throw new Error("图片已损坏或不存在");
         close();
         onPreview({ pictures: [picture], files: [] });
       } else {
-        const file = (JSON.parse(row.files) as Attachment[])[source.ordinal];
-        if (typeof file?.text !== "string") throw new Error("附件不存在");
+        const file = storedFiles(row.files).slots[source.ordinal];
+        if (!file) throw new Error("附件已损坏或不存在");
         close();
         onPreview({ pictures: [], files: [file] });
       }

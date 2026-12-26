@@ -48,27 +48,28 @@ export function MessageSearch({
 }) {
   const [value, setValue] = useState("");
   const query = value.trim();
-  const { rows, more, load, loading, error } = useRows<Match>(
+  const { rows, more, load, loading, error, retry } = useRows<Match>(
     "chatMatches",
     { id, q: query },
     0,
   );
+  const group = "当前会话 · 从新到旧";
   const options: Option[] = rows.map((match) => ({
     id: "message:" + match.id,
     label: [match.prefix, match.hit, match.suffix].join(""),
-    group: "当前会话 · 从新到旧",
+    group,
     match,
     detail: when(match.created),
     icon: MessageSquare,
     run: () => locate(match.id),
   }));
-  if (more)
+  if (error || more)
     options.push({
-      id: "more",
-      label: "更多匹配消息",
-      icon: ChevronDown,
-      run: load,
-      group: options[0].group,
+      id: error ? "retry" : "more",
+      label: error ? "重新加载匹配消息" : "更多匹配消息",
+      icon: error ? Search : ChevronDown,
+      run: error ? retry : load,
+      group,
     });
   return (
     <CommandPicker
@@ -136,15 +137,15 @@ export function CommandMenu({
         });
     }
     addChats(rows);
-    if (more)
-      options.push({
-        group: "会话",
-        id: "more",
-        label: "更多会话",
-        icon: ChevronDown,
-        run: load,
-      });
   }
+  if (error || (query && more))
+    options.push({
+      group: query ? "会话" : "最近会话",
+      id: error ? "retry" : "more",
+      label: error ? "重新加载会话" : "更多会话",
+      icon: error ? Search : ChevronDown,
+      run: load,
+    });
 
   return (
     <CommandPicker {...{ value, setValue, options, close, loading, error }} />
@@ -188,9 +189,10 @@ function CommandPicker({
         ?.scrollIntoView({ block: "nearest" });
   }, [choice, index, query]);
   function run(option: Option) {
-    // Keep the last result in view when the next page replaces the button.
-    if (option.id === "more") select(options[options.length - 2].id);
-    else close();
+    // Keep the menu open for pagination and retries, even on an empty first page.
+    if (option.id === "more" || option.id === "retry") {
+      select(options.at(-2)?.id ?? "");
+    } else close();
     option.run();
   }
 
