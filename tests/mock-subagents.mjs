@@ -219,6 +219,17 @@ export function mockSubagents({ messages }, res) {
     if (!system.includes("delegate")) throw Error("delegation unavailable");
     if (messages.length === 2)
       return answer(res, { action: "delegate", title: "并行检查", tasks });
+    if (deny && messages.length === 6) {
+      if (
+        rejectedCalls !== 3 ||
+        !messages.at(-1).content.includes("未重复派发")
+      )
+        throw Error("failed batch was dispatched twice");
+      return answer(res, {
+        action: "finish",
+        message: "三项越权请求均已拦截",
+      });
+    }
     const output = result(messages);
     if (tasks === repeated) {
       const report = output.children?.[0];
@@ -263,14 +274,19 @@ export function mockSubagents({ messages }, res) {
       )
         throw Error("unexpected subagent report for " + entry.name);
     }
+    // Renaming and reordering an unsuccessful batch provides no new work.
+    if (deny)
+      return answer(res, {
+        action: "delegate",
+        title: "再检查一次",
+        tasks: [...tasks].reverse().map(({ task }, i) => ({
+          name: "复核" + i,
+          task,
+        })),
+      });
     return answer(res, {
       action: "finish",
-      message:
-        tasks === batch
-          ? "七项检查按分工顺序汇总"
-          : deny
-            ? "三项越权请求均已拦截"
-            : reports.join("，"),
+      message: tasks === batch ? "七项检查按分工顺序汇总" : reports.join("，"),
     });
   } catch (error) {
     answer(res, {

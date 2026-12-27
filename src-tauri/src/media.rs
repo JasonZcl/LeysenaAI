@@ -235,16 +235,25 @@ fn inspect(v: &V, links: &mut Vec<String>, files: &mut Vec<V>, used: &mut bool) 
         _ => (),
     }
 }
+pub struct Request<'a> {
+    pub history: &'a [V],
+    pub system: &'a str,
+    pub tool: &'a str,
+}
+
 pub async fn request(
     workspace: &std::path::Path,
     p: &Profile,
     c: &Client,
-    history: &[V],
-    sys: &str,
-    tool: &str,
+    request: Request<'_>,
     out: &mut Reply,
     mut update: impl FnMut(&str),
 ) -> Result<()> {
+    let Request {
+        history,
+        system: sys,
+        tool,
+    } = request;
     if tool == "image" {
         return image(workspace, p, c, history.last().ok_or("无提示词")?, out).await;
     }

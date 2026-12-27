@@ -2,6 +2,82 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { ChatStreams } from "../src/chat-stream.ts";
 
+test("a missed delta is filled once, including chunks received while catching up", async () => {
+  const snapshot = Promise.withResolvers();
+  const reads = [];
+  const streams = new ChatStreams((id, mid) => {
+    reads.push([id, mid]);
+    return snapshot.promise;
+  });
+  const shown = [];
+  streams.subscribe("chat", 42, () => shown.push(streams.read("chat", 42)));
+  streams.append("chat", 42, "第一段", 1);
+  streams.append("chat", 42, "重复", 1);
+  streams.append("chat", 42, "第三段", 3);
+  streams.append("chat", 42, "第四段", 4);
+  streams.reconcile("chat", 42, 4);
+  assert.deepEqual(reads, [["chat", 42]]);
+  assert.deepEqual(shown, ["第一段"]);
+  snapshot.resolve({ sequence: 3, body: "第一段🌍第三段" });
+  await snapshot.promise;
+  streams.append("chat", 42, "迟到的第二段", 2);
+  streams.reconcile("chat", 42, 4);
+  assert.deepEqual(shown, ["第一段", "第一段🌍第三段第四段"]);
+  assert.equal(reads.length, 1);
+});
+
+test("a heartbeat repairs the last missing event even when generation is paused", async () => {
+  let reads = 0;
+  const streams = new ChatStreams(async () => {
+    reads++;
+    return { sequence: 2, body: "完整文本" };
+  });
+  streams.append("chat", 7, "完整", 1);
+  streams.reconcile("chat", 7, 2);
+  assert.equal(reads, 0);
+  const off = streams.subscribe("chat", 7, () => {});
+  await Promise.resolve();
+  assert.equal(streams.read("chat", 7), "完整文本");
+  streams.reconcile("chat", 7, 2);
+  assert.equal(reads, 1);
+  off();
+});
+
+test("a failed snapshot is retried on reconciliation, never once per chunk", async () => {
+  let reads = 0;
+  const streams = new ChatStreams(async () => {
+    if (++reads === 1) throw Error("temporarily unavailable");
+    return { sequence: 101, body: "恢复后的内容" };
+  });
+  streams.subscribe("chat", 7, () => {});
+  streams.append("chat", 7, "第二段", 2);
+  await Promise.resolve();
+  for (let i = 3; i < 102; i++) streams.append("chat", 7, "…", i);
+  assert.equal(reads, 1);
+  streams.reconcile("chat", 7, 101);
+  await Promise.resolve();
+  assert.equal(streams.read("chat", 7), "恢复后的内容");
+  assert.equal(reads, 2);
+});
+
+test("finished replies and reordered events ignore stale native snapshots", async () => {
+  for (const finish of [true, false]) {
+    const snapshot = Promise.withResolvers();
+    const streams = new ChatStreams(() => snapshot.promise);
+    const off = streams.subscribe("chat", 7, () => {});
+    streams.append("chat", 7, "甲", 1);
+    streams.append("chat", 7, "丙", 3);
+    if (finish) streams.finish("chat", 7);
+    else streams.append("chat", 7, "乙", 2);
+    snapshot.resolve({ sequence: 2, body: "过期回复" });
+    await snapshot.promise;
+    assert.equal(streams.read("chat", 7), finish ? "甲" : "甲乙丙");
+    off();
+    streams.finish("chat", 7);
+    assert.equal(streams.read("chat", 7), "");
+  }
+});
+
 test("stream updates are isolated by both chat and message", () => {
   const streams = new ChatStreams();
   const updates = [];

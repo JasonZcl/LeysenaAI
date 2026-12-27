@@ -1734,3 +1734,16 @@ input[type="checkbox"] {
     background: transparent;
   }
 }
+
+.chatReadError {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  color: var(--muted);
+  background: var(--paper);
+  gap: 8px;
+  padding: 5px 12px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--line);
+}

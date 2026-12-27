@@ -1,5 +1,5 @@
 //! Exercise the real stdio client against the smoke-only Codex stand-in.
-use super::{chat_with_session, scope, Reply, Result, Session};
+use super::{chat, scope, Member, Reply, Result, Session};
 use serde_json::json;
 use std::{fs, path::PathBuf};
 
@@ -36,13 +36,15 @@ impl Profile {
         let prompt = format!("登录草稿 {task}");
         let mut reply = Reply::default();
         let mut deltas = String::new();
-        let result = chat_with_session(
+        let result = chat(
             slot,
-            Some(&self.home),
-            expected,
+            Member {
+                home: Some(&self.home),
+                expected,
+                model: "default-model",
+                options: &json!({}),
+            },
             false,
-            "default-model",
-            &json!({}),
             &[json!({"user":true, "body":prompt})],
             "",
             &mut reply,
@@ -57,7 +59,7 @@ impl Profile {
                 assert!(!error.contains(private), "raw Codex error leaked");
             }
         } else {
-            assert!(reply.body.ends_with(&prompt));
+            assert_eq!(reply.body, format!("用户：{prompt}"));
             assert_eq!(reply.body.matches("登录草稿").count(), 1);
         }
         result
@@ -69,6 +71,64 @@ impl Profile {
             .map(|method| log.lines().filter(|&line| line == method).count());
         assert_eq!(counts, [reads, threads, turns], "{log}");
     }
+}
+
+#[tokio::test]
+async fn turn_events_preserve_the_answer_once_without_replaying_a_turn() {
+    for mode in [
+        "events-early",
+        "events-completed-only",
+        "events-snapshot",
+        "events-commentary",
+        "events-other-turn",
+        "events-duplicate",
+        "events-retry",
+        "events-late-phase",
+    ] {
+        let profile = Profile::new(mode);
+        profile
+            .send(EMAIL, mode)
+            .await
+            .unwrap_or_else(|e| panic!("{mode}: {e}"));
+        profile.assert_calls(1, 1, 1);
+    }
+}
+
+#[tokio::test]
+async fn login_completion_can_arrive_before_the_confirmation() {
+    let profile = Profile::new("login-early");
+    fs::remove_file(profile.home.join("mock-session")).unwrap();
+    let (mut session, user) = Session::connect(Some(&profile.home), None).await.unwrap();
+    assert!(user.is_null());
+    let start = session
+        .request("account/login/start", json!({"type":"chatgpt"}))
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), session.read())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event["method"], "account/login/completed");
+    assert_eq!(event["params"]["loginId"], start["loginId"]);
+    assert_eq!(event["params"]["success"], true);
+    Session::member(Some(&profile.home), Some(session))
+        .await
+        .unwrap();
+    profile.assert_calls(2, 0, 0);
+}
+
+#[tokio::test]
+async fn final_turn_error_does_not_wait_for_a_missing_completion() {
+    let profile = Profile::new("events-final-error");
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        profile.send(EMAIL, "限额"),
+    )
+    .await
+    .expect("waited after a terminal error")
+    .unwrap_err();
+    assert!(error.contains("会员额度"));
+    profile.assert_calls(1, 1, 1);
 }
 
 #[tokio::test]

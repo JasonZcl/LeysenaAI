@@ -638,8 +638,9 @@ mod tests {
 
     #[test]
     fn numstat_records_preserve_paths_and_skip_incomplete_entries() {
-        let counts =
-            line_counts(b"2\t1\tsrc/a.ts\0-\t-\tfile.dat\00\t0\t\0old\0new name\01\t0\tpartial");
+        let counts = line_counts(
+            b"2\t1\tsrc/a.ts\0-\t-\tfile.dat\x000\t0\t\0old\0new name\x001\t0\tpartial",
+        );
         assert_eq!(counts["src/a.ts"], (Some(2), Some(1)));
         assert_eq!(counts["file.dat"], (None, None));
         assert_eq!(counts["new name"], (Some(0), Some(0)));

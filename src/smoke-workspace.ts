@@ -659,6 +659,21 @@ export async function checkProjectImages({
     "sent-image-preview-closed",
   );
   await wait(atBottom, "sent-image-preview-scroll-preserved");
+  // Removing an attachment tray and wrapping the composer can resize the
+  // viewport twice before WebKit delivers the first clamped scroll event.
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  const view = panel();
+  const height = view.clientHeight;
+  const before = view.scrollTop;
+  const original = view.style.height;
+  view.style.height = height + 80 + "px";
+  const clamped = view.scrollTop;
+  view.style.height = height - 30 + "px";
+  if (clamped >= before || view.scrollTop >= before)
+    throw Error("the viewport resize did not clamp the scroll position");
+  await wait(atBottom, "image-viewport-resize-follows-bottom");
+  view.style.height = original;
+  await wait(atBottom, "image-viewport-height-restored");
   // Synthetic wheel events don't move the native scroll position.
   panel().dispatchEvent(new WheelEvent("wheel", { deltaY: -120 }));
   panel().scrollTop -= 120;

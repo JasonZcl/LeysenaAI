@@ -1,14 +1,13 @@
 //! A batch belongs to one project turn. Its futures are polled together by
 //! that turn, never detached, and join before the parent can perform a write.
 use super::{
-    accumulate, agent_protocol, bound, boundary, connect, err, notify, text, AppHandle, Calls,
-    CancellationToken, Progress, Reply, Result, Step, Transport, Workspace, WorkspaceTools,
+    accumulate, agent_protocol, bound, boundary, connect, err, notify, text, Calls, Progress,
+    Reply, Result, Step, Task, WorkspaceTools,
 };
 use crate::{agent_children, store::pref};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value as V};
 use std::collections::BTreeSet;
-use tokio::sync::watch;
 
 const CONTEXT_BYTES: usize = 120_000;
 
@@ -92,13 +91,53 @@ impl Investigation {
     }
 }
 
-pub(super) struct Batch<'a> {
-    pub app: &'a AppHandle,
-    pub ws: &'a Workspace,
-    pub mid: i64,
-    pub transport: Transport<'a>,
-    pub stop: &'a CancellationToken,
-    pub pause: &'a watch::Receiver<bool>,
+// A new label or a different order doesn't change what each child receives.
+// Only compare validated tasks in this turn. New evidence or a different
+// assignment still lets the parent decide how to proceed.
+#[derive(Default)]
+pub(super) struct FailedBatch {
+    tasks: BTreeSet<String>,
+    warned: bool,
+}
+
+impl FailedBatch {
+    pub(super) fn repeated(&mut self, action: &V) -> Result<bool> {
+        let Some(tasks) = action["tasks"].as_array() else {
+            return Ok(false);
+        };
+        if self.tasks.is_empty()
+            || self.tasks.len() != tasks.len()
+            || !tasks.iter().all(|t| self.tasks.contains(text(t, "task")))
+        {
+            return Ok(false);
+        }
+        if self.warned {
+            return Err(
+                "模型连续重复同一批未成功的分工，已停止重复请求。可在项目操作记录中查看已有结果。"
+                    .into(),
+            );
+        }
+        self.warned = true;
+        Ok(true)
+    }
+
+    pub(super) fn observe(&mut self, action: &V, output: &V) {
+        let failed = output["ok"] == false || output.get("error").is_some();
+        match text(action, "tool") {
+            "delegate" if failed => {
+                self.tasks = action["tasks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|task| text(task, "task").to_owned())
+                    .collect();
+                self.warned = false;
+            }
+            "read_reports" => {}
+            _ if failed || output["denied"] == true || output["timed_out"] == true => {}
+            _ => *self = Self::default(),
+        }
+    }
 }
 
 struct Child {
@@ -196,8 +235,13 @@ fn read_only_step(raw: &str) -> Result<Step> {
     Ok(step)
 }
 
-impl Batch<'_> {
-    pub(super) async fn run(&self, action: &V, calls: &mut Calls, total: &mut Reply) -> Result<V> {
+impl Task<'_> {
+    pub(super) async fn delegate(
+        &self,
+        action: &V,
+        calls: &mut Calls,
+        total: &mut Reply,
+    ) -> Result<V> {
         let tasks = action["tasks"]
             .as_array()
             .filter(|tasks| !tasks.is_empty())
@@ -283,7 +327,7 @@ impl Batch<'_> {
             let Some((child, result)) = finished else {
                 break;
             };
-            // Transport records each request in the ledger exactly once. Only
+            // The parent and child record each request in the ledger exactly once. Only
             // aggregate here for the message counters and fallback channel.
             if child.calls.count > 0 {
                 accumulate(total, &child.usage, false);
@@ -337,9 +381,9 @@ impl Batch<'_> {
         };
         notify(self.app, self.mid);
         let progress = Progress::default();
-        let transport = Transport {
+        let task = Task {
             progress: &progress,
-            ..self.transport
+            ..*self
         };
         let system = agent_protocol::instructions("child", false);
         // No parent transcripts, private attachments, approvals or observations.
@@ -364,18 +408,13 @@ impl Batch<'_> {
             };
             // Keep the original evidence for the final report. Trimming it
             // would recreate the read-forget-read loop this boundary prevents.
-            let raw = transport
+            let raw = task
                 .ask(
-                    self.app,
-                    self.ws,
-                    self.mid,
                     &history,
                     &instructions,
                     &mut child.usage,
                     &mut child.calls,
                     false,
-                    self.stop,
-                    &mut pause,
                 )
                 .await?;
             boundary(self.stop, &mut pause).await?;
@@ -420,6 +459,30 @@ impl Batch<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_unsuccessful_tasks_do_not_start_new_children() {
+        let mut failed = FailedBatch::default();
+        let batch = json!({"tool":"delegate","tasks":[{"task":"A"},{"task":"B"}]});
+        let reordered =
+            json!({"tool":"delegate","tasks":[{"name":"x","task":"B"},{"name":"y","task":"A"}]});
+        let retry = json!({"tool":"delegate","tasks":[{"task":"A"}]});
+        assert!(!failed.repeated(&batch).unwrap());
+        failed.observe(&batch, &json!({"ok":false}));
+        failed.observe(&json!({"tool":"read_reports"}), &json!({"page":2}));
+        assert!(failed.repeated(&reordered).unwrap());
+        assert!(!failed.repeated(&retry).unwrap());
+        failed.observe(&json!({"tool":"read_file"}), &json!({"error":"missing"}));
+        assert!(failed.repeated(&batch).is_err());
+        failed.observe(&json!({"tool":"read_file"}), &json!({"content":"new"}));
+        assert!(!failed.repeated(&batch).unwrap());
+        failed.observe(&batch, &json!({"ok":true}));
+        assert!(!failed.repeated(&batch).unwrap());
+        failed.observe(&batch, &json!({"error":"network"}));
+        assert!(failed.repeated(&batch).unwrap());
+        failed.observe(&retry, &json!({"ok":false}));
+        assert!(!failed.repeated(&batch).unwrap());
+    }
 
     #[test]
     fn repeated_reads_across_alternating_actions_require_a_report() {

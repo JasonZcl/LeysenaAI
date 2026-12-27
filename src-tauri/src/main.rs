@@ -93,10 +93,15 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
         if op == "testBrowserBounds" {
             return browser_pane::test_bounds(&webview);
         }
+        if op == "testDelay" {
+            let ms = a["ms"].as_u64().unwrap_or(0).min(10_000);
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            return Ok(V::Null);
+        }
         if op == "testReadCounts" {
             return Ok(json!(*READ_COUNTS.lock().map_err(err)?));
         }
-        if matches!(op, "modelChoices" | "connectionUsage") {
+        if matches!(op, "modelChoices" | "connectionUsage" | "streamSnapshot") {
             let key = format!("{}:{}", op, text(&a, "id"));
             *READ_COUNTS.lock().map_err(err)?.entry(key).or_default() += 1;
         }
@@ -176,8 +181,36 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
     }
     tauri::async_runtime::spawn_blocking(move || {
         let ws = app.state::<Workspace>();
+        if a["op"] == "activeTurns" {
+            let active = ws.active.lock().map_err(err)?;
+            return Ok(V::Array(active.iter().map(|(id, run)| json!({
+                "id": id, "mid": run.mid, "paused": *run.pause.borrow(),
+                "stopping": run.stop.is_cancelled(), "sequence": run.live.sequence()
+            })).collect()));
+        }
+        if a["op"] == "streamSnapshot" {
+            // Do not serialize a long reply while holding the workspace lock.
+            let stream = ws.active.lock().map_err(err)?
+                .get(text(&a, "id"))
+                .filter(|run| a["mid"].as_i64() == Some(run.mid))
+                .map(|run| run.live.clone());
+            return Ok(stream.map_or(V::Null, |live| live.snapshot()));
+        }
         let mut db = connect(&ws.path)?;
         match text(&a, "op") {
+            #[cfg(feature="smoke")]
+            "testRejectLedger" => {
+                db.execute_batch(
+                    "CREATE TRIGGER reject_test_ledger BEFORE INSERT ON ledger
+                     BEGIN SELECT RAISE(ABORT,'模拟用量记录失败'); END;"
+                ).map_err(err)?;
+                Ok(V::Null)
+            }
+            #[cfg(feature="smoke")]
+            "testCheckpointBytes" => db.query_row(
+                "SELECT coalesce(sum(length(cast(chunk AS blob))),0) FROM reply_checkpoints WHERE mid=?",
+                [a["mid"].as_i64()], |row| row.get::<_, i64>(0)
+            ).map(V::from).map_err(err),
             #[cfg(feature="smoke")]
             "seedCode"=>{
               let dir=ws.path.with_file_name("code");
@@ -188,6 +221,38 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
               let root=dir.canonicalize().map_err(err)?.to_string_lossy().into_owned();
               db.execute("UPDATE projects SET root=? WHERE id='test-project'",[&root]).map_err(err)?;
               Ok(root.into())
+            }
+            #[cfg(feature="smoke")]
+            "messages" if text(&a, "id") == "long" && std::env::var("LEYSENA_SMOKE_PREVIEW").as_deref()==Ok("chat-sync") => {
+                // Fail the first local read. The second returns the last page
+                // as it looked just before a missed completion notification.
+                let read = {
+                    let mut counts = READ_COUNTS.lock().map_err(err)?;
+                    let n = counts.entry("messages:long".into()).or_default();
+                    *n += 1;
+                    *n
+                };
+                if read == 1 { return Err("模拟读取失败".into()); }
+                // A focus event can overlap the refresh caused by a missing
+                // completion. Make the overlap deterministic in this test.
+                if read == 3 { std::thread::sleep(std::time::Duration::from_millis(220)); }
+                let mut page = store::query(&mut db, &a)?;
+                if read == 2 {
+                    let last = page.as_array_mut().and_then(|rows|rows.last_mut()).ok_or("缺少测试会话")?;
+                    last["state"] = json!("running");
+                    last["body"] = json!("");
+                }
+                Ok(page)
+            }
+            #[cfg(feature="smoke")]
+            "seedSidebar"=>{
+              db.execute_batch(
+                  "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<120)
+                   INSERT INTO chats(id,title,updated,folder,profile)
+                   SELECT printf('sidebar-%03d',i),printf('分页会话 %03d',i),i,'','' FROM seq;"
+              ).map_err(err)?;
+              let _=app.emit_to("main","changed",json!({"id":"sidebar-120","mid":0}));
+              Ok(V::Null)
             }
             #[cfg(feature="smoke")]
             "seedLong"=>{
@@ -345,6 +410,18 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
     .map_err(err)?
 }
 fn main() {
+    let context = tauri::generate_context!();
+    #[cfg(all(target_os = "macos", feature = "smoke"))]
+    let context = {
+        // A hidden test window must still be able to run assertions and
+        // report failures. Keep normal WebKit power savings in the app.
+        let mut context = context;
+        for window in &mut context.config_mut().app.windows {
+            window.background_throttling =
+                Some(tauri::utils::config::BackgroundThrottlingPolicy::Disabled);
+        }
+        context
+    };
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .on_window_event(|window, event| {
@@ -452,6 +529,6 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![action])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("LeysenaAI 启动失败");
 }

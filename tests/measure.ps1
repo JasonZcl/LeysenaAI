@@ -16,12 +16,21 @@ try {
  $proc=Start-Process -FilePath $Binary -PassThru -WindowStyle Hidden
  $report=Join-Path $env:TEMP "leysena-smoke-$($proc.Id)\report.json"
  $last=''
- while (!$proc.HasExited -and $clock.Elapsed.TotalSeconds -lt 85){
+ $timeoutSeconds=if ($env:LEYSENA_SMOKE_PREVIEW) {90} else {600}
+ $progress=0
+ $lastProgress=0
+ while (!$proc.HasExited -and $clock.Elapsed.TotalSeconds -lt $timeoutSeconds -and
+        ($clock.Elapsed.TotalSeconds - $lastProgress) -lt 90){
   if (Test-Path -LiteralPath $report) {
-   try {$r=Get-Content -Raw -LiteralPath $report -Encoding utf8 | ConvertFrom-Json} catch {continue}
+   try {$r=Get-Content -Raw -LiteralPath $report -Encoding utf8 | ConvertFrom-Json} catch {Start-Sleep -Milliseconds 80; continue}
+   if ($r.milestones.Count -gt $progress) {
+    $progress=$r.milestones.Count
+    $lastProgress=$clock.Elapsed.TotalSeconds
+   }
    if ($r.point -ne $last){
     $last=$r.point
     Write-Output ("{0}ms {1}" -f $clock.ElapsedMilliseconds,($r | ConvertTo-Json -Compress))
+    if ($last -like 'passed *') {continue}
     Start-Sleep -Milliseconds 800
     $tree=Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe' OR ProcessId = $($proc.Id)" -Property ProcessId,ParentProcessId,Name,WorkingSetSize,PrivatePageCount
     $ids=@($proc.Id)

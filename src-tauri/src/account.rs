@@ -3,6 +3,7 @@
 mod failure;
 #[cfg(all(test, feature = "smoke"))]
 mod recovery_tests;
+mod turn;
 
 use crate::{
     model::Reply,
@@ -11,7 +12,7 @@ use crate::{
 use failure::Failure;
 use serde_json::{json, Value as V};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Mutex,
@@ -48,6 +49,7 @@ pub(super) struct Session {
     input: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     seq: i32,
+    early: VecDeque<V>,
 }
 pub(super) fn member_root(db: &Path) -> Result<PathBuf> {
     let root = db.with_file_name("MemberProfiles");
@@ -204,6 +206,7 @@ impl Session {
             _process: child,
             _cwd: dir,
             seq: 0,
+            early: VecDeque::new(),
         };
         s.request("initialize",json!({"clientInfo":{"name":"leysena_desktop","title":"LeysenaAI","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
         s.write(json!({"method":"initialized","params":{}})).await?;
@@ -225,6 +228,9 @@ impl Session {
         serde_json::from_str(&line).map_err(|_| Failure::InvalidResponse)
     }
     pub(super) async fn read(&mut self) -> Result<V> {
+        if let Some(event) = self.early.pop_front() {
+            return Ok(event);
+        }
         self.next_message()
             .await
             .map_err(|e| e.message("notification"))
@@ -236,6 +242,8 @@ impl Session {
     }
     async fn rpc(&mut self, method: &str, params: V) -> std::result::Result<V, Failure> {
         self.seq += 1;
+        let mut early_bytes: usize = 0;
+        self.early.clear();
         self.write(json!({"id":self.seq,"method":method,"params":params}))
             .await
             .map_err(|_| Failure::Disconnected)?;
@@ -249,6 +257,28 @@ impl Session {
                     .get_mut("result")
                     .map(V::take)
                     .ok_or(Failure::InvalidResponse);
+            }
+            // Notifications and acknowledgements share stdout. A quick turn
+            // can finish while we are still waiting for its JSON-RPC ID.
+            let event = text(&r, "method");
+            if (method == "turn/start"
+                && (!r["id"].is_null() && !event.is_empty()
+                    || matches!(
+                        event,
+                        "error"
+                            | "item/started"
+                            | "item/agentMessage/delta"
+                            | "item/completed"
+                            | "turn/completed"
+                            | "thread/tokenUsage/updated"
+                    )))
+                || (method == "account/login/start" && event == "account/login/completed")
+            {
+                early_bytes = early_bytes.saturating_add(r.to_string().len());
+                if self.early.len() >= 4096 || early_bytes > 8 * 1024 * 1024 {
+                    return Err(Failure::InvalidResponse);
+                }
+                self.early.push_back(r);
             }
         }
     }
@@ -527,21 +557,30 @@ pub async fn account(a: &V, path: &Path) -> Result<V> {
     .await
     .map_err(|_| "获取会员额度超时".to_string())?
 }
-pub async fn chat(
-    home: Option<&Path>,
-    expected: &str,
-    search: bool,
-    model: &str,
-    options: &V,
-    history: &[V],
-    system: &str,
-    out: &mut Reply,
-    update: impl FnMut(&str),
-) -> Result<()> {
-    chat_with_session(
-        None, home, expected, search, model, options, history, system, out, update,
-    )
-    .await
+
+// Keep the model and options tied to the identity checked on each request.
+// This view never carries the profile's API key into a Codex session.
+#[derive(Clone, Copy)]
+pub(super) struct Member<'a> {
+    home: Option<&'a Path>,
+    expected: &'a str,
+    model: &'a str,
+    options: &'a V,
+}
+
+impl<'a> Member<'a> {
+    pub(super) fn new(
+        home: Option<&'a Path>,
+        expected: &'a str,
+        profile: &'a crate::model::Profile,
+    ) -> Self {
+        Self {
+            home,
+            expected,
+            model: &profile.model,
+            options: &profile.options,
+        }
+    }
 }
 
 // A local app-server should acknowledge each startup RPC promptly. The
@@ -554,18 +593,21 @@ const START_ACK: Duration = Duration::from_secs(if cfg!(all(test, feature = "smo
 
 // A project can keep its isolated transport warm. No prompts, model choices or
 // authorization checks are shared between steps or between sibling tasks.
-pub(super) async fn chat_with_session(
+pub(super) async fn chat(
     mut slot: Option<&mut Option<Session>>,
-    home: Option<&Path>,
-    expected: &str,
+    member: Member<'_>,
     search: bool,
-    model: &str,
-    options: &V,
     history: &[V],
     system: &str,
     out: &mut Reply,
     mut update: impl FnMut(&str),
 ) -> Result<()> {
+    let Member {
+        home,
+        expected,
+        model,
+        options,
+    } = member;
     let previous = slot.as_deref_mut().and_then(Option::take);
     let (mut session, thread) = timeout(Duration::from_secs(300), async {
         let (mut session, account) = Session::member(home, previous).await?;
@@ -617,41 +659,15 @@ pub(super) async fn chat_with_session(
         }
         // The server may already have accepted this turn. Drop this session
         // on timeout and never resubmit a potentially billable operation.
-        timeout(START_ACK, session.request("turn/start",turn))
+        let started = timeout(START_ACK, session.request("turn/start",turn))
             .await
             .map_err(|_| "等待会员服务确认请求超时，无法确定是否已受理，未自动重发。")??;
+        let turn_id = text(&started["turn"],"id");
+        let mut response = turn::Turn::default();
         loop {
             let event = session.read().await?;
-            let params = &event["params"];
-            if !event["id"].is_null() && !event["method"].is_null() {
-                return Err("会员对话不支持额外工具审批".into());
-            }
-            if params["threadId"] != thread {
-                continue;
-            }
-            match text(&event,"method") {
-                "item/agentMessage/delta" => {
-                    let delta = text(params,"delta");
-                    out.body.push_str(delta);
-                    update(delta);
-                }
-                "thread/tokenUsage/updated" => {
-                    let tokens = &params["tokenUsage"]["last"];
-                    out.input = tokens["inputTokens"].as_i64();
-                    out.output = tokens["outputTokens"].as_i64();
-                    out.cached = tokens["cachedInputTokens"].as_i64();
-                }
-                "turn/completed" => {
-                    let turn = &params["turn"];
-                    if turn["status"] == "completed" && !out.body.is_empty() {
-                        return Ok((session, thread.to_owned()));
-                    }
-                    if !turn["error"].is_null() {
-                        return Err(Failure::from_error(&turn["error"]).message("turn/completed"));
-                    }
-                    return Err("会员对话未完成，请重试".into());
-                }
-                _ => ()
+            if response.event(&event, thread, turn_id, out, &mut update)? {
+                return Ok((session, thread.to_owned()));
             }
         }
     }).await.map_err(|_| "会员服务超时，请检查网络或代理后重试")??;

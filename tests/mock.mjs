@@ -14,7 +14,22 @@ import {
   packageTask,
   repackageTask,
 } from "./mock-project-decision.mjs";
+// Both delivery tests require a real request to be in flight. Finish the
+// first only after the duplicate-run check; the second is cancelled by ID.
+let deliveryReply;
 const server = http.createServer((req, res) => {
+  if (req.method === "HEAD" && req.url.startsWith("/delivery/")) {
+    const pending = deliveryReply;
+    if (pending && req.url === "/delivery/finish") {
+      deliveryReply = undefined;
+      pending.end(
+        'data: {"choices":[{"delta":{"content":"回复"}}]}\n\n' +
+          'data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":9}}\n\ndata: [DONE]\n\n',
+      );
+    }
+    res.writeHead(pending ? 200 : 409);
+    return res.end();
+  }
   if (req.method === "HEAD" && req.url.startsWith("/subagents/"))
     return subagentProbe(req.url.slice("/subagents/".length), res);
   if (req.url.startsWith("/web-export/")) return exportPage(req, res);
@@ -720,6 +735,17 @@ const server = http.createServer((req, res) => {
             : "模拟",
       ),
     );
+    // The pause scenario ends by cancelling this request. A fixed delay
+    // could let it finish during the switch back from another conversation,
+    // before the test could observe the resumed controls.
+    if (current === "暂停测试") return;
+    if (current.includes("基于资料起草周报")) {
+      deliveryReply = res;
+      res.once("close", () => {
+        if (deliveryReply === res) deliveryReply = undefined;
+      });
+      return;
+    }
     setTimeout(
       () =>
         res.end(
@@ -741,9 +767,12 @@ const server = http.createServer((req, res) => {
           ) +
             'data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":2}}}\n\ndata: [DONE]\n\n',
         ),
-      current === "暂停测试" ? 3000 : 180,
+      180,
     );
   });
 });
 server.listen(42971, "127.0.0.1", () => console.log("ready"));
-setTimeout(() => server.close(), 90000).unref();
+// Expire abandoned mocks, but never close the listener in the middle of
+// an active desktop regression just because the first request was long ago.
+const idle = setTimeout(() => server.close(), 90_000).unref();
+server.on("request", () => idle.refresh());

@@ -58,6 +58,7 @@ export function useChatScroll(anchor: Reading | undefined, newer: boolean) {
   const detach = useRef<(() => void) | undefined>(undefined);
   const frame = useRef<number | undefined>(undefined);
   const lastAlignment = useRef(-Infinity);
+  const gestureTop = useRef<number | undefined>(undefined);
 
   const follow = useCallback((enabled: boolean) => {
     if (following.current === enabled) return;
@@ -69,16 +70,28 @@ export function useChatScroll(anchor: Reading | undefined, newer: boolean) {
     if (!following.current || frame.current !== undefined) return;
     frame.current = requestAnimationFrame(() => {
       frame.current = undefined;
+      const before = gestureTop.current;
+      gestureTop.current = undefined;
       const element = scroller.current;
       if (element && following.current) {
-        lastAlignment.current = performance.now();
-        element.scrollTop = element.scrollHeight;
+        const end = element.scrollHeight - element.clientHeight;
+        // A pending frame can run before the native scroll event. Only
+        // detach if the list actually moved, not for a nested code block.
+        if (before !== undefined && element.scrollTop < before) {
+          if (end - element.scrollTop > 3) follow(false);
+          return;
+        }
+        if (end - element.scrollTop > 1) {
+          lastAlignment.current = performance.now();
+          element.scrollTop = end;
+        }
       }
     });
-  }, []);
+  }, [follow]);
 
   const jumpToLatest = useCallback(() => {
     restoring.current = false;
+    gestureTop.current = undefined;
     follow(true);
     align();
   }, [align, follow]);
@@ -90,19 +103,31 @@ export function useChatScroll(anchor: Reading | undefined, newer: boolean) {
       if (!(node instanceof HTMLElement)) return;
       scroller.current = node;
       let previousTop = node.scrollTop;
+      let previousEnd = node.scrollHeight - node.clientHeight;
       let adjustment: number | undefined;
       restoring.current = !!anchor;
       if (anchor) {
         follow(false);
-        // Row heights settle asynchronously, especially when Markdown loads.
-        // Correct the offset briefly, relinquishing control on the first gesture.
-        let frames = 0;
+        // Wait for a measurable row, then allow a short settling period for
+        // Markdown. Frame counts can keep pulling the reader back for seconds
+        // on a throttled WebView or a slow display.
+        let deadline = performance.now() + 3000;
         const restore = () => {
           if (!restoring.current) return;
+          const now = performance.now();
+          if (now >= deadline) {
+            restoring.current = false;
+            previousTop = node.scrollTop;
+            previousEnd = node.scrollHeight - node.clientHeight;
+            if (!hasNewer.current && previousEnd - previousTop <= 3)
+              follow(true);
+            return;
+          }
           const row = node.querySelector<HTMLElement>(
             '[data-message-id="' + anchor.mid + '"]',
           );
-          if (row) {
+          if (row && row.offsetHeight > 0) {
+            deadline = Math.min(deadline, now + 300);
             const offset = Math.min(anchor.offset, row.offsetHeight - 1);
             const drift =
               row.getBoundingClientRect().top -
@@ -110,48 +135,49 @@ export function useChatScroll(anchor: Reading | undefined, newer: boolean) {
               offset;
             if (Math.abs(drift) > 1) node.scrollTop += drift;
           }
-          if (++frames < 20) adjustment = requestAnimationFrame(restore);
-          else {
-            restoring.current = false;
-            previousTop = node.scrollTop;
-            if (
-              !hasNewer.current &&
-              node.scrollHeight - node.clientHeight - previousTop <= 3
-            )
-              follow(true);
-          }
+          adjustment = requestAnimationFrame(restore);
         };
         adjustment = requestAnimationFrame(restore);
       }
       let input = -Infinity;
       const markInput = (event: Event) => {
         restoring.current = false;
-        if (event instanceof WheelEvent && event.deltaY >= 0) return;
+        if (event instanceof WheelEvent && (event.deltaY >= 0 || event.ctrlKey))
+          return;
         if (
           event instanceof KeyboardEvent &&
           !["PageUp", "ArrowUp", "Home"].includes(event.key)
         )
           return;
         previousTop = node.scrollTop;
+        previousEnd = node.scrollHeight - node.clientHeight;
         input = performance.now();
+        if (following.current && event.type !== "pointerdown") {
+          gestureTop.current ??= previousTop;
+          align();
+        }
       };
       const onScroll = () => {
         if (restoring.current) return;
         const top = node.scrollTop;
-        const gap = node.scrollHeight - node.clientHeight - top;
+        const end = node.scrollHeight - node.clientHeight;
+        const gap = end - top;
         if (gap <= 3) follow(!hasNewer.current);
         else if (top < previousTop) {
-          // WebKit queues scroll events while Virtuoso remeasures a reply.
-          // These can arrive after the list shrinks and grows back to its
-          // original height. Prefer explicit input during this short interval.
+          // A viewport resize may clamp scrollTop before ResizeObserver runs.
+          // Two changes in a frame can leave a gap by the time WebKit fires
+          // scroll. Explicit gestures still take precedence over layout.
           const now = performance.now();
           const settling =
-            frame.current !== undefined || now - lastAlignment.current < 80;
+            end !== previousEnd ||
+            frame.current !== undefined ||
+            now - lastAlignment.current < 80;
           if (settling && now - input >= 120) align();
           else follow(false);
         }
         input = -Infinity;
         previousTop = top;
+        previousEnd = end;
       };
       const gestures = ["wheel", "pointerdown", "touchmove", "keydown"];
       for (const name of gestures)
@@ -166,6 +192,7 @@ export function useChatScroll(anchor: Reading | undefined, newer: boolean) {
         if (adjustment !== undefined) cancelAnimationFrame(adjustment);
         resize.disconnect();
         scroller.current = null;
+        gestureTop.current = undefined;
         if (frame.current !== undefined) cancelAnimationFrame(frame.current);
         frame.current = undefined;
       };

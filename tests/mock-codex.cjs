@@ -70,6 +70,14 @@ require("node:readline")
         });
       case "account/login/start":
         if (params.type !== "chatgpt") process.exit(3);
+        if (scenario === "login-early") {
+          fs.writeFileSync(marker, "mock");
+          notify("account/login/completed", {
+            loginId: "test-flow",
+            success: true,
+          });
+          return result({ type: "chatgpt", loginId: "test-flow" });
+        }
         result({
           type: "chatgpt",
           authUrl: "https://auth.openai.com/leysena-smoke",
@@ -193,6 +201,88 @@ require("node:readline")
             params.serviceTier !== "default")
         )
           process.exit(10);
+        if (scenario.startsWith("events-")) {
+          const turnId = "turn-1";
+          const ack = () => result({ turn: { id: turnId } });
+          const status = (id = turnId, items = []) =>
+            notify("turn/completed", {
+              threadId,
+              turn: { id, status: "completed", items },
+            });
+          const message = (id, phase, text) => ({
+            type: "agentMessage",
+            id,
+            phase,
+            text,
+          });
+          const item = (method, item) =>
+            notify("item/" + method, { threadId, turnId, item });
+          const delta = (itemId, delta, turn = turnId) =>
+            notify("item/agentMessage/delta", {
+              threadId,
+              turnId: turn,
+              itemId,
+              delta,
+            });
+          const text = params.input[0].text;
+          const final = message("answer", "final_answer", text);
+          const failTurn = (willRetry, turn = turnId) =>
+            notify("error", {
+              threadId,
+              turnId: turn,
+              willRetry,
+              error: {
+                message: "mock-secret https://example.invalid/access_token",
+                codexErrorInfo: "usageLimitExceeded",
+              },
+            });
+          if (scenario === "events-final-error") {
+            failTurn(false);
+            return ack();
+          }
+          if (scenario === "events-early") {
+            delta("answer", text);
+            status();
+            ack();
+            // Terminate a broken client quickly if it discards the early events.
+            return status("another-turn");
+          }
+          ack();
+          if (scenario === "events-completed-only") {
+            item("completed", final);
+            return status();
+          }
+          if (scenario === "events-snapshot") return status(turnId, [final]);
+          if (scenario === "events-late-phase") {
+            item("started", message("progress", null, ""));
+            delta("progress", "不完整的中间消息");
+            item(
+              "completed",
+              message("progress", "partial_answer", "不完整的中间消息"),
+            );
+            return status(turnId, [final]);
+          }
+          if (scenario === "events-retry") {
+            failTurn(false, "another-turn");
+            failTurn(true);
+          }
+          if (scenario === "events-commentary") {
+            item("started", message("progress", "commentary", ""));
+            delta("progress", "临时进度");
+            item("completed", message("progress", "commentary", "临时进度"));
+            item("started", message("answer", "final_answer", ""));
+            delta("answer", text.slice(0, 2));
+            item("completed", final);
+            return status(turnId, [final]);
+          }
+          if (scenario === "events-other-turn") {
+            delta("other", "不相关的回复", "another-turn");
+            status("another-turn");
+          }
+          delta("answer", text);
+          item("completed", final);
+          return status(turnId, [final]);
+        }
         result({ turn: { id: "turn-1" } });
         notify("item/agentMessage/delta", {
           threadId,

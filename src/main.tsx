@@ -9,6 +9,7 @@ import {
 import { ProjectRun } from "./project-run";
 import { displayProjectPath } from "./project-progress";
 import { ChatStreams } from "./chat-stream";
+import { useChatFeed, useActiveTurnSync } from "./use-chat-feed";
 import {
   isSubmittedDraft,
   leaveComposer,
@@ -131,7 +132,6 @@ import {
   AppSettings,
   ChatEdit,
   ChatTimeline,
-  prepareTimeline,
   FolderEdit,
   Jobs,
   Library,
@@ -250,7 +250,14 @@ function App() {
   );
   const [chat, current] = useState<Chat | null>(null),
     [folder, group] = useState("");
-  const [messages, loadMessages] = useState<Msg[]>([]);
+  const {
+    messages,
+    loadMessages,
+    openMessages,
+    reload,
+    status: feed,
+  } = useChatFeed();
+  const feedUnavailable = !!feed.error || (!!feed.loading && !messages.length);
   const hasOld = !!messages[0]?.hasOlder;
   const [model, choose] = useState<string>(() => preference("model") || "");
   const [appearance, setAppearance] = useState<Appearance>(readAppearance);
@@ -286,9 +293,10 @@ function App() {
   const approval = useApprovalMode(info);
   const timeline = useRef<TimelineHandle>(null);
   const positions = useRef(new Map<string, Reading>());
-  const [streams] = useState(() => new ChatStreams());
-  const rev = useRef(0),
-    visit = useRef(0),
+  const [streams] = useState(
+    () => new ChatStreams((id, mid) => api("streamSnapshot", { id, mid })),
+  );
+  const visit = useRef(0),
     openRev = useRef(0),
     idRef = useRef(""),
     drafts = useRef(new Map<string, SavedDraft>());
@@ -302,6 +310,11 @@ function App() {
     latestComposer.current = { key: draftKey, draft, model };
     promptHistory.sync(draft);
   }, [draftKey, draft, model, promptHistory]);
+  // Field sizing and attachments can change the viewport before the resize
+  // notification. Align only a pinned timeline, coalesced to one frame.
+  React.useLayoutEffect(() => {
+    timeline.current?.align();
+  }, [draft.body, draft.images.length, draft.files.length]);
   const baseProfile = meta.profiles.find((p) => p.id === model);
   const selectionKey = JSON.stringify([id || "new:" + folder, model]);
   const fixedSelection = chat?.profile === model && !!chat.fixedModel;
@@ -361,7 +374,11 @@ function App() {
     focus.current?.focus();
   }
   const generating = messages.find((m) => m.state === "running");
-  const busy = !!generating;
+  // A failed first read must not hide the controls for a live native task.
+  const activeMid = feedUnavailable
+    ? (meta.activity?.find((run) => run.id === id)?.mid ?? generating?.id)
+    : generating?.id;
+  const busy = !!activeMid;
   const paused = meta.paused.includes(id);
   const activeFolder = meta.folders.find((f) => f.id === target);
   const autoProject = automaticProject(draft, activeFolder);
@@ -384,7 +401,7 @@ function App() {
     id,
     project: activeFolder,
     lastMid: lastMessage?.id,
-    runningMid: generating?.id,
+    runningMid: activeMid,
     paused,
     onAddSource: () =>
       focus.current
@@ -607,17 +624,28 @@ function App() {
       ok = false;
     };
   }, [tick, id]);
-  const reload = useCallback(async (key: string) => {
-    prepareTimeline();
-    const seq = ++rev.current;
-    const r = await api<Msg[]>("messages", { id: key });
-    if (seq !== rev.current || key !== idRef.current) return;
-    loadMessages(r);
-  }, []);
+  const archive = useCallback(
+    () => import("./export").then((m) => m.originals(refresh, info)),
+    [refresh, info],
+  );
+  const finishTurn = useCallback(
+    (key: string, mid: number) => {
+      connectionEvent("connection-usage-changed");
+      streams.finish(key, mid);
+      if (mid) {
+        void archive();
+        void finishReview(mid, refresh);
+      }
+    },
+    [archive, refresh, streams],
+  );
+  useActiveTurnSync(meta, id, generating?.id, streams, async (missed) => {
+    for (const turn of missed.finished) finishTurn(turn.id, turn.mid);
+    refresh();
+    if (missed.reload) await reload(id);
+  });
   useEffect(() => {
     let live = true;
-    const archive = () =>
-      import("./export").then((m) => m.originals(refresh, info));
     void archive();
     const events = [
       listen("agent-approval-changed", () => {
@@ -625,20 +653,18 @@ function App() {
       }),
       listen<Change>("changed", ({ payload: p }) => {
         if (!live) return;
-        if (p.finished) {
-          connectionEvent("connection-usage-changed");
-          streams.finish(p.id, p.mid);
-          if (p.mid) {
-            void archive();
-            void finishReview(p.mid, refresh);
-          }
-        }
+        if (p.finished) finishTurn(p.id, p.mid);
         if (idRef.current === p.id) void reload(p.id);
         refresh();
       }),
-      listen<Change & { chunk: string }>("delta", ({ payload: p }) => {
-        if (live) streams.append(p.id, p.mid, p.chunk);
-      }),
+      listen<Change & { chunk: string; sequence: number }>(
+        "delta",
+        ({ payload: p }) => {
+          if (!live) return;
+          streams.append(p.id, p.mid, p.chunk, p.sequence);
+          if (idRef.current === p.id) timeline.current?.align();
+        },
+      ),
       listen<string>("workspace-error", ({ payload }) => {
         if (live) info(payload);
       }),
@@ -659,7 +685,7 @@ function App() {
       events.forEach((v) => void v.then((f) => f()));
       window.removeEventListener("unhandledrejection", fail);
     };
-  }, [info, reload, refresh, streams]);
+  }, [info, reload, refresh, streams, archive, finishTurn]);
   function switchTo(c: Chat | null, f = "", keep = false) {
     browser.shrink();
     leaveComposer(drafts.current, latestComposer.current, promptHistory, keep);
@@ -670,12 +696,11 @@ function App() {
     setSlashIndex(null);
     openRev.current++;
     idRef.current = k;
-    rev.current++;
     current(c);
     group(c?.folder || f);
     if (c?.folder || f)
       expandFolder((old) => [...new Set([...old, c?.folder || f])]);
-    loadMessages([]);
+    openMessages(k);
     go(0);
     show(null);
     const saved = drafts.current.get(k || "new:" + f);
@@ -685,7 +710,6 @@ function App() {
       choose(connection);
     else if (saved?.model)
       info("草稿原来的连接已移除，请在发送前重新选择连接。");
-    if (k) void reload(k);
     requestAnimationFrame(() => {
       if (visit.current === version) focus.current?.focus();
     });
@@ -779,7 +803,14 @@ function App() {
     };
   }, []);
   async function retryLast(mid: number) {
-    if (busy || sending || !profile || chat?.profile !== model) return;
+    if (
+      busy ||
+      sending ||
+      feedUnavailable ||
+      !profile ||
+      chat?.profile !== model
+    )
+      return;
     const version = visit.current;
     const accepted = await confirm(
       "将原消息和附件重新发给 " +
@@ -811,6 +842,7 @@ function App() {
 
   async function send() {
     if (
+      feedUnavailable ||
       pendingFiles.current ||
       reading ||
       sending ||
@@ -1353,7 +1385,8 @@ function App() {
                     )}
                 </>
               )}
-              {!!m.canRetry &&
+              {!feedUnavailable &&
+                !!m.canRetry &&
                 m.id === lastMessage?.id &&
                 previous?.user === 1 &&
                 profile &&
@@ -1762,7 +1795,7 @@ function App() {
                     : "暂停接收"
               }
               onClick={() =>
-                api(paused ? "resume" : "pause", { id, mid: generating?.id })
+                api(paused ? "resume" : "pause", { id, mid: activeMid })
               }
             >
               {paused ? <Play /> : <Pause />}
@@ -1777,12 +1810,12 @@ function App() {
               sending ||
               bindingProject ||
               restoringSuggestion !== undefined ||
-              (!busy && (savingApproval || reading > 0)) ||
+              (!busy && (feedUnavailable || savingApproval || reading > 0)) ||
               pendingSelectionKeys.includes(selectionKey)
             }
             className="send"
             onClick={() =>
-              busy ? api("stop", { id, mid: generating?.id }) : send()
+              busy ? api("stop", { id, mid: activeMid }) : send()
             }
           >
             {busy ? <Square fill="currentColor" /> : <ArrowUp />}
@@ -2098,6 +2131,23 @@ function App() {
         </div>
         {page === 0 ? (
           <>
+            {id && feed.error && (
+              <div className="chatReadError" role="alert">
+                <span title={feed.error}>
+                  {messages.length
+                    ? "会话更新失败，已保留原消息"
+                    : "会话加载失败"}
+                </span>
+                <button
+                  type="button"
+                  className="textlink"
+                  disabled={feed.loading}
+                  onClick={() => void reload(id)}
+                >
+                  <RefreshCw /> {feed.loading ? "正在重试…" : "重新加载消息"}
+                </button>
+              </div>
+            )}
             {!!id &&
               (messages.length ? (
                 <ChatTimeline
@@ -2111,7 +2161,13 @@ function App() {
                   info={info}
                 />
               ) : (
-                <div className="messages" />
+                <div className="messages" aria-busy={!!feed.loading}>
+                  {feed.loading && !feed.error && (
+                    <div className="commandStatus" role="status">
+                      正在加载会话…
+                    </div>
+                  )}
+                </div>
               ))}
             {composer}
           </>

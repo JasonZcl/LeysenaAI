@@ -48,7 +48,7 @@ pub(crate) fn previous_turn(
     profile: &str,
 ) -> Result<Option<i64>> {
     db.query_row(
-        "SELECT max(m.id) FROM messages m WHERE m.chat=?1 AND m.user=0
+        "SELECT max(m.id) FROM visible_chat_messages m WHERE m.chat=?1 AND m.user=0
          AND NOT EXISTS(SELECT 1 FROM automatic_retries t JOIN extras x ON x.mid=t.mid
            WHERE t.mid=m.id AND t.project=?2 AND x.profile=?3 AND m.state IN ('failed','stopped'))",
         params![chat, project, profile],
@@ -1059,7 +1059,10 @@ mod tests {
              INSERT INTO messages(id,chat,user,body,state) VALUES
                  (3,'c',1,'previous attempt','done'),(4,'c',0,'','failed');
              INSERT INTO extras(mid,tool,profile) VALUES(4,'','ai');
-             INSERT INTO automatic_retries VALUES(4,'p','root','ask','null');",
+             INSERT INTO automatic_retries VALUES(4,'p','root','ask','null');
+             INSERT INTO messages(id,chat,user,body,state) VALUES(5,'c',0,'附件.csv','done');
+             INSERT INTO analysis_files VALUES(2,0,5);
+             INSERT INTO message_scope(mid,kind,source) VALUES(5,'file',2);",
         )
         .unwrap();
         let pending = Pending::begin(&db, "p", &input).unwrap();

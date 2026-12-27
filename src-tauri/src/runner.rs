@@ -9,8 +9,11 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+mod live;
+
 pub struct Generation {
     pub mid: i64,
+    pub live: live::LiveReply,
     pub progress: crate::agent::Progress,
     pub stop: CancellationToken,
     pub pause: watch::Sender<bool>,
@@ -97,12 +100,31 @@ fn attachments(v: &V, k: &str) -> Result<Vec<V>> {
     }
 }
 
-// Keep usable historical attachments without changing the original database row.
-// Current inputs and explicit retries have their own validation requirements.
-pub(crate) fn history_files(raw: &str) -> V {
+// Preserve the last complete question/answer pair at the context boundary.
+// Never truncate instructions, change stored attachments or alter a new input.
+// Ordinary chat budgets characters; project prompts budget UTF-8 bytes.
+pub(crate) fn history_message(
+    user: bool,
+    body: &str,
+    raw: &str,
+    left: &mut usize,
+    measure: fn(&str) -> usize,
+) -> Option<V> {
+    let remaining = left.checked_sub(measure(body))?;
+    let Some(rest) = remaining.checked_sub(measure(raw)) else {
+        const NOTE: &str = "\n【历史附件过长，附件正文已省略】";
+        if !user || measure(NOTE) + 2 > remaining {
+            return None;
+        }
+        *left = 0;
+        return Some(json!({"user":true,"body":format!("{body}{NOTE}"),"files":[]}));
+    };
+    *left = rest;
     let mut files = serde_json::from_str::<Vec<V>>(raw).unwrap_or_default();
     files.retain(|file| !text(file, "name").trim().is_empty() && file["text"].is_string());
-    V::Array(files)
+    let mut message = json!({"user":user, "body":body});
+    message["files"] = V::Array(files);
+    Some(message)
 }
 
 // Build context newest first. Previous pictures remain local, current pictures are explicit inputs.
@@ -111,18 +133,25 @@ fn history(db: &Connection, key: &str, latest: V) -> Result<Vec<V>> {
         text(&latest, "body").chars().count() + latest["files"].to_string().chars().count(),
     );
     let mut context = vec![latest];
-    let mut stmt=db.prepare("SELECT user,body,files FROM messages WHERE chat=? AND state='done' AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=messages.id) ORDER BY id DESC LIMIT 64").map_err(err)?;
+    let mut stmt = db
+        .prepare(
+            "SELECT user,body,files FROM completed_chat_messages
+         WHERE chat=? ORDER BY id DESC LIMIT 64",
+        )
+        .map_err(err)?;
     let mut rows = stmt.query([key]).map_err(err)?;
-    while let Some(r) = rows.next().map_err(err)? {
-        let body: String = r.get(1).map_err(err)?;
-        let raw = r.get_ref(2).map_err(err)?.as_str().unwrap_or("[]");
-        let size = body.chars().count() + raw.chars().count();
-        if size > left {
+    while left > 0 {
+        let Some(r) = rows.next().map_err(err)? else {
             break;
-        }
-        left -= size;
-        let files = history_files(raw);
-        context.push(json!({"user":r.get::<_,bool>(0).map_err(err)?,"body":body,"files":files}));
+        };
+        let user = r.get::<_, bool>(0).map_err(err)?;
+        let body = r.get_ref(1).map_err(err)?.as_str().map_err(err)?;
+        let raw = r.get_ref(2).map_err(err)?.as_str().unwrap_or("[]");
+        let Some(message) = history_message(user, body, raw, &mut left, |s| s.chars().count())
+        else {
+            break;
+        };
+        context.push(message);
     }
     while context.last().is_some_and(|x| x["user"] != true) {
         context.pop();
@@ -631,10 +660,12 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
     let stop = CancellationToken::new();
     let (pause, paused) = watch::channel(false);
     let progress = crate::agent::Progress::default();
+    let live = live::LiveReply::default();
     active.insert(
         key.clone(),
         Generation {
             mid,
+            live: live.clone(),
             progress: progress.clone(),
             stop: stop.clone(),
             pause,
@@ -650,6 +681,25 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
         let start = Instant::now();
         let mut reply = model::Reply::default();
         let deltas = DeltaBuffer::default();
+        let publish = |chunk: &str| {
+            if chunk.is_empty() {
+                return;
+            }
+            let sequence = live.append(chunk);
+            #[cfg(feature = "smoke")]
+            if sequence == 2
+                && std::env::var("LEYSENA_SMOKE_PREVIEW").as_deref() == Ok("chat-recovery")
+            {
+                return;
+            }
+            let _ = app.emit_to(
+                "main",
+                "delta",
+                json!({
+                    "id":key,"mid":mid,"sequence":sequence,"chunk":chunk
+                }),
+            );
+        };
         let mut auxiliary = model::Reply::default();
         let mut used_member = false;
         let mut calculation = model::Reply::default();
@@ -660,38 +710,37 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
                 // This phase can only select a file mode. Never display a
                 // malformed decision as the actual review.
                 return;
-            } else if automatic.is_some() {
+            }
+            if automatic.is_some() {
                 filter.push(chunk, |part| deltas.push(part));
             } else {
                 deltas.push(chunk);
             }
         };
-        let agent_stop = stop.clone();
-        let agent_pause = paused.clone();
+        let task = crate::agent::Task {
+            app: &app,
+            ws: &ws,
+            mid,
+            stop: &stop,
+            pause: &paused,
+            progress: &progress,
+            profile: &profile,
+            profile_id: &profile_key,
+            client: &client,
+            mode: &mode,
+            member: crate::account::Member::new(member_home.as_deref(), &member, &profile),
+        };
         let plain_prompt = automatic
             .as_ref()
             .map(|pending| format!("{prompt}\n{}", pending.instructions()));
         let request = async {
             if let Some(config) = agent_config {
                 return crate::agent::run(
-                    &app,
-                    &ws,
+                    task,
                     config,
-                    mid,
-                    crate::agent::Transport {
-                        progress: &progress,
-                        profile: &profile,
-                        profile_id: &profile_key,
-                        client: &client,
-                        mode: &mode,
-                        member: &member,
-                        member_home: member_home.as_deref(),
-                    },
                     std::mem::take(&mut context),
                     &prompt,
                     &mut reply,
-                    agent_stop,
-                    agent_pause,
                 )
                 .await;
             }
@@ -709,7 +758,7 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
                     &profile.model,
                     &profile.options,
                     &context,
-                    &prompt,
+                    prompt,
                     &mut reply,
                     &mut callback,
                 )
@@ -726,9 +775,11 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
                         &ws.path,
                         &service_profile,
                         &service_client,
-                        slice,
-                        &prompt,
-                        &tool,
+                        crate::media::Request {
+                            history: slice,
+                            system: prompt,
+                            tool: &tool,
+                        },
                         &mut reply,
                         &mut callback,
                     )
@@ -738,9 +789,11 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
                     &ws.path,
                     &service_profile,
                     &service_client,
-                    slice,
-                    "执行本轮指定工具，返回结果与来源。",
-                    &tool,
+                    crate::media::Request {
+                        history: slice,
+                        system: "执行本轮指定工具，返回结果与来源。",
+                        tool: &tool,
+                    },
                     &mut auxiliary,
                     |_| {},
                 )
@@ -759,9 +812,12 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
                         &ws.path,
                         p,
                         c,
-                        std::slice::from_ref(last),
-                        "根据用户问题和已提供的搜索数据执行计算，仅返回计算结果与方法。",
-                        "compute",
+                        crate::media::Request {
+                            history: std::slice::from_ref(last),
+                            system:
+                                "根据用户问题和已提供的搜索数据执行计算，仅返回计算结果与方法。",
+                            tool: "compute",
+                        },
                         &mut calculation,
                         |_| {},
                     )
@@ -777,7 +833,7 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
             }
             if mode != "member" && !(mode == "fallback" && profile.key.is_empty()) {
                 let result = profile
-                    .request(&client, &context, &prompt, &mut reply, &mut callback)
+                    .request(&client, &context, prompt, &mut reply, &mut callback)
                     .await;
                 if mode != "fallback"
                     || !reply.body.is_empty()
@@ -790,18 +846,17 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
             }
             used_member = true;
             crate::account::chat(
-                member_home.as_deref(),
-                &member,
+                None,
+                task.member,
                 member_search,
-                &profile.model,
-                &profile.options,
                 &context,
-                &prompt,
+                prompt,
                 &mut reply,
                 &mut callback,
             )
             .await
         };
+        let ordinary = !project_agent && !private && !selected && tool.is_empty() && work.is_none();
         let mut completion = if project_agent {
             let result = request.await;
             if stop.is_cancelled() {
@@ -810,11 +865,15 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
                 Some(result)
             }
         } else {
-            deltas
-                .drive(controlled(stop.clone(), paused.clone(), request), |chunk| {
-                    let _ = app.emit_to("main", "delta", json!({"id":key,"mid":mid,"chunk":chunk}));
-                })
-                .await
+            let reading = deltas.drive(controlled(stop.clone(), paused.clone(), request), publish);
+            // Only visible ordinary replies can be recovered after a restart.
+            // Selected files, private tool outputs and jobs keep their own lifecycle.
+            if ordinary {
+                live.save_during(&ws.path, &key, mid, created, reading)
+                    .await
+            } else {
+                reading.await
+            }
         };
         // Plain answers have already streamed. Only a complete, authenticated
         // decision can promote the current message into a tool run.
@@ -822,9 +881,7 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
         let mut generated = None;
         let mut suggested = false;
         if let Some(pending) = automatic {
-            filter.finish(|chunk| {
-                let _ = app.emit_to("main", "delta", json!({"id":key,"mid":mid,"chunk":chunk}));
-            });
+            filter.finish(publish);
             // Cancellation can arrive after the first response but before routing.
             // A discarded decision is not a successful reply. Preserve real errors.
             if matches!(completion, Some(Ok(()))) && stop.is_cancelled() {
@@ -900,11 +957,9 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
                             }
                             if used_member {
                                 return crate::account::chat(
-                                    member_home.as_deref(),
-                                    &member,
+                                    None,
+                                    task.member,
                                     service == "search",
-                                    &profile.model,
-                                    &profile.options,
                                     &context,
                                     &sys,
                                     &mut reply,
@@ -918,23 +973,22 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
                                     .await
                             } else {
                                 crate::media::request(
-                                    &ws.path, &profile, &client, &context, &sys, service,
-                                    &mut reply, &mut push,
+                                    &ws.path,
+                                    &profile,
+                                    &client,
+                                    crate::media::Request {
+                                        history: &context,
+                                        system: &sys,
+                                        tool: service,
+                                    },
+                                    &mut reply,
+                                    &mut push,
                                 )
                                 .await
                             }
                         };
                         completion = deltas
-                            .drive(
-                                controlled(stop.clone(), paused.clone(), followup),
-                                |chunk| {
-                                    let _ = app.emit_to(
-                                        "main",
-                                        "delta",
-                                        json!({"id":key,"mid":mid,"chunk":chunk}),
-                                    );
-                                },
-                            )
+                            .drive(controlled(stop.clone(), paused.clone(), followup), publish)
                             .await;
                         if reply.limits.is_none() {
                             reply.limits = first.limits.take();
@@ -946,28 +1000,12 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
                         let _ = app.emit_to("main", "changed", json!({"id":key,"mid":mid}));
                         reply.body.clear();
                         let mut first = std::mem::take(&mut reply);
-                        let transport = crate::agent::Transport {
-                            progress: &progress,
-                            profile: &profile,
-                            profile_id: &profile_key,
-                            client: &client,
+                        let task = crate::agent::Task {
                             mode: if used_member { "member" } else { &mode },
-                            member: &member,
-                            member_home: member_home.as_deref(),
+                            ..task
                         };
-                        let result = crate::agent::run(
-                            &app,
-                            &ws,
-                            config,
-                            mid,
-                            transport,
-                            context,
-                            &prompt,
-                            &mut reply,
-                            stop.clone(),
-                            paused,
-                        )
-                        .await;
+                        let result =
+                            crate::agent::run(task, config, context, &prompt, &mut reply).await;
                         if reply.limits.is_none() {
                             reply.limits = first.limits.take();
                         } else {
@@ -1062,10 +1100,19 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
         // A failed ledger, report or index write rolls back the whole reply.
         // Settle the original message independently before releasing the chat.
         let save_error = saved.err().map(|cause| {
+            // Only a completed ordinary answer is eligible. Do not persist
+            // control frames, proposed changes or tool output on this path.
+            let answer = if ordinary && result.0 == "done" && !filter.is_control()
+                && !suggested && routing_usage.is_none() && reply.media.is_empty() && reply.downloads.is_empty() {
+                reply.body.as_str()
+            } else {
+                ""
+            };
             let recovery = connect(&ws.path)
-                .and_then(|db| mark_reply_save_failed(&db, &key, mid, created));
+                .and_then(|db| recover_reply_save(&db, &key, mid, created, answer));
             match recovery {
-                Ok(()) => format!("回复保存失败：{cause}"),
+                Ok(true) => format!("已保留回复，部分记录保存失败：{cause}"),
+                Ok(false) => format!("回复保存失败：{cause}"),
                 Err(error) => format!(
                     "回复保存失败：{cause}；任务状态恢复失败：{error}。请检查存储空间和数据库状态后重启应用。"
                 ),
@@ -1086,9 +1133,52 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
     Ok(out)
 }
 
-fn mark_reply_save_failed(db: &Connection, chat: &str, mid: i64, created: i64) -> Result<()> {
+// A completed plain-text answer remains usable as context if only the
+// secondary records failed. Close the pending decision in the same commit,
+// so retry controls cannot submit an already answered request a second time.
+fn keep_plain_answer(
+    db: &Connection,
+    chat: &str,
+    mid: i64,
+    created: i64,
+    answer: &str,
+) -> rusqlite::Result<bool> {
+    let tx = db.unchecked_transaction()?;
+    let changed = tx.execute(
+        "UPDATE messages SET state='done',body=?4,notice='已保留回复，部分记录保存失败'
+         WHERE id=?1 AND chat=?2 AND created=?3 AND user=0 AND state='running'
+           AND coalesce(body,'')='' AND workflow IS NULL
+           AND EXISTS(SELECT 1 FROM extras WHERE mid=?1 AND tool IN ('','project-pending'))
+           AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=?1)
+           AND NOT EXISTS(SELECT 1 FROM agent_runs WHERE mid=?1)
+           AND NOT EXISTS(SELECT 1 FROM runs WHERE mid=?1)",
+        params![mid, chat, created, answer],
+    )?;
+    if changed != 1 {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE extras SET tool='' WHERE mid=? AND tool='project-pending'",
+        [mid],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+fn recover_reply_save(
+    db: &Connection,
+    chat: &str,
+    mid: i64,
+    created: i64,
+    answer: &str,
+) -> Result<bool> {
     // Do not retry auxiliary writes or overwrite an already settled message.
     // SQLite can reuse deleted row ids, so also verify the chat and timestamp.
+    if !answer.is_empty() && keep_plain_answer(db, chat, mid, created, answer).unwrap_or(false) {
+        return Ok(true);
+    }
+    // Even if storing the body itself failed, still try the minimal state
+    // update. It can recover an earlier checkpoint without the full answer.
     db.execute(
         "UPDATE messages SET state='failed',
             notice=coalesce(nullif(notice,'') || ' · ','') || '回复保存失败，重试前请核对执行结果'
@@ -1096,7 +1186,7 @@ fn mark_reply_save_failed(db: &Connection, chat: &str, mid: i64, created: i64) -
         params![mid, chat, created],
     )
     .map_err(err)?;
-    Ok(())
+    Ok(false)
 }
 
 pub(crate) fn next(at: i64, repeat: &str, current: i64) -> Option<i64> {
@@ -1282,7 +1372,9 @@ fn prepare_run(db: &Connection, job: &V, run: i64, manual: bool) -> Result<V> {
     } else if documents.len() != expected.len() {
         Err("引用的资料已删除，请重新选择".to_string())
     } else {
-        Ok(json!({"body":job["prompt"],"folder":project,"delivery":job["delivery"],"jobName":job["name"],"selection":job["options"],"fixedModel":job["fixed_model"],"profile":job["profile"],"workflow":job["workflow"],"tool":job["tool"],"files":docs,"run":run,"service":job["service"],"serviceModel":job["service_model"]}))
+        Ok(
+            json!({"body":job["prompt"],"folder":project,"delivery":job["delivery"],"jobName":job["name"],"selection":job["options"],"fixedModel":job["fixed_model"],"profile":job["profile"],"workflow":job["workflow"],"tool":job["tool"],"files":docs,"run":run,"service":job["service"],"serviceModel":job["service_model"]}),
+        )
     }
 }
 fn record_failure(
@@ -1292,7 +1384,11 @@ fn record_failure(
     state: &str,
     reason: &str,
 ) -> Result<String> {
-    let target = if state == "failed" { text(job, "delivery") } else { "" };
+    let target = if state == "failed" {
+        text(job, "delivery")
+    } else {
+        ""
+    };
     match save_failure(db, run, job, state, reason, target) {
         Err(first) if !target.is_empty() => {
             // The first transaction has rolled back, including any partial notice.
@@ -1314,10 +1410,12 @@ fn save_failure(
     target: &str,
 ) -> Result<String> {
     let tx = db.transaction().map_err(err)?;
-    let changed = tx.execute(
-        "UPDATE runs SET error=? WHERE id=? AND job=? AND mid IS NULL AND error IS NULL",
-        params![reason, run, text(job, "id")],
-    ).map_err(err)?;
+    let changed = tx
+        .execute(
+            "UPDATE runs SET error=? WHERE id=? AND job=? AND mid IS NULL AND error IS NULL",
+            params![reason, run, text(job, "id")],
+        )
+        .map_err(err)?;
     if changed != 1 {
         return Err("计划运行记录已变更，无法保存失败状态".into());
     }
@@ -1363,6 +1461,347 @@ pub fn tick(app: &AppHandle) -> Result<()> {
     }
     Ok(())
 }
+
+fn references(db: &Connection, folder: &str, chat: &str, body: &str) -> Result<String> {
+    let mut out = String::new();
+    if folder.is_empty() {
+        return Ok(out);
+    }
+    // Only accept explicit document IDs from an array. Malformed legacy data
+    // must not prevent a conversation or select unrelated library entries.
+    let rows = list(
+        db,
+        "SELECT name,body FROM library WHERE id IN (
+            SELECT item.value FROM projects AS p
+            CROSS JOIN json_each(
+                CASE WHEN json_valid(p.docs) THEN
+                    CASE WHEN json_type(p.docs)='array' THEN p.docs END
+                END
+            ) AS item
+            WHERE p.id=?1 AND item.type='text'
+              AND trim(item.value,char(9,10,11,12,13,32,160,12288))<>''
+        )",
+        [folder],
+    )?;
+    let mut refs = rows.as_array().unwrap().iter().collect::<Vec<_>>();
+    refs.sort_by_key(|r| {
+        std::cmp::Reverse(
+            body.split_whitespace()
+                .filter(|w| text(r, "name").contains(w) || text(r, "body").contains(w))
+                .count(),
+        )
+    });
+    for v in refs.into_iter().take(4) {
+        out.push_str(&format!(
+            "\n【项目资料 {}】\n{}",
+            text(v, "name"),
+            text(v, "body").chars().take(8000).collect::<String>()
+        ))
+    }
+    let recent = list(
+        db,
+        "SELECT substr(m.body,1,500) body FROM completed_chat_messages m
+         JOIN chats c ON c.id=m.chat JOIN projects p ON p.id=c.folder
+         WHERE c.folder=? AND p.recent=1 AND c.id<>? ORDER BY m.id DESC LIMIT 8",
+        params![folder, chat],
+    )?;
+    for r in recent.as_array().unwrap().iter().rev() {
+        out.push_str(&format!("\n【近期对话片段】{}", text(r, "body")))
+    }
+    Ok(out)
+}
+pub(crate) fn ledger(
+    db: &Connection,
+    mid: i64,
+    profile: &str,
+    model: &str,
+    tool: &str,
+    reply: &model::Reply,
+) -> Result<()> {
+    let settings = crate::store::pref(db, "prices")?;
+    let rate = &settings[format!("{profile}/{model}")];
+    let cached = reply
+        .cached
+        .unwrap_or(0)
+        .clamp(0, reply.input.unwrap_or(0).max(0));
+    let cost = if tool == "member" {
+        None
+    } else {
+        reply.input.zip(reply.output).and_then(|(i, o)| {
+            Some(
+                ((i - cached) as f64 * rate["input"].as_f64()?
+                    + o as f64 * rate["output"].as_f64()?
+                    + cached as f64
+                        * rate["cached"].as_f64().or_else(|| rate["input"].as_f64())?)
+                    / 1_000_000.0,
+            )
+        })
+    };
+    let url = db
+        .query_row("SELECT url FROM profiles WHERE id=?", [profile], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap_or_default();
+    let cost = if cost.is_none() && tool != "member" && rate.is_null() {
+        reply
+            .input
+            .zip(reply.output)
+            .and_then(|(i, o)| estimate(&url, model, i, o, cached))
+    } else {
+        cost
+    };
+    let divisor = if rate["unit"] == "CNY" {
+        crate::store::pref(db, "currency")?["rate"]
+            .as_f64()
+            .filter(|n| *n > 0.)
+            .unwrap_or(6.698593)
+    } else {
+        1.0
+    };
+    let cost = cost.map(|c| c / divisor + reply.tool_cost);
+    let provider = reqwest::Url::parse(&url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    db.execute(
+        "INSERT INTO ledger VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        params![
+            id(),
+            mid,
+            now(),
+            profile,
+            provider,
+            model,
+            tool,
+            reply.input,
+            cached,
+            reply.output,
+            cost
+        ],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+pub(crate) fn interval(at: i64, current: i64, minutes: i64) -> Option<i64> {
+    let period = minutes.clamp(1, 525600) * 60000;
+    at.checked_add((1 + (current.saturating_sub(at) / period).max(0)).checked_mul(period)?)
+}
+fn save_automatic_retry(db: &Connection, mid: i64, request: &V) -> Result<()> {
+    db.execute(
+        "INSERT INTO automatic_retries(mid,project,root,approval,paths) VALUES(?,?,?,?,?)",
+        params![
+            mid,
+            text(request, "agentProject"),
+            text(request, "agentRoot"),
+            text(request, "agentApproval"),
+            request["startPaths"].to_string()
+        ],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+// An office retry keeps the selected template for generation, but editing its
+// text later must not turn a model decision into a user-selected template.
+fn preserve_workflow_origin(db: &Connection, mid: i64, source: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO automatic_workflows(mid)
+         SELECT m.id FROM messages m JOIN messages s ON s.id=?2
+         JOIN automatic_workflows w ON w.mid=s.id
+         WHERE m.id=?1 AND m.chat=s.chat AND m.workflow=s.workflow
+           AND m.user=0 AND s.state IN ('failed','stopped')",
+        params![mid, source],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+fn retry_request(db: &Connection, mid: i64) -> Result<V> {
+    let rows = list(
+        db,
+        "SELECT m.chat,c.profile,c.folder,u.body,u.files,u.images,u.workflow,
+                x.profile original_profile,r.project,r.root,r.approval,r.paths,w.mid auto_workflow
+         FROM messages m JOIN chats c ON m.chat=c.id
+         JOIN messages u ON u.id=m.id-1 AND u.chat=m.chat AND u.user=1
+         LEFT JOIN extras x ON x.mid=m.id
+         LEFT JOIN automatic_workflows w ON w.mid=m.id
+         LEFT JOIN automatic_retries r ON r.mid=m.id
+           AND NOT EXISTS(SELECT 1 FROM chat_only WHERE mid=m.id)
+         WHERE m.id=? AND m.state IN ('failed','stopped') AND m.user=0
+           AND coalesce(x.tool,'')=''
+           AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=m.id)
+           AND NOT EXISTS(SELECT 1 FROM runs WHERE mid=m.id)",
+        [mid],
+    )?;
+    let row = &rows[0];
+    if row.is_null() {
+        return Err("此任务需在原会话中重新核对".into());
+    }
+    // Legacy rows may store an empty collection as SQL NULL or JSON null.
+    // A retry must never silently discard part of the original request.
+    const INVALID_ATTACHMENTS: &str =
+        "原消息的附件已损坏或格式不受支持，请重新编辑并核对附件后发送";
+    let decode = |raw: &V| -> Result<Vec<V>> {
+        if raw.is_null() {
+            return Ok(Vec::new());
+        }
+        let encoded = raw.as_str().ok_or(INVALID_ATTACHMENTS)?;
+        let items = serde_json::from_str::<Option<Vec<V>>>(encoded)
+            .map_err(|_| INVALID_ATTACHMENTS)?
+            .unwrap_or_default();
+        if items.len() > 4 {
+            return Err("原消息的附件数量超限，请重新编辑，每轮最多四份资料和四张图片".into());
+        }
+        Ok(items)
+    };
+    let files = decode(&row["files"])?;
+    let images = decode(&row["images"])?;
+    if files
+        .iter()
+        .any(|file| text(file, "name").trim().is_empty() || !file["text"].is_string())
+        || images.iter().any(|image| {
+            let data = text(image, "data");
+            !matches!(text(image, "mediaType"), "image/png" | "image/jpeg")
+                || data.trim().is_empty()
+                || data.len() > 4_194_304
+        })
+    {
+        return Err(INVALID_ATTACHMENTS.into());
+    }
+    let mut request = json!({
+        "id":row["chat"], "profile":row["profile"], "body":row["body"],
+        "workflow":row["workflow"], "files":files, "images":images
+    });
+    if !row["auto_workflow"].is_null() {
+        request["retryWorkflowFrom"] = row["auto_workflow"].clone();
+    } else if row["workflow"].is_null() {
+        if row["project"].is_null() {
+            // Preserve explicit chat-only mode. Legacy requests with unknown
+            // routing must not acquire tool permissions on retry either.
+            request["codeAgent"] = false.into();
+        } else {
+            if row["profile"] != row["original_profile"] || row["folder"] != row["project"] {
+                return Err("会话项目或模型连接已变化，请回原会话核对后重新发送".into());
+            }
+            // start() rechecks the saved root and approval under the write
+            // lock and issues a fresh decision ticket. Never replay an action.
+            request["autoProject"] = true.into();
+            request["agentProject"] = row["project"].clone();
+            request["agentRoot"] = row["root"].clone();
+            request["agentApproval"] = row["approval"].clone();
+            request["startPaths"] = serde_json::from_str(text(row, "paths")).map_err(err)?;
+        }
+    }
+    Ok(request)
+}
+
+fn check_chat_retry(db: &Connection, mid: i64, chat: &str, profile: &str) -> Result<()> {
+    let current: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages m
+         JOIN extras x ON x.mid=m.id AND x.tool='' AND x.profile=?3
+         JOIN chats c ON c.id=m.chat AND c.profile=?3
+         WHERE m.id=?1 AND m.chat=?2 AND m.state IN ('failed','stopped')
+         AND m.id=(SELECT max(id) FROM visible_chat_messages WHERE chat=?2))",
+            params![mid, chat, profile],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    if !current {
+        return Err("会话或模型连接已变化，请核对后重新发送".into());
+    }
+    Ok(())
+}
+
+pub fn retry(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
+    let mid = a["mid"].as_i64().unwrap_or(0);
+    if let Some(chat) = a["fromChat"].as_str() {
+        check_chat_retry(db, mid, chat, text(a, "profile"))?;
+    }
+    let request = retry_request(db, mid)?;
+    start(app, db, &request)
+}
+
+// Legacy rate snapshot from 488c705. Unknown hosts and models remain unpriced.
+fn estimate(url: &str, model: &str, input: i64, output: i64, cached: i64) -> Option<f64> {
+    use chrono::Timelike;
+    let parts = if model.len() > 11
+        && model.as_bytes()[model.len() - 11] == b'-'
+        && chrono::NaiveDate::parse_from_str(&model[model.len() - 10..], "%Y-%m-%d").is_ok()
+    {
+        &model[..model.len() - 11]
+    } else {
+        model
+    };
+    let (first, read, last) = match url {
+        "https://api.openai.com/v1" if input <= 272000 => match parts {
+            "gpt-6.3-astra" | "gpt-6.2-astra" => (8., 0.4, 40.),
+            "gpt-6.2-sol" | "gpt-6.1-sol" => (2., 0.1, 10.),
+            "gpt-6.1-terra" => (1., 0.05, 5.),
+            "gpt-6-luna" => (0.1, 0.01, 0.5),
+            "gpt-6-sol" => (2., 0.2, 10.),
+            "gpt-6-astra" => (10., 1., 50.),
+            "gpt-5.6-sol" | "gpt-5.5" => (5., 0.5, 30.),
+            "gpt-5.6-terra" => (2., 0.2, 12.),
+            "gpt-5.6-luna" => (0.2, 0.02, 1.2),
+            "gpt-5.4" => (2.5, 0.25, 15.),
+            _ => return None,
+        },
+        "https://api.anthropic.com/v1" => match parts {
+            "claude-sonnet-4-6" | "claude-sonnet-4-5" => (3., 0.3, 15.),
+            "claude-haiku-4-5" => (1., 0.1, 5.),
+            "claude-opus-4-5" | "claude-opus-4-6" | "claude-opus-4-7" | "claude-opus-4-8"
+            | "claude-opus-5" => (5., 0.5, 25.),
+            "claude-sonnet-5" => (2., 0.2, 10.),
+            "claude-fable-5" => (10., 1., 50.),
+            _ => return None,
+        },
+        "https://generativelanguage.googleapis.com/v1beta"
+        | "https://generativelanguage.googleapis.com/v1" => match parts {
+            "gemini-4-carbon" => (4., 0.2, 20.),
+            "gemini-3.5-flash-lite" => (0.3, 0.03, 2.5),
+            "gemini-3.1-pro-preview" if input > 200000 => (4., 0.4, 18.),
+            "gemini-3.1-pro-preview" => (2., 0.2, 12.),
+            "gemini-3-flash-preview" => (0.5, 0.05, 3.),
+            _ => return None,
+        },
+        "https://api.deepseek.com" | "https://api.deepseek.com/v1" => {
+            let t = chrono::Utc::now();
+            let peak = t.weekday().number_from_monday() <= 5 && matches!(t.hour(),1..=3|6..=9);
+            match parts {
+                "deepseek-flash" | "deepseek-v4-flash" => {
+                    if peak {
+                        (0.30, 0.006, 1.20)
+                    } else {
+                        (0.15, 0.003, 0.60)
+                    }
+                }
+                "deepseek-v4-pro" => {
+                    if peak {
+                        (1.32, 0.044, 3.96)
+                    } else {
+                        (0.66, 0.022, 1.98)
+                    }
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(
+        ((input - cached) as f64 * first + cached as f64 * read + output as f64 * last)
+            / 1_000_000.,
+    )
+}
+pub fn voice_usage(db: &Connection, a: &V) -> Result<V> {
+    let mut reply = model::Reply::default();
+    reply.input = a["input"].as_i64();
+    reply.output = a["output"].as_i64();
+    reply.cached = a["cached"].as_i64();
+    ledger(db, 0, text(a, "id"), text(a, "model"), "voice", &reply)?;
+    Ok(V::Null)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1392,11 +1831,8 @@ mod tests {
         )
         .unwrap();
         for empty in [None, Some("null"), Some("[]")] {
-            db.execute(
-                "UPDATE messages SET files=?1,images=?1 WHERE id=1",
-                [empty],
-            )
-            .unwrap();
+            db.execute("UPDATE messages SET files=?1,images=?1 WHERE id=1", [empty])
+                .unwrap();
             let request = retry_request(&db, 2).unwrap();
             assert_eq!(request["body"], "继续");
             assert_eq!(request["files"], json!([]));
@@ -1453,7 +1889,9 @@ mod tests {
             (Some("null"), json!([])),
             (Some(r#"{"name":"错误.txt","text":"错误格式"}"#), json!([])),
             (
-                Some(r#"[null,42,"旧数据",{}, {"name":"坏文件","text":false},{"id":"d1","name":"有效.txt","text":"保留正文"}]"#),
+                Some(
+                    r#"[null,42,"旧数据",{}, {"name":"坏文件","text":false},{"id":"d1","name":"有效.txt","text":"保留正文"}]"#,
+                ),
                 json!([{"id":"d1","name":"有效.txt","text":"保留正文"}]),
             ),
         ] {
@@ -1465,10 +1903,8 @@ mod tests {
                 latest
             ]);
             let ordinary = history(&db, "c", latest.clone()).unwrap();
-            let project = crate::agent::scoped_history(
-                &db, "c", "p", latest.clone(), None, "ai",
-            )
-            .unwrap();
+            let project =
+                crate::agent::scoped_history(&db, "c", "p", latest.clone(), None, "ai").unwrap();
             assert_eq!(json!(ordinary), expected_history);
             assert_eq!(json!(project), expected_history);
             let stored: Option<String> = db
@@ -1476,6 +1912,154 @@ mod tests {
                 .unwrap();
             assert_eq!(stored.as_deref(), raw);
         }
+    }
+
+    #[test]
+    fn follow_up_keeps_the_exchange_when_only_the_historical_attachment_is_too_large() {
+        let db = retry_fixture();
+        let files = json!([{"name":"资料.txt","text":"资".repeat(60_000)}]);
+        db.execute(
+            "UPDATE messages SET body='给出方案，保留原文件',files=? WHERE id=1",
+            [files.to_string()],
+        )
+        .unwrap();
+        db.execute_batch(
+            "UPDATE messages SET state='done',body='方案是先对副本处理' WHERE id=2;
+             UPDATE extras SET tool='' WHERE mid=2;",
+        )
+        .unwrap();
+        let follow_up = json!({"user":true,"body":"按刚才的方案继续","files":[]});
+        let with_file = json!({"user":true,"body":"继续，还要看这份","files":[{"name":"新.txt","text":"a".repeat(115_000)}]});
+        let original = history(&db, "c", follow_up.clone()).unwrap();
+        assert_eq!(original[0]["body"], "给出方案，保留原文件");
+        assert_eq!(original[0]["files"], files);
+        for (context, latest) in [
+            (history(&db, "c", with_file.clone()).unwrap(), with_file),
+            (
+                crate::agent::scoped_history(&db, "c", "p", follow_up.clone(), None, "ai").unwrap(),
+                follow_up,
+            ),
+        ] {
+            assert_eq!(context.len(), 3);
+            assert_eq!(context[0]["user"], true);
+            assert!(text(&context[0], "body").starts_with("给出方案，保留原文件\n"));
+            assert!(text(&context[0], "body").contains("附件正文已省略"));
+            assert_eq!(context[0]["files"], json!([]));
+            assert_eq!(context[1]["body"], "方案是先对副本处理");
+            assert_eq!(context[2], latest);
+        }
+        assert_eq!(
+            history(&db, "c", json!({"user":true,"body":"复核","files":[]})).unwrap()[0]["files"],
+            files
+        );
+    }
+
+    #[test]
+    fn history_never_passes_a_cut_off_instruction_or_an_orphaned_answer() {
+        let db = retry_fixture();
+        db.execute(
+            "UPDATE messages SET body=?,files='[]' WHERE id=1",
+            [format!("{}不能执行", "甲".repeat(55_000))],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE messages SET state='done',body='仅分析' WHERE id=2",
+            [],
+        )
+        .unwrap();
+        let latest = json!({"user":true,"body":"继续","files":[{"name":"新.txt","text":"a".repeat(116_000)}]});
+        assert_eq!(
+            history(&db, "c", latest.clone()).unwrap(),
+            vec![latest.clone()]
+        );
+        let project =
+            crate::agent::scoped_history(&db, "c", "p", latest.clone(), None, "ai").unwrap();
+        assert_eq!(project, vec![latest]);
+    }
+
+    #[test]
+    fn history_excludes_unfinished_prompts_and_their_attachments() {
+        let db = retry_fixture();
+        db.execute_batch(
+            "UPDATE projects SET recent=1 WHERE id='p';
+             UPDATE extras SET tool='' WHERE mid=2;
+             UPDATE messages SET body='未完成的回复' WHERE id=2;",
+        )
+        .unwrap();
+        let next = json!({"user":true,"body":"本轮要求","files":[]});
+        for state in ["failed", "stopped", "skipped", "running"] {
+            db.execute("UPDATE messages SET state=? WHERE id=2", [state])
+                .unwrap();
+            assert_eq!(
+                history(&db, "c", next.clone()).unwrap(),
+                vec![next.clone()],
+                "{state}"
+            );
+            assert_eq!(references(&db, "p", "other", "").unwrap(), "", "{state}");
+        }
+        db.execute("UPDATE messages SET state='done' WHERE id=2", [])
+            .unwrap();
+        let chat = history(&db, "c", next.clone()).unwrap();
+        assert_eq!(chat.len(), 3);
+        assert_eq!(chat[0]["files"][0]["text"], "原始内容");
+        assert_eq!(chat[2], next);
+        assert!(references(&db, "p", "other", "").unwrap().contains("继续"));
+    }
+
+    #[test]
+    fn a_manual_chat_retry_only_sends_the_original_question_once() {
+        let db = retry_fixture();
+        db.execute_batch(
+            "UPDATE extras SET tool='' WHERE mid=2;
+             UPDATE messages SET state='failed' WHERE id=2;
+             INSERT INTO chat_only VALUES(2);",
+        )
+        .unwrap();
+        let mut request = retry_request(&db, 2).unwrap();
+        request["user"] = true.into();
+        let context = history(&db, "c", request.clone()).unwrap();
+        assert_eq!(context, vec![request]);
+    }
+
+    #[test]
+    fn saving_an_earlier_analysis_file_does_not_replace_the_latest_visible_turn() {
+        let mut db = retry_fixture();
+        db.execute_batch(
+            "UPDATE messages SET body='已有结果',state='done' WHERE id=2;
+             UPDATE extras SET tool='compute' WHERE mid=2;
+             INSERT INTO messages(id,chat,user,body,state) VALUES
+               (3,'c',1,'新问题','done'),(4,'c',0,'','failed');
+             INSERT INTO extras(mid,tool,profile) VALUES(4,'','ai');",
+        )
+        .unwrap();
+        let file = json!({"name":"分析.csv"});
+        db.execute(
+            "UPDATE extras SET downloads=? WHERE mid=2",
+            [json!([file]).to_string()],
+        )
+        .unwrap();
+        let child = crate::store::query(
+            &mut db,
+            &json!({
+                "op":"saveAnalysis","mid":2,"ordinal":0,"file":file,"encoded":"YQ=="
+            }),
+        )
+        .unwrap();
+        assert_eq!(child, 5);
+        let visible = crate::store::query(&mut db, &json!({"op":"messages","id":"c"})).unwrap();
+        assert_eq!(visible.as_array().unwrap().len(), 4);
+        assert_eq!(visible[3]["canRetry"], 1);
+        check_chat_retry(&db, 4, "c", "ai").unwrap();
+        assert_eq!(
+            crate::auto_project::previous_turn(&db, "c", "p", "ai").unwrap(),
+            Some(4)
+        );
+        db.execute(
+            "INSERT INTO messages(id,chat,user,body,state) VALUES(6,'c',1,'更晚的问题','done')",
+            [],
+        )
+        .unwrap();
+        assert!(check_chat_retry(&db, 4, "c", "ai").is_err());
     }
 
     #[test]
@@ -1646,8 +2230,11 @@ mod tests {
         assert_eq!(read("other"), "\n【项目资料 其他项目资料】\n其他项目的正文");
         assert_eq!(read(""), "");
         assert_eq!(read("missing"), "");
-        db.execute("UPDATE projects SET docs='{broken',recent=1 WHERE id='p'", [])
-            .unwrap();
+        db.execute(
+            "UPDATE projects SET docs='{broken',recent=1 WHERE id='p'",
+            [],
+        )
+        .unwrap();
         assert_eq!(read("p"), "\n【近期对话片段】允许引用的近期内容");
         let stored: String = db
             .query_row("SELECT docs FROM projects WHERE id='p'", [], |r| r.get(0))
@@ -1922,6 +2509,57 @@ mod tests {
     }
 
     #[test]
+    fn reply_save_recovery_excludes_tools_jobs_private_and_reused_messages() {
+        for fixture in [
+            "UPDATE extras SET tool='agent'",
+            "UPDATE messages SET workflow=4 WHERE id=2",
+            "INSERT INTO runs(id,job,started,mid) VALUES(1,'j',900,2)",
+            "INSERT INTO message_scope(mid,kind) VALUES(2,'private')",
+            "CREATE TRIGGER reject_body BEFORE UPDATE OF body ON messages
+             BEGIN SELECT RAISE(ABORT,'模拟正文写入失败'); END;",
+        ] {
+            let db = retry_fixture();
+            db.execute_batch(
+                "UPDATE messages SET created=1000 WHERE id=2;
+                 UPDATE extras SET tool='' WHERE mid=2;",
+            )
+            .unwrap();
+            db.execute_batch(fixture).unwrap();
+            assert!(
+                !recover_reply_save(&db, "c", 2, 1000, "不可写入").unwrap(),
+                "{fixture}"
+            );
+            assert_eq!(
+                list(&db, "SELECT body,state FROM messages WHERE id=2", []).unwrap(),
+                json!([{"body":"","state":"failed"}]),
+                "{fixture}"
+            );
+        }
+        let db = retry_fixture();
+        db.execute("UPDATE messages SET created=1000 WHERE id=2", [])
+            .unwrap();
+        record_retry(&db);
+        assert!(!recover_reply_save(&db, "c", 2, 999, "旧回复").unwrap());
+        assert!(recover_reply_save(&db, "c", 2, 1000, "完整正文").unwrap());
+        assert!(!recover_reply_save(&db, "c", 2, 1000, "迟到的重复写入").unwrap());
+        assert_eq!(
+            list(&db, "SELECT body,state FROM messages WHERE id=2", []).unwrap(),
+            json!([{"body":"完整正文","state":"done"}])
+        );
+        assert!(retry_request(&db, 2).is_err());
+        assert_eq!(
+            list(&db, "SELECT * FROM automatic_retries", []).unwrap(),
+            json!([])
+        );
+        assert_eq!(
+            list(&db, "SELECT tool FROM extras WHERE mid=2", []).unwrap(),
+            json!([{"tool":""}])
+        );
+        let next = history(&db, "c", json!({"user":true,"body":"接着说","files":[]})).unwrap();
+        assert_eq!(next[1]["body"], "完整正文");
+    }
+
+    #[test]
     fn reply_save_failure_settles_only_the_original_running_reply() {
         use crate::store::{query, setup};
         let mut db = Connection::open_in_memory().unwrap();
@@ -1936,16 +2574,16 @@ mod tests {
         )
         .unwrap();
         let running = json!({"op":"runs","id":"j","state":"running"});
-        mark_reply_save_failed(&db, "other", 2, 1000).unwrap();
-        mark_reply_save_failed(&db, "c", 2, 999).unwrap();
-        mark_reply_save_failed(&db, "c", 3, 1000).unwrap();
+        recover_reply_save(&db, "other", 2, 1000, "不应保存").unwrap();
+        recover_reply_save(&db, "c", 2, 999, "不应保存").unwrap();
+        recover_reply_save(&db, "c", 3, 1000, "不应保存").unwrap();
         assert_eq!(query(&mut db, &running).unwrap()[0]["mid"], 2);
         assert_eq!(
             list(&db, "SELECT body,state,notice FROM messages WHERE id=3", []).unwrap(),
             json!([{"body":"原回复","state":"done","notice":"原提示"}])
         );
 
-        mark_reply_save_failed(&db, "c", 2, 1000).unwrap();
+        recover_reply_save(&db, "c", 2, 1000, "不应保存").unwrap();
         assert_eq!(query(&mut db, &running).unwrap(), json!([]));
         let history = json!({"op":"runs","id":"j"});
         let rows = query(&mut db, &history).unwrap();
@@ -1953,7 +2591,7 @@ mod tests {
         assert!(text(&rows[0], "detail").starts_with("定时投递 · 晨报 · 回复保存失败"));
         let tasks = query(&mut db, &json!({"op":"tasks","kind":"scheduled"})).unwrap();
         assert_eq!(tasks[0]["state"], "failed");
-        mark_reply_save_failed(&db, "c", 2, 1000).unwrap();
+        recover_reply_save(&db, "c", 2, 1000, "不应保存").unwrap();
         assert_eq!(query(&mut db, &history).unwrap(), rows);
     }
 
@@ -1990,338 +2628,4 @@ mod tests {
             json!([])
         );
     }
-}
-
-fn references(db: &Connection, folder: &str, chat: &str, body: &str) -> Result<String> {
-    let mut out = String::new();
-    if folder.is_empty() {
-        return Ok(out);
-    }
-    // Only accept explicit document IDs from an array. Malformed legacy data
-    // must not prevent a conversation or select unrelated library entries.
-    let rows = list(
-        db,
-        "SELECT name,body FROM library WHERE id IN (
-            SELECT item.value FROM projects AS p
-            CROSS JOIN json_each(
-                CASE WHEN json_valid(p.docs) THEN
-                    CASE WHEN json_type(p.docs)='array' THEN p.docs END
-                END
-            ) AS item
-            WHERE p.id=?1 AND item.type='text'
-              AND trim(item.value,char(9,10,11,12,13,32,160,12288))<>''
-        )",
-        [folder],
-    )?;
-    let mut refs = rows.as_array().unwrap().iter().collect::<Vec<_>>();
-    refs.sort_by_key(|r| {
-        std::cmp::Reverse(
-            body.split_whitespace()
-                .filter(|w| text(r, "name").contains(w) || text(r, "body").contains(w))
-                .count(),
-        )
-    });
-    for v in refs.into_iter().take(4) {
-        out.push_str(&format!(
-            "\n【项目资料 {}】\n{}",
-            text(v, "name"),
-            text(v, "body").chars().take(8000).collect::<String>()
-        ))
-    }
-    let recent=list(db,"SELECT substr(m.body,1,500) body FROM messages m JOIN chats c ON c.id=m.chat JOIN projects p ON p.id=c.folder WHERE c.folder=? AND p.recent=1 AND c.id<>? AND m.state='done' AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=m.id) ORDER BY m.id DESC LIMIT 8",params![folder,chat])?;
-    for r in recent.as_array().unwrap().iter().rev() {
-        out.push_str(&format!("\n【近期对话片段】{}", text(r, "body")))
-    }
-    Ok(out)
-}
-pub(crate) fn ledger(
-    db: &Connection,
-    mid: i64,
-    profile: &str,
-    model: &str,
-    tool: &str,
-    reply: &model::Reply,
-) -> Result<()> {
-    let settings = crate::store::pref(db, "prices")?;
-    let rate = &settings[format!("{profile}/{model}")];
-    let cached = reply
-        .cached
-        .unwrap_or(0)
-        .clamp(0, reply.input.unwrap_or(0).max(0));
-    let cost = if tool == "member" {
-        None
-    } else {
-        reply.input.zip(reply.output).and_then(|(i, o)| {
-            Some(
-                ((i - cached) as f64 * rate["input"].as_f64()?
-                    + o as f64 * rate["output"].as_f64()?
-                    + cached as f64
-                        * rate["cached"].as_f64().or_else(|| rate["input"].as_f64())?)
-                    / 1_000_000.0,
-            )
-        })
-    };
-    let url = db
-        .query_row("SELECT url FROM profiles WHERE id=?", [profile], |r| {
-            r.get::<_, String>(0)
-        })
-        .unwrap_or_default();
-    let cost = if cost.is_none() && tool != "member" && rate.is_null() {
-        reply
-            .input
-            .zip(reply.output)
-            .and_then(|(i, o)| estimate(&url, model, i, o, cached))
-    } else {
-        cost
-    };
-    let divisor = if rate["unit"] == "CNY" {
-        crate::store::pref(db, "currency")?["rate"]
-            .as_f64()
-            .filter(|n| *n > 0.)
-            .unwrap_or(6.698593)
-    } else {
-        1.0
-    };
-    let cost = cost.map(|c| c / divisor + reply.tool_cost);
-    let provider = reqwest::Url::parse(&url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_default();
-    db.execute(
-        "INSERT INTO ledger VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        params![
-            id(),
-            mid,
-            now(),
-            profile,
-            provider,
-            model,
-            tool,
-            reply.input,
-            cached,
-            reply.output,
-            cost
-        ],
-    )
-    .map_err(err)?;
-    Ok(())
-}
-pub(crate) fn interval(at: i64, current: i64, minutes: i64) -> Option<i64> {
-    let period = minutes.clamp(1, 525600) * 60000;
-    at.checked_add((1 + (current.saturating_sub(at) / period).max(0)).checked_mul(period)?)
-}
-fn save_automatic_retry(db: &Connection, mid: i64, request: &V) -> Result<()> {
-    db.execute(
-        "INSERT INTO automatic_retries(mid,project,root,approval,paths) VALUES(?,?,?,?,?)",
-        params![
-            mid,
-            text(request, "agentProject"),
-            text(request, "agentRoot"),
-            text(request, "agentApproval"),
-            request["startPaths"].to_string()
-        ],
-    )
-    .map_err(err)?;
-    Ok(())
-}
-
-// An office retry keeps the selected template for generation, but editing its
-// text later must not turn a model decision into a user-selected template.
-fn preserve_workflow_origin(db: &Connection, mid: i64, source: i64) -> Result<()> {
-    db.execute(
-        "INSERT INTO automatic_workflows(mid)
-         SELECT m.id FROM messages m JOIN messages s ON s.id=?2
-         JOIN automatic_workflows w ON w.mid=s.id
-         WHERE m.id=?1 AND m.chat=s.chat AND m.workflow=s.workflow
-           AND m.user=0 AND s.state IN ('failed','stopped')",
-        params![mid, source],
-    )
-    .map_err(err)?;
-    Ok(())
-}
-
-fn retry_request(db: &Connection, mid: i64) -> Result<V> {
-    let rows = list(
-        db,
-        "SELECT m.chat,c.profile,c.folder,u.body,u.files,u.images,u.workflow,
-                x.profile original_profile,r.project,r.root,r.approval,r.paths,w.mid auto_workflow
-         FROM messages m JOIN chats c ON m.chat=c.id
-         JOIN messages u ON u.id=m.id-1 AND u.chat=m.chat AND u.user=1
-         LEFT JOIN extras x ON x.mid=m.id
-         LEFT JOIN automatic_workflows w ON w.mid=m.id
-         LEFT JOIN automatic_retries r ON r.mid=m.id
-           AND NOT EXISTS(SELECT 1 FROM chat_only WHERE mid=m.id)
-         WHERE m.id=? AND m.state IN ('failed','stopped') AND m.user=0
-           AND coalesce(x.tool,'')=''
-           AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=m.id)
-           AND NOT EXISTS(SELECT 1 FROM runs WHERE mid=m.id)",
-        [mid],
-    )?;
-    let row = &rows[0];
-    if row.is_null() {
-        return Err("此任务需在原会话中重新核对".into());
-    }
-    // Legacy rows may store an empty collection as SQL NULL or JSON null.
-    // A retry must never silently discard part of the original request.
-    const INVALID_ATTACHMENTS: &str =
-        "原消息的附件已损坏或格式不受支持，请重新编辑并核对附件后发送";
-    let decode = |raw: &V| -> Result<Vec<V>> {
-        if raw.is_null() {
-            return Ok(Vec::new());
-        }
-        let encoded = raw.as_str().ok_or(INVALID_ATTACHMENTS)?;
-        let items = serde_json::from_str::<Option<Vec<V>>>(encoded)
-            .map_err(|_| INVALID_ATTACHMENTS)?
-            .unwrap_or_default();
-        if items.len() > 4 {
-            return Err("原消息的附件数量超限，请重新编辑，每轮最多四份资料和四张图片".into());
-        }
-        Ok(items)
-    };
-    let files = decode(&row["files"])?;
-    let images = decode(&row["images"])?;
-    if files
-        .iter()
-        .any(|file| text(file, "name").trim().is_empty() || !file["text"].is_string())
-        || images.iter().any(|image| {
-            let data = text(image, "data");
-            !matches!(text(image, "mediaType"), "image/png" | "image/jpeg")
-                || data.trim().is_empty()
-                || data.len() > 4_194_304
-        })
-    {
-        return Err(INVALID_ATTACHMENTS.into());
-    }
-    let mut request = json!({
-        "id":row["chat"], "profile":row["profile"], "body":row["body"],
-        "workflow":row["workflow"], "files":files, "images":images
-    });
-    if !row["auto_workflow"].is_null() {
-        request["retryWorkflowFrom"] = row["auto_workflow"].clone();
-    } else if row["workflow"].is_null() {
-        if row["project"].is_null() {
-            // Preserve explicit chat-only mode. Legacy requests with unknown
-            // routing must not acquire tool permissions on retry either.
-            request["codeAgent"] = false.into();
-        } else {
-            if row["profile"] != row["original_profile"] || row["folder"] != row["project"] {
-                return Err("会话项目或模型连接已变化，请回原会话核对后重新发送".into());
-            }
-            // start() rechecks the saved root and approval under the write
-            // lock and issues a fresh decision ticket. Never replay an action.
-            request["autoProject"] = true.into();
-            request["agentProject"] = row["project"].clone();
-            request["agentRoot"] = row["root"].clone();
-            request["agentApproval"] = row["approval"].clone();
-            request["startPaths"] = serde_json::from_str(text(row, "paths")).map_err(err)?;
-        }
-    }
-    Ok(request)
-}
-
-fn check_chat_retry(db: &Connection, mid: i64, chat: &str, profile: &str) -> Result<()> {
-    let current: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages m
-         JOIN extras x ON x.mid=m.id AND x.tool='' AND x.profile=?3
-         JOIN chats c ON c.id=m.chat AND c.profile=?3
-         WHERE m.id=?1 AND m.chat=?2 AND m.state='failed'
-         AND m.id=(SELECT max(id) FROM messages WHERE chat=?2))",
-            params![mid, chat, profile],
-            |r| r.get(0),
-        )
-        .map_err(err)?;
-    if !current {
-        return Err("会话或模型连接已变化，请核对后重新发送".into());
-    }
-    Ok(())
-}
-
-pub fn retry(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
-    let mid = a["mid"].as_i64().unwrap_or(0);
-    if let Some(chat) = a["fromChat"].as_str() {
-        check_chat_retry(db, mid, chat, text(a, "profile"))?;
-    }
-    let request = retry_request(db, mid)?;
-    start(app, db, &request)
-}
-
-// Legacy rate snapshot from 488c705. Unknown hosts and models remain unpriced.
-fn estimate(url: &str, model: &str, input: i64, output: i64, cached: i64) -> Option<f64> {
-    use chrono::Timelike;
-    let parts = if model.len() > 11
-        && model.as_bytes()[model.len() - 11] == b'-'
-        && chrono::NaiveDate::parse_from_str(&model[model.len() - 10..], "%Y-%m-%d").is_ok()
-    {
-        &model[..model.len() - 11]
-    } else {
-        model
-    };
-    let (first, read, last) = match url {
-        "https://api.openai.com/v1" if input <= 272000 => match parts {
-            "gpt-6.3-astra" | "gpt-6.2-astra" => (8., 0.4, 40.),
-            "gpt-6.2-sol" | "gpt-6.1-sol" => (2., 0.1, 10.),
-            "gpt-6.1-terra" => (1., 0.05, 5.),
-            "gpt-6-luna" => (0.1, 0.01, 0.5),
-            "gpt-6-sol" => (2., 0.2, 10.),
-            "gpt-6-astra" => (10., 1., 50.),
-            "gpt-5.6-sol" | "gpt-5.5" => (5., 0.5, 30.),
-            "gpt-5.6-terra" => (2., 0.2, 12.),
-            "gpt-5.6-luna" => (0.2, 0.02, 1.2),
-            "gpt-5.4" => (2.5, 0.25, 15.),
-            _ => return None,
-        },
-        "https://api.anthropic.com/v1" => match parts {
-            "claude-sonnet-4-6" | "claude-sonnet-4-5" => (3., 0.3, 15.),
-            "claude-haiku-4-5" => (1., 0.1, 5.),
-            "claude-opus-4-5" | "claude-opus-4-6" | "claude-opus-4-7" | "claude-opus-4-8"
-            | "claude-opus-5" => (5., 0.5, 25.),
-            "claude-sonnet-5" => (2., 0.2, 10.),
-            "claude-fable-5" => (10., 1., 50.),
-            _ => return None,
-        },
-        "https://generativelanguage.googleapis.com/v1beta"
-        | "https://generativelanguage.googleapis.com/v1" => match parts {
-            "gemini-4-carbon" => (4., 0.2, 20.),
-            "gemini-3.5-flash-lite" => (0.3, 0.03, 2.5),
-            "gemini-3.1-pro-preview" if input > 200000 => (4., 0.4, 18.),
-            "gemini-3.1-pro-preview" => (2., 0.2, 12.),
-            "gemini-3-flash-preview" => (0.5, 0.05, 3.),
-            _ => return None,
-        },
-        "https://api.deepseek.com" | "https://api.deepseek.com/v1" => {
-            let t = chrono::Utc::now();
-            let peak = t.weekday().number_from_monday() <= 5 && matches!(t.hour(),1..=3|6..=9);
-            match parts {
-                "deepseek-flash" | "deepseek-v4-flash" => {
-                    if peak {
-                        (0.30, 0.006, 1.20)
-                    } else {
-                        (0.15, 0.003, 0.60)
-                    }
-                }
-                "deepseek-v4-pro" => {
-                    if peak {
-                        (1.32, 0.044, 3.96)
-                    } else {
-                        (0.66, 0.022, 1.98)
-                    }
-                }
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    Some(
-        ((input - cached) as f64 * first + cached as f64 * read + output as f64 * last)
-            / 1_000_000.,
-    )
-}
-pub fn voice_usage(db: &Connection, a: &V) -> Result<V> {
-    let mut reply = model::Reply::default();
-    reply.input = a["input"].as_i64();
-    reply.output = a["output"].as_i64();
-    reply.cached = a["cached"].as_i64();
-    ledger(db, 0, text(a, "id"), text(a, "model"), "voice", &reply)?;
-    Ok(V::Null)
 }

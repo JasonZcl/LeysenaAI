@@ -137,7 +137,9 @@ export async function checkSubagents({
         if (state !== "stopped") {
           // One decision, one delegation, one final answer, plus each child's
           // own model calls. The fixture bills 8 input / 4 output per request.
-          const calls = 3 + count * (steps + 1);
+          // On failure the parent also asks to repeat the batch once. It
+          // gets a correction without creating or billing any more children.
+          const calls = 3 + count * (steps + 1) + (state === "failed" ? 1 : 0);
           const messages = await api<Msg[]>("messages", { id: run.id });
           const parent = messages.find((row) => row.id === run.mid);
           if (

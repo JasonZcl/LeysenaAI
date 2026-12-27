@@ -1,14 +1,22 @@
 import { checkInterruptedTask, checkProjectImages, checkWorkspace } from "./smoke-workspace";
 import { checkAgentTabs } from "./smoke-agent-tabs";
+import { backgroundFrames } from "./smoke-frames";
 import { api, type Meta, type Msg, type Chat, readFile } from "./core";
 import { displayProjectPath } from "./project-progress";
 import type { ApprovalMode } from "./approval";
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// WebKit may clamp every background timer to a second. Keep the test
+// driver's polling clock independent of the application's own timers.
+const sleep = (ms: number) =>
+  document.hidden
+    ? api("testDelay", { ms })
+    : new Promise<void>((resolve) => setTimeout(resolve, ms));
 export async function run() {
   const previewModelOptions = await api<boolean>("testPreview");
   const previewMode = await api<string>("testPreviewMode");
+  backgroundFrames();
   let previewReady = false;
   const milestones: string[] = [];
+  let lastProgress = performance.now();
   const report = (point: string) =>
     api("testReport", {
       point,
@@ -16,14 +24,23 @@ export async function run() {
       frontendMs: Math.round(performance.now()),
       window: [innerWidth, innerHeight],
       rendered: document.querySelectorAll("article").length,
+      hidden: document.hidden,
+      running: !!document.getElementById("pause"),
       overflow: document.body.scrollWidth > innerWidth,
     });
   const wait = async (check: () => boolean | Promise<boolean>, msg: string) => {
     for (let i = 0; i < 160; i++) {
       if (await check()) {
         milestones.push(msg);
+        // Report real progress even when none of the individual steps stalls.
+        // WebKit can throttle a background run far beyond its foreground time.
+        if (!previewMode && performance.now() - lastProgress > 12_000) {
+          await report("passed " + msg);
+          lastProgress = performance.now();
+        }
         return;
       }
+      if (i === 30) await report("waiting for " + msg);
       await sleep(50);
     }
     throw Error(
@@ -224,6 +241,11 @@ export async function run() {
     if ((await api<string>("pref", { id: "approval" })) !== expected)
       throw Error("approval preference and composer disagree");
   };
+  async function send(prompt: string) {
+    set(document.querySelector<HTMLTextAreaElement>("#prompt")!, prompt);
+    await sleep(80);
+    document.getElementById("send")!.click();
+  }
   const checkFind = async () => {
     const pane = () =>
       document.querySelector<HTMLElement>(
@@ -264,6 +286,8 @@ export async function run() {
     pane().scrollTop += 75;
     await wait(() => Math.abs(reading() + 75) < 3, "chat-read-offset");
     await sleep(100);
+    if (Math.abs(reading() + 75) > 3)
+      throw Error("search jumped back after scrolling");
     document.querySelector<HTMLButtonElement>("button.new")!.click();
     await wait(() => !pane(), "chat-read-depart");
     button("性能测试长会话")!.click();
@@ -298,15 +322,70 @@ export async function run() {
       !button("使用 API 密钥连接");
     await wait(() => cleanChat() && !!button("模型连接"), "home");
     await report("home");
-    if (previewMode === "chat-retry") {
+    if (previewMode === "sidebar-pages") {
+      const entries = () =>
+        [...document.querySelectorAll<HTMLButtonElement>(".entry .grow")].map(
+          (node) => node.title,
+        );
+      await api("seedSidebar");
+      await wait(
+        () => entries().length === 50 && !!button("更多会话"),
+        "sidebar-first-page",
+      );
+      button("更多会话")!.click();
+      await wait(() => entries().length === 100, "sidebar-second-page");
+      await api("pin", { id: "sidebar-001" });
+      // A new chat in the background causes both the order and the page
+      // boundary to change. The loaded range must stay visible.
+      await api("seedLong", { profile: "" });
+      await wait(
+        () =>
+          entries()[0] === "性能测试长会话" && entries()[1] === "分页会话 001",
+        "sidebar-background-refresh",
+      );
+      const rows = entries();
+      if (
+        rows.length !== 100 ||
+        new Set(rows).size !== 100 ||
+        rows.at(-1) !== "分页会话 023"
+      )
+        throw Error("lost expanded sidebar rows: " + rows.length);
+      const search = document.querySelector<HTMLInputElement>(
+        'input[placeholder="搜索项目、分组和会话"]',
+      )!;
+      set(search, "分页会话");
+      await wait(
+        () => entries().length === 50 && entries()[1] === "分页会话 120",
+        "sidebar-new-filter",
+      );
+      set(search, "");
+      await wait(
+        () => entries().length === 50 && entries()[0] === "性能测试长会话",
+        "sidebar-clear-filter",
+      );
+      await report("ok");
+      return;
+    }
+    if (previewMode === "chat-scroll") {
+      const profile = await api<string>("saveProfile", {
+        name: "Local",
+        url: "http://127.0.0.1:42971/v1",
+        protocol: "chat",
+        model: "offline-test",
+      });
+      await checkLongChat(profile);
+      return;
+    }
+    if (previewMode === "chat-retry" || previewMode === "chat-recovery") {
+      const recovery = previewMode === "chat-recovery";
       const profile = await api<string>("saveProfile", {
         name: "重试验证",
         url: "http://127.0.0.1:42971/v1",
         protocol: "chat",
-        model: "chat-retry",
+        model: previewMode,
       });
-      const body = "模拟网关错误" + Date.now();
-      const { id } = await api<{ id: string }>("send", {
+      const body = (recovery ? "模拟流式中断" : "模拟网关错误") + Date.now();
+      const { id, mid } = await api<{ id: string; mid: number }>("send", {
         profile,
         body,
         codeAgent: false,
@@ -315,10 +394,45 @@ export async function run() {
       button(body)!.click();
       const retry = () =>
         document.querySelector<HTMLButtonElement>("[data-chat-retry]");
-      await wait(
-        () => !!retry() && document.body.innerText.includes("HTTP 502 · 网关"),
-        "retry-error",
-      );
+      if (recovery) {
+        // The backend deliberately omits the second notification. The model
+        // stays connected and silent, so only a local snapshot can fill it.
+        const expected = "第一段🌍第三段";
+        await wait(
+          () => document.querySelector(".bot .plain")?.textContent === expected,
+          "stream-gap-recovered",
+        );
+        const count = (await api<Record<string, number>>("testReadCounts"))[
+          "streamSnapshot:" + id
+        ];
+        if (!count || count > 2) throw Error("unexpected snapshot requests");
+        if (
+          (await api("streamSnapshot", { id, mid: mid - 1 })) !== null ||
+          (await api("streamSnapshot", { id: "other", mid })) !== null
+        )
+          throw Error("snapshot crossed conversation or turn");
+        document.getElementById("pause")!.click();
+        await wait(
+          async () =>
+            !!document.querySelector('#pause[title="继续接收"]') &&
+            (await api<number>("testCheckpointBytes", { mid })) ===
+              new TextEncoder().encode(expected).length,
+          "paused-checkpoint-saved",
+        );
+        document.getElementById("send")!.click();
+        await wait(
+          () => !!retry() && document.body.innerText.includes("已停止生成"),
+          "stopped-retry-available",
+        );
+        if ((await api<number>("testCheckpointBytes", { mid })) !== 0)
+          throw Error("settled reply retained a checkpoint");
+      } else {
+        await wait(
+          () =>
+            !!retry() && document.body.innerText.includes("HTTP 502 · 网关"),
+          "retry-error",
+        );
+      }
       const prompt = document.querySelector<HTMLTextAreaElement>("#prompt")!;
       set(prompt, "不应覆盖草稿");
       retry()!.click();
@@ -331,21 +445,57 @@ export async function run() {
       await wait(() => !!confirmation(), "retry-confirm-accept");
       confirmButton("accept").click();
       await wait(
-        () => !retry() && document.body.innerText.includes("已收到原始请求"),
+        () =>
+          !retry() &&
+          !document.querySelector("#pause") &&
+          document.body.innerText.includes("已收到原始请求"),
         "retry-recovered",
       );
       const rows = await api<Msg[]>("messages", { id });
       if (
         rows.length !== 4 ||
         rows[2].body !== body ||
+        rows[3].state !== "done" ||
         !rows[3].chatOnly ||
         prompt.value !== "不应覆盖草稿"
       )
         throw Error("retry changed mode or draft");
+      if (!recovery) {
+        // A failed ledger insert rolls back the previously written reply.
+        // Exercise native recovery with a short answer and no checkpoint.
+        await api("testRejectLedger");
+        const saved = await api<{ mid: number }>("send", {
+          id,
+          profile,
+          body: "模拟用量记录失败",
+          codeAgent: false,
+        });
+        await wait(
+          () =>
+            document
+              .querySelector(`article[data-message-id="${saved.mid}"]`)
+              ?.textContent?.includes("已保留回复") === true,
+          "failed-ledger-settled",
+        );
+        const result = (await api<Msg[]>("messages", { id })).at(-1);
+        if (
+          result?.state !== "done" ||
+          result.canRetry ||
+          retry() ||
+          result.body !== "这条短回复需要完整保留" ||
+          !result.notice.includes("已保留回复") ||
+          prompt.value !== "不应覆盖草稿"
+        )
+          throw Error("lost reply after ledger failure");
+        await wait(
+          () => document.body.innerText.includes(result.body),
+          "failed-ledger-visible-reply",
+        );
+      }
       await report("ok");
       return;
     }
-    if (previewMode === "chat-find") {
+    if (previewMode === "chat-find" || previewMode === "chat-sync") {
       const profile = await api<string>("saveProfile", {
         name: "Local",
         url: "http://127.0.0.1:42971/v1",
@@ -355,9 +505,69 @@ export async function run() {
       await api("seedLong", { profile });
       await wait(() => !!button("性能测试长会话"), "seed-400");
       button("性能测试长会话")!.click();
+      if (previewMode === "chat-sync") {
+        const prompt = () =>
+          document.querySelector<HTMLTextAreaElement>("#prompt")!;
+        const retry = () =>
+          document.querySelector<HTMLButtonElement>(".chatReadError button");
+        await wait(
+          () => !!retry() && !!document.querySelector("#send:disabled"),
+          "chat-read-failure",
+        );
+        set(prompt(), "保留草稿，不要发送");
+        retry()!.click();
+        await wait(
+          () =>
+            !retry() &&
+            (!!document.querySelector("#pause") ||
+              document.body.innerText.includes("第400条")),
+          "chat-read-retry",
+        );
+        window.dispatchEvent(new Event("focus"));
+        await wait(
+          () =>
+            !document.querySelector("#pause") &&
+            document.body.innerText.includes("第400条"),
+          "chat-missed-completion",
+        );
+        const reads = async () =>
+          (await api<Record<string, number>>("testReadCounts"))[
+            "messages:long"
+          ];
+        const count = await reads();
+        window.dispatchEvent(new Event("focus"));
+        await sleep(250);
+        const after = await reads();
+        if (count !== 3 || after !== count)
+          throw Error("unexpected chat read counts " + count + "/" + after);
+        if (prompt().value !== "保留草稿，不要发送")
+          throw Error("lost draft after recovery");
+        await report("ok");
+        return;
+      }
       await wait(
         () => document.body.innerText.includes("第400条"),
         "long-last",
+      );
+      const pane = document.querySelector<HTMLElement>(
+        ".messages [data-virtuoso-scroller]",
+      )!;
+      const input = document.querySelector<HTMLTextAreaElement>("#prompt")!;
+      const height = pane.clientHeight;
+      const pinned = () =>
+        Math.abs(pane.scrollHeight - pane.clientHeight - pane.scrollTop) <= 2 &&
+        !document.querySelector(".messages .latest");
+      await wait(pinned, "history-initial-bottom");
+      await sleep(350);
+      set(input, "测试输入框高度\n".repeat(10));
+      await sleep(240);
+      if (pane.clientHeight >= height || !pinned())
+        throw Error("composer expansion covered the latest message");
+      milestones.push("history-typing");
+      set(input, "");
+      await wait(
+        () => pane.clientHeight === height && pinned(),
+        "history-clear",
       );
       await checkFind();
       await report("ok");
@@ -1535,11 +1745,6 @@ export async function run() {
       (x) => x.url === "http://127.0.0.1:42971/v1",
     );
     if (!p || p.url !== "http://127.0.0.1:42971/v1") throw Error("bad profile");
-    async function send(prompt: string) {
-      set(document.querySelector<HTMLTextAreaElement>("#prompt")!, prompt);
-      await sleep(80);
-      document.getElementById("send")!.click();
-    }
     const manualModelField = () =>
       quickPopover()?.querySelector<HTMLInputElement>(
         'input[aria-label="自定义模型 ID"]',
@@ -2033,6 +2238,14 @@ export async function run() {
     const run = await api<{ id: string; mid: number }>("runJob", {
       id: job.id,
     });
+    const deliverySignal = async (op: "ready" | "finish") =>
+      (
+        await api<{ status: number }>("testProxy", {
+          mode: "direct",
+          endpoint: "http://127.0.0.1:42971/delivery/" + op,
+        })
+      ).status === 200;
+    await wait(() => deliverySignal("ready"), "scheduled-request-started");
     const temporary = await api<string>("bindPlans", { ids: [job.id] });
     let concurrent = false;
     try {
@@ -2040,6 +2253,7 @@ export async function run() {
       concurrent = true;
     } catch {}
     if (concurrent) throw Error("duplicate scheduled run");
+    if (!(await deliverySignal("finish"))) throw Error("delivery ended early");
     await finished(run.mid);
     if ((await api<Msg[]>("messages", { id: temporary })).length)
       throw Error("delivery rebound during execution");
@@ -3886,6 +4100,7 @@ export async function run() {
     const cancel = await api<{ id: string; mid: number }>("runJob", {
       id: job.id,
     });
+    await wait(() => deliverySignal("ready"), "scheduled-cancel-ready");
     let stale = false;
     try {
       await api("stop", { id: cancel.id, mid: run.mid });
@@ -3907,7 +4122,15 @@ export async function run() {
     )
       throw Error("paused job reactivated");
     milestones.push("run-specific-cancel");
-    await api("seedLong", { profile: p.id });
+    await checkLongChat(p.id);
+  } catch (e) {
+    await report("error " + String(e));
+    await sleep(750);
+  } finally {
+    if (!previewReady) await api("testExit");
+  }
+  async function checkLongChat(profile: string) {
+    await api("seedLong", { profile });
     await wait(() => !!button("性能测试长会话"), "seed-400");
     const t = performance.now();
     button("性能测试长会话")!.click();
@@ -3959,8 +4182,29 @@ export async function run() {
     set(prompt, "多行输入\n".repeat(10));
     await sleep(240);
     checkBottom("long-chat-composer-resized");
-    messagePanel().scrollTop -= 180;
-    await wait(() => !!latestButton(), "long-chat-browse-earlier");
+    const scrollUp = (distance: number) => {
+      const view = messagePanel();
+      // An untrusted wheel event reports intent but does not scroll WebKit.
+      view.dispatchEvent(new WheelEvent("wheel", { deltaY: -distance }));
+      view.scrollTop -= distance;
+    };
+    // Queue a bottom alignment, then scroll before WebKit delivers the
+    // corresponding scroll event. The next frame must respect the new top.
+    const panel = messagePanel();
+    const defer = (event: Event) => event.stopImmediatePropagation();
+    panel.addEventListener("scroll", defer, true);
+    try {
+      set(prompt, prompt.value + "继续输入");
+      scrollUp(180);
+      await new Promise(requestAnimationFrame);
+    } finally {
+      panel.removeEventListener("scroll", defer, true);
+      panel.dispatchEvent(new Event("scroll"));
+    }
+    await wait(
+      () => !!latestButton() && bottomDistance() >= 175,
+      "long-chat-browse-earlier",
+    );
     await send("长会话滚动验证");
     await wait(
       () =>
@@ -3978,7 +4222,7 @@ export async function run() {
     );
     await sleep(180);
     checkBottom("long-chat-follows-stream");
-    messagePanel().scrollTop -= 160;
+    scrollUp(160);
     await wait(() => !!latestButton(), "long-chat-stream-detached");
     await wait(
       () => streaming().includes("滚动测试第4段"),
@@ -4009,10 +4253,5 @@ export async function run() {
     await sleep(350);
     await report("ok");
     await sleep(2500);
-  } catch (e) {
-    await report("error " + String(e));
-    await sleep(750);
-  } finally {
-    if (!previewReady) await api("testExit");
   }
 }

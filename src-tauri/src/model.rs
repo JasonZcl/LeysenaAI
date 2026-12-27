@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
+mod responses;
+
 fn http_error(status: u16) -> String {
     let reason = match status {
         401 | 403 => "请检查 API 密钥及权限",
@@ -573,6 +575,7 @@ pub struct Reply {
     done: bool,
     action_complete: bool,
     action_blocked: bool,
+    responses: responses::Output,
 }
 impl Reply {
     pub fn action_complete(&self) -> bool {
@@ -588,6 +591,12 @@ impl Reply {
             v
         };
         let completed = response["status"] == "completed";
+        let incomplete_item = |item: &V| {
+            !item["status"].is_null() && item["status"] != "completed"
+                || item["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|part| part["type"] == "refusal"))
+        };
         let reasons = [
             (&c["finish_reason"], "stop"),
             (&gem["finishReason"], "STOP"),
@@ -608,7 +617,11 @@ impl Reply {
                     | "response.incomplete"
                     | "response.cancelled"
                     | "response.canceled"
+                    | "response.refusal.delta"
+                    | "response.refusal.done"
             )
+            || v["part"]["type"] == "refusal"
+            || ty == "response.output_item.done" && incomplete_item(&v["item"])
             || [v, &v["response"]].iter().any(|object| {
                 matches!(
                     text(object, "status"),
@@ -620,14 +633,9 @@ impl Reply {
             || !c["delta"]["refusal"].is_null()
             || !v["promptFeedback"]["blockReason"].is_null()
             || completed
-                && response["output"].as_array().is_some_and(|items| {
-                    items.iter().any(|item| {
-                        !item["status"].is_null() && item["status"] != "completed"
-                            || item["content"].as_array().is_some_and(|parts| {
-                                parts.iter().any(|part| part["type"] == "refusal")
-                            })
-                    })
-                });
+                && response["output"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(incomplete_item));
         self.action_complete |= completed
             || reasons
                 .iter()
@@ -686,15 +694,19 @@ impl Reply {
         self.done |= matches!(ty, "response.completed" | "message_stop")
             || !c["finish_reason"].is_null()
             || !gem["finishReason"].is_null();
-        let mut s = match ty {
-            "response.output_text.delta" => text(&v, "delta"),
-            "content_block_delta" => text(&v["delta"], "text"),
-            _ => c["delta"]["content"]
+        let mut s = if ty.starts_with("response.") || v["output"].is_array() {
+            self.responses
+                .accept(&v, &self.body)
+                .inspect_err(|_| self.action_blocked = true)?
+        } else if ty == "content_block_delta" {
+            text(&v["delta"], "text").to_owned()
+        } else {
+            c["delta"]["content"]
                 .as_str()
                 .or(c["message"]["content"].as_str())
-                .unwrap_or(""),
-        }
-        .to_string();
+                .unwrap_or("")
+                .to_owned()
+        };
         for x in gem["content"]["parts"]
             .as_array()
             .into_iter()
@@ -706,11 +718,6 @@ impl Reply {
         if self.body.is_empty() && s.is_empty() {
             for x in obj["content"].as_array().into_iter().flatten() {
                 s.push_str(text(x, "text"))
-            }
-            for x in obj["output"].as_array().into_iter().flatten() {
-                for part in x["content"].as_array().into_iter().flatten() {
-                    s.push_str(text(part, "text"))
-                }
             }
         }
         if !s.is_empty() {

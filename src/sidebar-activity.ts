@@ -1,5 +1,6 @@
 export type ActiveChat = {
   id: string;
+  mid: number;
   folder: string | null;
   secondary: string | null;
   waiting: number;

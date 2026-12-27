@@ -74,8 +74,14 @@ fn setup_workspace(db: &rusqlite::Transaction<'_>) -> Result<()> {
  CREATE TABLE IF NOT EXISTS archive(mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,name TEXT,data BLOB);
  ").map_err(err)?;
     db.execute_batch(include_str!("upgrade.sql")).map_err(err)?;
-    db.execute("UPDATE messages SET state='stopped',notice='上次运行被中断' WHERE state='running'", [])
-        .map_err(err)?;
+    db.execute(
+        "UPDATE messages SET state='stopped', notice=CASE
+           WHEN EXISTS(SELECT 1 FROM reply_checkpoints WHERE mid=messages.id)
+             THEN '上次运行被中断，已保留部分回复'
+           ELSE '上次运行被中断' END WHERE state='running'",
+        [],
+    )
+    .map_err(err)?;
     crate::stock::migrate_legacy(db)?;
     crate::snippets::upgrade(db)?;
     sync_artifact_folders(db)
@@ -301,6 +307,59 @@ const CHAT_FIELDS: &str = "c.*,CASE WHEN json_valid(o.options) THEN json_extract
     CASE WHEN json_valid(o.options) THEN json_extract(o.options,'$.gatewayOptions') END gatewayOptions,
     (SELECT folder FROM groups WHERE chat=c.id) secondary";
 
+fn chat_page(db: &Connection, a: &V, folder: &str, term: &str, offset: i64) -> Result<V> {
+    let limit = a["limit"].as_i64().unwrap_or(50).clamp(1, 500);
+    let cols = format!(
+        "SELECT {CHAT_FIELDS},f.name AS folderName FROM chats c
+         LEFT JOIN chat_options o ON o.chat=c.id LEFT JOIN folders f ON f.id=c.folder"
+    );
+    let order = "ORDER BY c.pinned DESC,c.updated DESC,c.id DESC LIMIT ? OFFSET ?";
+    if !term.is_empty() {
+        return list(
+            db,
+            &format!(
+                "{cols} WHERE (?1='' OR c.folder=?1 OR EXISTS(
+                SELECT 1 FROM groups WHERE chat=c.id AND folder=?1))
+              AND (instr(lower(c.title),lower(?2)) OR instr(lower(f.name),lower(?2))
+                OR EXISTS(SELECT 1 FROM groups g JOIN folders gf ON gf.id=g.folder
+                          WHERE g.chat=c.id AND instr(lower(gf.name),lower(?2)))
+                OR EXISTS(SELECT 1 FROM visible_chat_messages m
+                          WHERE m.chat=c.id AND instr(lower(m.body),lower(?2))))
+              {order}"
+            ),
+            params![folder, term, limit, offset],
+        );
+    }
+    if !folder.is_empty() {
+        // Seek directly into both membership indexes. A primary chat beyond
+        // the requested prefix cannot enter the page by adding more candidates.
+        // IN also de-duplicates legacy rows with both memberships.
+        return list(
+            db,
+            &format!(
+                "{cols} WHERE c.id IN (
+                SELECT id FROM (
+                    SELECT id FROM chats WHERE coalesce(folder,'')=?1
+                    ORDER BY pinned DESC,updated DESC,id DESC LIMIT ?2
+                )
+                UNION ALL SELECT chat FROM groups WHERE folder=?1
+             ) {order}"
+            ),
+            params![folder, offset.saturating_add(limit), limit, offset],
+        );
+    }
+    let scope = if a["personal"] == true {
+        "WHERE coalesce(c.folder,'')='' AND NOT EXISTS(SELECT 1 FROM groups WHERE chat=c.id)"
+    } else {
+        ""
+    };
+    list(
+        db,
+        &format!("{cols} {scope} {order}"),
+        params![limit, offset],
+    )
+}
+
 pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     let op = text(a, "op");
     let key = text(a, "id");
@@ -518,17 +577,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
    "folders":list(db,"SELECT f.*,p.root,p.docs,p.recent FROM folders f LEFT JOIN projects p ON p.id=f.id ORDER BY f.name",[])?,
    "jobs":list(db,"SELECT j.*,p.minutes,p.delivery,p.docs,p.tool,x.project,x.locked,b.model fixedModel,b.service,b.service_model,EXISTS(SELECT 1 FROM legacy_quote_jobs q WHERE q.job=j.id AND q.prompt=j.prompt) quoteJob FROM jobs j LEFT JOIN plans p ON p.id=j.id LEFT JOIN job_context x ON x.job=j.id LEFT JOIN bindings b ON b.job=j.id ORDER BY at",[])?,
   })),
-  "chats"=>{
-   let cols=format!("SELECT {CHAT_FIELDS},f.name AS folderName FROM chats c LEFT JOIN chat_options o ON o.chat=c.id LEFT JOIN folders f ON f.id=c.folder");
-   let order="ORDER BY c.pinned DESC,c.updated DESC,c.id DESC LIMIT 50 OFFSET ?";
-   return if term.is_empty() && key.is_empty(){
-    let scope=if a["personal"]==true {"WHERE coalesce(c.folder,'')='' AND NOT EXISTS(SELECT 1 FROM groups WHERE chat=c.id)"}else{""};
-    list(db,&format!("{cols} {scope} {order}"),[offset])
-   }else{
-    list(db,&format!("{cols} WHERE (?1='' OR c.folder=?1 OR EXISTS(SELECT 1 FROM groups WHERE chat=c.id AND folder=?1)) AND (?2='' OR instr(lower(c.title),lower(?2)) OR instr(lower(f.name),lower(?2)) OR EXISTS(SELECT 1 FROM groups g JOIN folders gf ON gf.id=g.folder WHERE g.chat=c.id AND instr(lower(gf.name),lower(?2))) OR EXISTS(SELECT 1 FROM messages m WHERE m.chat=c.id AND instr(lower(m.body),lower(?2))
-      AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=m.id))) {order}"),params![key,term,offset])
-   }
-  }
+  "chats"=>return chat_page(db,a,key,term,offset),
   "chat"=>return list(db,&format!("SELECT {CHAT_FIELDS} FROM chats c LEFT JOIN chat_options o ON o.chat=c.id WHERE c.id=?"),[key]),
   "chatMatches"=>{
    if term.is_empty(){return Ok(json!([]))}
@@ -536,7 +585,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
    return list(db,"SELECT id,user,created,substr(body,max(1,pos-24),min(24,pos-1)) AS prefix,
     substr(body,pos,length(?2)) AS hit,substr(body,pos+length(?2),64) AS suffix
     FROM (SELECT id,user,created,body,instr(lower(body),lower(?2)) AS pos
-      FROM messages WHERE chat=?1 AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=messages.id))
+      FROM visible_chat_messages WHERE chat=?1)
     WHERE pos>0 ORDER BY id DESC LIMIT 50 OFFSET ?3",params![key,term,offset])
   }
   "messages"=>{
@@ -545,15 +594,14 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
    // interleaved with other chats and hidden analysis results.
    let before=if let Some(start)=after.or_else(||a["around"].as_i64()){
     let (lower,step)=if after.is_some(){(start.saturating_add(1),40)}else{(start,20)};
-    db.query_row("SELECT id FROM messages WHERE chat=? AND id>=? AND NOT EXISTS(
-     SELECT 1 FROM analysis_files WHERE mid=messages.id) ORDER BY id LIMIT 1 OFFSET ?",
+    db.query_row("SELECT id FROM visible_chat_messages WHERE chat=? AND id>=? ORDER BY id LIMIT 1 OFFSET ?",
      params![key,lower,step],|r|r.get::<_,i64>(0)).optional().map_err(err)?.unwrap_or(i64::MAX)
    }else{a["before"].as_i64().unwrap_or(i64::MAX)};
    // One extra visible row distinguishes a full final page without another query.
    let mut page=list(db,"SELECT * FROM (SELECT id,user,body,created,model,state,notice,workflow,coalesce((SELECT m.favorite FROM message_scope s JOIN messages m ON m.id=s.source WHERE s.mid=messages.id AND s.kind='delivery'),favorite) favorite,input,output,elapsed,
     (SELECT source FROM message_scope WHERE mid=messages.id AND kind='delivery') source,
     (SELECT receipt FROM code_reviews WHERE mid=messages.id) reviewId,
-    CASE WHEN state='failed' AND user=0 THEN
+    CASE WHEN state IN ('failed','stopped') AND user=0 THEN
       EXISTS(SELECT 1 FROM extras x JOIN chats c ON c.id=messages.chat AND c.profile=x.profile
         WHERE x.mid=messages.id AND x.tool='')
       AND NOT EXISTS(SELECT 1 FROM message_scope WHERE mid=messages.id)
@@ -586,7 +634,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
      ELSE 0 END) AS filenames,
     CASE WHEN json_valid(images) THEN json_array_length(images) ELSE 0 END AS pictures,
     (SELECT tool FROM extras WHERE mid=messages.id) tool
-    FROM messages WHERE chat=?1 AND id<?2 AND id>?3 AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=messages.id) ORDER BY id DESC LIMIT 41) ORDER BY id",params![key,before,after.unwrap_or(i64::MIN)," \t\n\r\u{b}\u{c}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}"])?;
+    FROM visible_chat_messages AS messages WHERE chat=?1 AND id<?2 AND id>?3 ORDER BY id DESC LIMIT 41) ORDER BY id",params![key,before,after.unwrap_or(i64::MIN)," \t\n\r\u{b}\u{c}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}"])?;
    if let V::Array(rows)=&mut page {
     let more=rows.len()>40;
     if more { rows.remove(0); }
@@ -594,8 +642,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
      // Forward pages are bounded to 40 rows before fetching. Check the
      // visible history preceding the cursor instead of relying on a 41st row.
      let has_older=if let Some(cursor)=after {
-      db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE chat=?1 AND id<=?2
-       AND NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=messages.id))",
+      db.query_row("SELECT EXISTS(SELECT 1 FROM visible_chat_messages WHERE chat=?1 AND id<=?2)",
        params![key,cursor],|r|r.get::<_,bool>(0)).map_err(err)?
      }else{more};
      first["hasOlder"]=has_older.into();
@@ -1171,6 +1218,44 @@ fn job_options_skip_damaged_sources_and_preserve_valid_choices() {
             profile
         );
     }
+}
+
+#[test]
+fn legacy_run_scope_looks_up_pairs_without_scanning_the_chat_for_every_message() {
+    let db = Connection::open_in_memory().unwrap();
+    setup(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO chats(id,title) VALUES('c','长会话'),('other','长会话');
+         WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<1000)
+         INSERT INTO messages(id,chat,user,body,state)
+           SELECT i,'c',i%2,'长会话','done' FROM seq;
+         UPDATE messages SET notice='定时投递 · 提醒' WHERE id=998;
+         UPDATE messages SET chat='other' WHERE id=995;
+         UPDATE messages SET body='不同的标题' WHERE id=993;
+         INSERT INTO message_scope(mid,kind,legacy_run) VALUES(992,'run','old-id');
+         INSERT INTO runs(id,mid,error) VALUES(1,1000,NULL),(2,998,NULL),(3,996,NULL),
+           (4,994,NULL),(5,992,NULL),(6,990,'失败');",
+    )
+    .unwrap();
+    // Count operations instead of relying on machine-dependent timing.
+    let sql = include_str!("upgrade.sql")
+        .split(';')
+        .find(|statement| statement.contains("SELECT u.id,'run' FROM runs"))
+        .unwrap();
+    let mut migration = db.prepare(sql).unwrap();
+    assert_eq!(migration.execute([]).unwrap(), 1);
+    let steps = migration.get_status(rusqlite::StatementStatus::VmStep);
+    assert!(steps < 10_000, "legacy plan lookup used {steps} VM steps");
+    assert_eq!(
+        list(
+            &db,
+            "SELECT mid FROM message_scope WHERE legacy_run IS NULL",
+            []
+        )
+        .unwrap(),
+        json!([{"mid":999}])
+    );
+    assert_eq!(migration.execute([]).unwrap(), 0);
 }
 
 #[test]
@@ -1881,9 +1966,45 @@ mod chat_timeline_tests {
                 let page = query(&mut db, &args).unwrap();
                 let rows = page.as_array().unwrap();
                 assert_eq!(rows.len(), size, "{args}");
-                actual.extend(rows.iter().map(|row| row["id"].as_str().unwrap().to_owned()));
+                actual.extend(
+                    rows.iter()
+                        .map(|row| row["id"].as_str().unwrap().to_owned()),
+                );
             }
             assert_eq!(actual, expected, "{args}");
+            args["offset"] = json!(0);
+            args["limit"] = json!(100);
+            let first_two = query(&mut db, &args).unwrap();
+            assert_eq!(first_two.as_array().unwrap().len(), 100);
+            assert_eq!(first_two[99]["id"], expected[99]);
+        }
+    }
+
+    #[test]
+    fn folder_pages_merge_primary_and_secondary_memberships_before_paging() {
+        let mut db = Connection::open_in_memory().unwrap();
+        setup(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO folders(id,kind) VALUES('g','group'),('p','project');
+             WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<150)
+             INSERT INTO chats(id,title,updated,pinned,folder)
+             SELECT printf('chat-%03d',i),'同名',i/5,i%17=0,CASE WHEN i<=110 THEN 'g' ELSE 'p' END FROM seq;
+             INSERT INTO groups(chat,folder) SELECT id,'g' FROM chats WHERE id>='chat-100' AND id<'chat-140';",
+        ).unwrap();
+        // A legacy row can be in the same group via both relations.
+        for offset in [0, 50, 100, 150] {
+            let rows = query(&mut db, &json!({"op":"chats","id":"g","offset":offset})).unwrap();
+            let expected = list(&db,
+                "SELECT id FROM chats WHERE id<'chat-140' ORDER BY pinned DESC,updated DESC,id DESC LIMIT 50 OFFSET ?",
+                [offset]).unwrap();
+            let ids = |rows: V| {
+                rows.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r["id"].clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(ids(rows), ids(expected));
         }
     }
 

@@ -702,11 +702,9 @@ pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
                     },
                 )?;
                 crate::account::chat(
-                    home.as_deref(),
-                    text(&bill, "email"),
+                    None,
+                    crate::account::Member::new(home.as_deref(), text(&bill, "email"), &p),
                     false,
-                    &p.model,
-                    &p.options,
                     &context,
                     sys,
                     &mut out,
@@ -852,6 +850,18 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    // A single TCP read need not contain all of the probe's headers.
+    async fn read_probe(stream: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !request.ends_with(b"\r\n\r\n") {
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0 && request.len() + read <= 16_384);
+            request.extend_from_slice(&chunk[..read]);
+        }
+        String::from_utf8(request).unwrap()
+    }
+
     #[tokio::test]
     async fn proxy_probe_preserves_endpoint_and_does_not_send_credentials() {
         for status in [421, 401] {
@@ -859,18 +869,9 @@ mod tests {
             let endpoint = format!("http://{}/v1/custom", listener.local_addr().unwrap());
             let server = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                loop {
-                    let mut chunk = [0u8; 1024];
-                    let read = stream.read(&mut chunk).await.unwrap();
-                    assert!(read > 0 && request.len() < 16384);
-                    request.extend_from_slice(&chunk[..read]);
-                    if request.ends_with(b"\r\n\r\n") {
-                        break;
-                    }
-                }
+                let request = read_probe(&mut stream).await;
                 stream.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-                String::from_utf8(request).unwrap()
+                request
             });
             let result = proxy_probe(&json!({"mode":"direct"}), "unused-proxy-secret", &endpoint)
                 .await
@@ -897,8 +898,9 @@ mod tests {
         let location = format!("http://{}/redirected", destination.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 4096];
-            stream.read(&mut request).await.unwrap();
+            assert!(read_probe(&mut stream)
+                .await
+                .starts_with("HEAD /v1 HTTP/1.1\r\n"));
             stream.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
         });
         let result = proxy_probe(&json!({"mode":"direct"}), "", &endpoint)

@@ -182,10 +182,36 @@ function interruptedProject(messages, res) {
 
 const failedOnce = new Set();
 export function mockProjectDecision(data, res) {
-  if (data.model === "chat-retry") {
+  if (data.model === "chat-retry" || data.model === "chat-recovery") {
     const input = data.messages.at(-1).content;
+    if (input === "模拟用量记录失败")
+      return stream(res, "这条短回复需要完整保留");
+    if (
+      data.messages.filter((message) => message.role === "user").length !== 1
+    ) {
+      res.writeHead(400);
+      res.end("duplicate user message on retry");
+      return true;
+    }
     if (!failedOnce.delete(input)) {
       failedOnce.add(input);
+      if (data.model === "chat-recovery") {
+        const chunk = (content) =>
+          res.write(
+            "data: " +
+              JSON.stringify({ choices: [{ delta: { content } }] }) +
+              "\n\n",
+          );
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        chunk("第一段");
+        const second = setTimeout(() => chunk("🌍"), 300);
+        const third = setTimeout(() => chunk("第三段"), 800);
+        res.on("close", () => {
+          clearTimeout(second);
+          clearTimeout(third);
+        });
+        return true;
+      }
       res.writeHead(502);
       res.end("fixture gateway failure");
       return true;

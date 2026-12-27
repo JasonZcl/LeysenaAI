@@ -4,6 +4,27 @@ CREATE TABLE IF NOT EXISTS message_scope(
  kind TEXT NOT NULL, legacy_run TEXT, source INTEGER REFERENCES messages(id) ON DELETE SET NULL
 );
 CREATE INDEX IF NOT EXISTS legacy_run ON message_scope(legacy_run);
+CREATE INDEX IF NOT EXISTS chat_folder_order
+ ON chats(coalesce(folder,''),pinned DESC,updated DESC,id DESC);
+CREATE INDEX IF NOT EXISTS group_members ON groups(folder,chat);
+-- Save only new, already displayed text. On restart the running -> stopped
+-- transition restores the last contiguous prefix, never a model control frame.
+CREATE TABLE IF NOT EXISTS reply_checkpoints(
+ mid INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+ start_byte INTEGER NOT NULL, chunk TEXT NOT NULL,
+ PRIMARY KEY(mid,start_byte)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS settle_reply_checkpoints AFTER UPDATE OF state ON messages
+WHEN OLD.state='running' AND NEW.state<>'running'
+ AND EXISTS (SELECT 1 FROM reply_checkpoints WHERE mid=NEW.id)
+BEGIN
+ UPDATE messages SET body=(
+   SELECT group_concat(chunk,'') FROM (
+     SELECT chunk FROM reply_checkpoints WHERE mid=NEW.id ORDER BY start_byte
+   )
+ ) WHERE id=NEW.id AND NEW.state IN ('failed','stopped') AND coalesce(NEW.body,'')='';
+ DELETE FROM reply_checkpoints WHERE mid=NEW.id;
+END;
 CREATE TABLE IF NOT EXISTS run_info(
  run INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
  legacy_id TEXT UNIQUE, state TEXT, elapsed INTEGER
@@ -78,10 +99,15 @@ BEGIN
  UPDATE runs SET mid=NULL, error=coalesce(nullif(error,''),'原会话已删除') WHERE mid=OLD.id;
 END;
 -- Earlier versions created a separate execution chat for each plan.
+-- SQLite keeps CROSS JOIN operands in this order. Start with actual runs
+-- and look up both message IDs, even before the database has statistics.
+-- Starting with the user rows can scan the same long chat once per prompt.
 INSERT OR IGNORE INTO message_scope(mid,kind)
- SELECT m.id,'run' FROM runs r JOIN messages m ON m.id=r.mid WHERE m.user=0 AND r.error IS NULL;
+ SELECT m.id,'run' FROM runs r CROSS JOIN messages m ON m.id=r.mid
+ WHERE m.user=0 AND r.error IS NULL;
 INSERT OR IGNORE INTO message_scope(mid,kind)
- SELECT u.id,'run' FROM runs r JOIN messages m ON m.id=r.mid JOIN messages u ON u.id=m.id-1 AND u.chat=m.chat AND u.user=1
+ SELECT u.id,'run' FROM runs r CROSS JOIN messages m ON m.id=r.mid
+ CROSS JOIN messages u ON u.id=m.id-1 AND u.chat=m.chat AND u.user=1
  WHERE r.error IS NULL AND EXISTS (SELECT 1 FROM chats c WHERE c.id=m.chat AND c.title=substr(u.body,1,28))
  AND NOT EXISTS(SELECT 1 FROM message_scope s WHERE s.mid=m.id AND s.legacy_run IS NOT NULL)
  AND coalesce(m.notice,'') NOT LIKE '定时投递 · %';
@@ -107,6 +133,23 @@ CREATE TABLE IF NOT EXISTS analysis_files(
  ordinal INTEGER, mid INTEGER UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
  PRIMARY KEY(source,ordinal)
 );
+-- Saved analysis files use message IDs for storage, but never take the
+-- place of a conversation turn in search, paging, retries or follow-ups.
+CREATE VIEW IF NOT EXISTS visible_chat_messages AS
+ SELECT m.* FROM messages m
+ WHERE NOT EXISTS(SELECT 1 FROM analysis_files WHERE mid=m.id);
+-- The prompt row is already marked done while its paired reply is running.
+-- Do not replay a failed prompt (or its files) on retry or in project excerpts.
+-- Keep unpaired legacy rows and never pair messages across conversations.
+CREATE VIEW IF NOT EXISTS completed_chat_messages AS
+ SELECT m.id,m.chat,m.user,m.body,m.files FROM visible_chat_messages m
+ WHERE m.state='done'
+   AND NOT EXISTS (SELECT 1 FROM message_scope WHERE mid=m.id)
+   AND NOT EXISTS (
+     SELECT 1 FROM messages reply
+     WHERE m.user=1 AND reply.id=m.id+1 AND reply.chat=m.chat
+       AND reply.user=0 AND reply.state<>'done'
+   );
 CREATE TABLE IF NOT EXISTS file_versions(
  mid INTEGER REFERENCES messages(id) ON DELETE CASCADE, revision INTEGER,
  data BLOB NOT NULL, created INTEGER, PRIMARY KEY(mid,revision)

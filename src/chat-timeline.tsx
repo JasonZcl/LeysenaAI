@@ -15,6 +15,7 @@ import { chatListComponents, useChatScroll, type Reading } from "./chat-scroll";
 import { refreshMessages } from "./chat-state";
 
 export type TimelineHandle = {
+  align: () => void;
   latest: () => void;
   locate: (mid: number) => void;
   favorite: (mid: number, value: number) => void;
@@ -162,6 +163,7 @@ export function ChatTimeline({
   }
 
   useImperativeHandle(ref, () => ({
+    align,
     latest,
     locate: (mid) => void locate({ mid, offset: 0 }, true),
     favorite: (mid, value) =>
@@ -190,9 +192,11 @@ export function ChatTimeline({
           totalListHeightChanged={align}
           data={rows}
           firstItemIndex={view.first}
+          // Virtuoso can retry its initial scroll after measuring Markdown.
+          // Every retry must include the offset within the saved message.
           initialTopMostItemIndex={
             anchor
-              ? { index: target, align: "start" }
+              ? { index: target, align: "start", offset: anchor.offset }
               : { index: "LAST", align: "end" }
           }
           computeItemKey={(_, m) => m.id}

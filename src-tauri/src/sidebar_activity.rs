@@ -11,7 +11,7 @@ pub fn snapshot(db: &Connection, runs: &[(String, i64, bool)]) -> Result<Value> 
     }
     list(
         db,
-        "SELECT c.id, c.folder, g.folder AS secondary, json_extract(a.value,'$[2]') AS stopping,
+        "SELECT c.id, m.id AS mid, c.folder, g.folder AS secondary, json_extract(a.value,'$[2]') AS stopping,
             coalesce((SELECT state='waiting' FROM agent_steps WHERE mid=m.id
                       ORDER BY seq DESC LIMIT 1),0) AS waiting
          FROM json_each(?1) a
@@ -45,7 +45,7 @@ mod tests {
         assert_eq!(snapshot(&db, &[]).unwrap(), json!([]));
         assert_eq!(
             snapshot(&db, &runs).unwrap(),
-            json!([{"id":"a","folder":"p","secondary":"g","waiting":1,"stopping":0}])
+            json!([{"id":"a","mid":1,"folder":"p","secondary":"g","waiting":1,"stopping":0}])
         );
         db.execute_batch(
             "UPDATE agent_steps SET state='approved';
