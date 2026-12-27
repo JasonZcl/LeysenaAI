@@ -7,13 +7,23 @@ use std::{
     future::Future,
     path::Path,
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-#[derive(Default)]
 struct Published {
     sequence: u64,
     body: String,
+    last_activity: Instant,
+}
+
+impl Default for Published {
+    fn default() -> Self {
+        Self {
+            sequence: 0,
+            body: String::new(),
+            last_activity: Instant::now(),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -28,11 +38,21 @@ impl LiveReply {
         let mut reply = self.published();
         reply.body.push_str(chunk);
         reply.sequence += 1;
+        reply.last_activity = Instant::now();
         reply.sequence
     }
 
-    pub fn sequence(&self) -> u64 {
-        self.published().sequence
+    // A heartbeat never needs to serialize or count the accumulated text.
+    pub fn activity(&self) -> (u64, u64) {
+        let reply = self.published();
+        (
+            reply.sequence,
+            reply.last_activity.elapsed().as_millis() as u64,
+        )
+    }
+
+    pub fn resumed(&self) {
+        self.published().last_activity = Instant::now();
     }
 
     pub fn snapshot(&self) -> Value {
@@ -107,6 +127,21 @@ fn checkpoint(
 mod tests {
     use super::*;
     use crate::store::{list, query, setup};
+
+    #[test]
+    fn idle_time_restarts_on_text_and_resume_without_changing_sequence() {
+        let live = LiveReply::default();
+        live.published().last_activity -= Duration::from_secs(60);
+        assert!(live.activity().1 >= 60_000);
+        assert_eq!(live.append("段落"), 1);
+        assert!(live.activity().1 < 30_000);
+        live.published().last_activity -= Duration::from_secs(60);
+        live.resumed();
+        let (sequence, idle) = live.activity();
+        assert_eq!(sequence, 1);
+        assert!(idle < 30_000);
+        assert_eq!(live.snapshot()["body"], "段落");
+    }
 
     fn seed(db: &Connection) {
         setup(db).unwrap();

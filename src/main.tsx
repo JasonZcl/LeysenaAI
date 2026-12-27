@@ -10,6 +10,8 @@ import { ProjectRun } from "./project-run";
 import { displayProjectPath } from "./project-progress";
 import { ChatStreams } from "./chat-stream";
 import { useChatFeed, useActiveTurnSync } from "./use-chat-feed";
+import { FollowupActions, FollowupQueue } from "./FollowupQueue";
+import { canQueueDuring, queuedDraft, type QueuedInput } from "./followups";
 import {
   isSubmittedDraft,
   leaveComposer,
@@ -69,6 +71,7 @@ import {
   sidebarActivity,
   type ActiveChat,
   type ChatState,
+  type HeldChat,
 } from "./sidebar-activity";
 import {
   confirm,
@@ -152,7 +155,7 @@ const jobsPage = 3;
 const logo = "/logo.png";
 const mod = navigator.platform.includes("Mac") ? "⌘" : "Ctrl+";
 const compactWindow = window.matchMedia("(max-width: 1079px)");
-type Overview = Meta & { activity?: ActiveChat[] };
+type Overview = Meta & { activity?: ActiveChat[]; held?: HeldChat[] };
 const init: Overview = { profiles: [], folders: [], jobs: [], paused: [] };
 type Pop =
   | "commands"
@@ -245,8 +248,8 @@ function App() {
     [tick, update] = useState(0);
   const [activityRevision, refreshActivity] = useState(0);
   const activity = React.useMemo(
-    () => sidebarActivity(meta.activity, meta.paused),
-    [meta.activity, meta.paused],
+    () => sidebarActivity(meta.activity, meta.paused, meta.held),
+    [meta.activity, meta.paused, meta.held],
   );
   const [chat, current] = useState<Chat | null>(null),
     [folder, group] = useState("");
@@ -382,6 +385,13 @@ function App() {
   const paused = meta.paused.includes(id);
   const activeFolder = meta.folders.find((f) => f.id === target);
   const autoProject = automaticProject(draft, activeFolder);
+  const followupBlocked = !canQueueDuring(generating)
+    ? "当前任务需单独完成，草稿可在结束后发送"
+    : !autoProject && !explicitPlainChat(draft)
+      ? "已指定工具或工作流，请在本轮结束后确认发送"
+      : chat?.profile !== profile?.id
+        ? "连接已变化，请在本轮结束后核对"
+        : "";
   const lastMessage = messages.at(-1);
   const browser = useBrowserPane();
   const activeLayer = useActiveLayer();
@@ -648,6 +658,9 @@ function App() {
     let live = true;
     void archive();
     const events = [
+      listen("outbox-changed", () => {
+        if (live) refreshActivity((value) => value + 1);
+      }),
       listen("agent-approval-changed", () => {
         if (live) refreshActivity((value) => value + 1);
       }),
@@ -840,19 +853,51 @@ function App() {
     }
   }
 
-  async function send() {
+  async function editQueued(item: number) {
+    if (sending || reading || pendingFiles.current) return;
+    if (hasComposerInput(draft))
+      return info("请先处理输入框中的草稿，再取回消息。");
+    const version = visit.current;
+    sendLock(true);
+    try {
+      const input = await api<QueuedInput>("editQueued", { id, item });
+      if (
+        version !== visit.current ||
+        idRef.current !== id ||
+        latestComposer.current.draft !== draft ||
+        pendingFiles.current
+      ) {
+        info("输入框已变化，这条消息仍保存在原会话的待发列表中。");
+        return;
+      }
+      const next = queuedDraft(input, target, activeFolder?.root);
+      if (input.startPaths?.length && !next.paths)
+        info("项目目录已变化，请重新选择要引用的文件。");
+      setSlashIndex(null);
+      write(next);
+      focus.current?.focus();
+      await api("removeQueued", { id, item });
+    } catch (error) {
+      info(String(error));
+    } finally {
+      sendLock(false);
+    }
+  }
+
+  async function send(interrupt = false) {
     if (
       feedUnavailable ||
       pendingFiles.current ||
       reading ||
       sending ||
       bindingProject ||
-      busy ||
       savingApproval ||
       restoringSuggestion !== undefined ||
       selectionPending.current.has(selectionKey)
     )
       return;
+    if (busy && followupBlocked) return info(followupBlocked);
+    if (interrupt && !busy) return;
     if (target && !activeFolder) {
       refresh();
       return info("正在核对当前项目，已保留输入内容。");
@@ -900,32 +945,38 @@ function App() {
           await api("discardReview", { ticket: ready.review.ticket });
       };
       if (!stillHere()) return discard();
-      const sent = await api<Change>("send", {
+      const sent = await api<Change>(busy ? "queueMessage" : "send", {
         ...ready.payload,
         reviewId: ready.review?.reviewId,
         id,
-        folder,
+        folder: target,
         profile: profile.id,
         selection,
+        ...(busy && { mid: activeMid, interrupt }),
       }).catch(async (e) => {
         await discard();
         throw e;
       });
-      if (ready.review?.reviewId)
+      if (!busy && ready.review?.reviewId)
         registerReview(sent.mid, ready.review, refresh);
       if (stillHere() || drafts.current.get(draftKey)?.draft === draft)
         drafts.current.delete(draftKey);
-      setSelections((previous) => {
-        if (previous[selectionKey] !== selection) return previous;
-        const next = { ...previous };
-        delete next[selectionKey];
-        return next;
-      });
+      if (!busy)
+        setSelections((previous) => {
+          if (previous[selectionKey] !== selection) return previous;
+          const next = { ...previous };
+          delete next[selectionKey];
+          return next;
+        });
       const activeKey = latestComposer.current.key;
       write((value) =>
         isSubmittedDraft(activeKey, value, draftKey, draft) ? empty() : value,
       );
       if (!stillHere()) return;
+      if (busy) {
+        focus.current?.focus();
+        return;
+      }
       if (!id) {
         const [c] = await api<Chat[]>("chat", { id: sent.id });
         if (!stillHere()) return;
@@ -941,6 +992,8 @@ function App() {
         await reload(id);
       }
       refresh();
+    } catch (error) {
+      info(String(error));
     } finally {
       sendLock(false);
     }
@@ -1501,6 +1554,21 @@ function App() {
   }
   const composer = (
     <div className={id ? "composeWrap" : "composeWrap newChat"}>
+      {id && (
+        <FollowupQueue
+          key={id}
+          id={id}
+          mid={activeMid}
+          disabled={
+            sending ||
+            !!reading ||
+            bindingProject ||
+            restoringSuggestion !== undefined
+          }
+          edit={editQueued}
+          info={info}
+        />
+      )}
       {budget && (
         <button className="danger" onClick={() => show("usage")}>
           {budget}
@@ -1682,15 +1750,17 @@ function App() {
           }}
           rows={id ? 2 : 3}
           placeholder={
-            draft.tool === "browser"
-              ? "输入网址或描述网页操作，例如：打开 http://localhost:5173/ 检查首页…"
-              : draft.workflow !== null
-                ? "输入要求或添加资料…"
-                : draft.tool && draft.tool !== "code"
-                  ? toolLabels[draft.tool] + "…"
-                  : activeFolder?.root && draft.codeAgent !== false
-                    ? "想在这个项目里做什么？"
-                    : "给 LeysenaAI 发消息…"
+            busy && !followupBlocked
+              ? "补充要求，按 Enter 排队发送…"
+              : draft.tool === "browser"
+                ? "输入网址或描述网页操作，例如：打开 http://localhost:5173/ 检查首页…"
+                : draft.workflow !== null
+                  ? "输入要求或添加资料…"
+                  : draft.tool && draft.tool !== "code"
+                    ? toolLabels[draft.tool] + "…"
+                    : activeFolder?.root && draft.codeAgent !== false
+                      ? "想在这个项目里做什么？"
+                      : "给 LeysenaAI 发消息…"
           }
           onPaste={(e) => {
             const files = Array.from(e.clipboardData.files);
@@ -1706,6 +1776,26 @@ function App() {
             setSlashIndex(null);
           }}
         />
+        {busy &&
+          !!(
+            draft.body.trim() ||
+            draft.files.length ||
+            draft.images.length
+          ) && (
+            <FollowupActions
+              disabled={
+                sending ||
+                !!reading ||
+                bindingProject ||
+                feedUnavailable ||
+                savingApproval ||
+                restoringSuggestion !== undefined ||
+                pendingSelectionKeys.includes(selectionKey)
+              }
+              blocked={followupBlocked}
+              send={send}
+            />
+          )}
         <div className="composeTools">
           <ComposerAdd
             key={id || "new:" + folder}

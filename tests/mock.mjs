@@ -1,3 +1,5 @@
+import { finishReads, mockReadProgress } from "./mock-read-progress.mjs";
+import { followupProbe, mockFollowups } from "./mock-followups.mjs";
 import http from "node:http";
 import { mockExternalBrowser } from "./mock-external-browser.mjs";
 import { exportPage, webExportModel } from "./mock-web-export.mjs";
@@ -18,6 +20,7 @@ import {
 // first only after the duplicate-run check; the second is cancelled by ID.
 let deliveryReply;
 const server = http.createServer((req, res) => {
+  if (req.method === "HEAD" && req.url === "/finish-reads") return finishReads(res);
   if (req.method === "HEAD" && req.url.startsWith("/delivery/")) {
     const pending = deliveryReply;
     if (pending && req.url === "/delivery/finish") {
@@ -30,6 +33,8 @@ const server = http.createServer((req, res) => {
     res.writeHead(pending ? 200 : 409);
     return res.end();
   }
+  if (req.method === "HEAD" && req.url.startsWith("/followups/"))
+    return followupProbe(req.url.slice("/followups/".length), res);
   if (req.method === "HEAD" && req.url.startsWith("/subagents/"))
     return subagentProbe(req.url.slice("/subagents/".length), res);
   if (req.url.startsWith("/web-export/")) return exportPage(req, res);
@@ -225,6 +230,8 @@ const server = http.createServer((req, res) => {
   req.on("data", (t) => (bytes += t));
   req.on("end", () => {
     const data = JSON.parse(bytes);
+    if (data.model === "read-progress") return mockReadProgress(data, res);
+    if (data.model === "followups") return mockFollowups(data, res);
     if (data.model === "subagents") return mockSubagents(data, res);
     if (data.model === "external-browser-test") return mockExternalBrowser(data, res);
     if (mockProjectDecision(data, res)) return;
@@ -600,12 +607,27 @@ const server = http.createServer((req, res) => {
                 ? 'export const sample = "' + "abcd".repeat(120) + '";\n'
                 : "export const count = " + index + ";\n",
           };
-        else if (index >= 10 && index < 29)
-          action = {
-            action: "read_file",
-            title: "核对测试结果 " + index,
-            path: "demo.rs",
-          };
+        else if (index >= 10 && index < 29) {
+          // Exercise 29 real operations with distinct evidence. The separate
+          // read-progress scenario verifies that identical reads terminate.
+          const files = [
+            ["demo.rs", "agent", "fixed"],
+            ["agent-ui-6.ts", "count", "= 6"],
+            ["agent-ui-7.ts", "sample", "abcd"],
+            ["agent-ui-8.ts", "count", "= 8"],
+            ["agent-ui-9.ts", "count", "= 9"],
+            ["src/AppSettings.tsx", "AppSettings", "null"],
+          ];
+          const checks = [
+            { action: "list_files", path: "src" },
+            ...files.flatMap(([path, name, value]) => [
+              { action: "read_file", path },
+              { action: "search", path, query: name },
+              { action: "search", path, query: value },
+            ]),
+          ];
+          action = { ...checks[index - 10], title: "核对测试结果 " + index };
+        }
         else if (index === 29)
           action = {
             action: "finish",

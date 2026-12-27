@@ -45,6 +45,7 @@ import {
   type Subagent,
 } from "./subagents";
 import "./chat-summary.css";
+import { ChildProgress } from "./ChildProgress";
 
 type Source = {
   mid: number;
@@ -371,6 +372,9 @@ function ChildRow({
         </span>
         <span className="summaryChildName">
           <strong title={child.name}>{child.name}</strong>
+          {status.state === "running" && !!child.mid && (
+            <ChildProgress mid={child.mid} id={child.id} />
+          )}
           <span title={child.currentStep || child.task}>
             {child.currentStep || child.task || "暂无分工说明"}
           </span>

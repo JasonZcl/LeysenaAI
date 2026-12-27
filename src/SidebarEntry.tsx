@@ -1,5 +1,6 @@
 import {
   LoaderCircle,
+  Mail,
   MessageSquare,
   MoreHorizontal,
   Pause,
@@ -12,6 +13,7 @@ import type { ChatState } from "./sidebar-activity";
 import "./sidebar-activity.css";
 
 const states = {
+  held: { icon: Mail, label: "有未发送的消息" },
   running: { icon: LoaderCircle, label: "正在运行" },
   waiting: { icon: ShieldAlert, label: "等待批准" },
   paused: { icon: Pause, label: "已暂停" },
@@ -29,6 +31,7 @@ export function ActivityIcon({ state }: { state?: ChatState }) {
 }
 
 export function folderActivity(name: string, state?: ChatState) {
+  if (state === "held") return `${name} · 有未发送的消息`;
   return state ? `${name} · 有会话${states[state].label}` : undefined;
 }
 

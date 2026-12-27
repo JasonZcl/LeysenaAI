@@ -9,9 +9,11 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) mod followups;
 mod live;
 
 pub struct Generation {
+    queued: bool,
     pub mid: i64,
     pub live: live::LiveReply,
     pub progress: crate::agent::Progress,
@@ -206,7 +208,50 @@ fn file_instructions(mode: &str) -> &'static str {
     }
 }
 
+fn valid_stored_attachments(files: &[V], images: &[V]) -> bool {
+    files
+        .iter()
+        .all(|file| !text(file, "name").trim().is_empty() && file["text"].is_string())
+        && images.iter().all(|image| {
+            let data = text(image, "data");
+            matches!(text(image, "mediaType"), "image/png" | "image/jpeg")
+                && !data.trim().is_empty()
+                && data.len() <= 4_194_304
+        })
+}
+
+fn validate_input(body: &str, files: &[V], images: &[V]) -> Result<()> {
+    if body.is_empty() && files.is_empty() && images.is_empty() {
+        return Err("请输入任务内容".into());
+    }
+    if body.chars().count()
+        + files
+            .iter()
+            .map(|f| text(f, "text").chars().count())
+            .sum::<usize>()
+        > 128000
+    {
+        return Err("正文与资料合计不能超过 128000 个字符".into());
+    }
+    if images.iter().any(|i| {
+        !matches!(text(i, "mediaType"), "image/jpeg" | "image/png")
+            || text(i, "data").len() > 4194304
+    }) {
+        return Err("图片格式应为 PNG 或 JPEG，每张不超过 3 MB".into());
+    }
+    Ok(())
+}
+
 pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
+    start_inner(app, db, a, None)
+}
+
+fn start_inner(
+    app: &AppHandle,
+    db: &mut Connection,
+    a: &V,
+    queued: Option<&followups::Ticket>,
+) -> Result<V> {
     let run = a["run"].as_i64();
     let delivery = text(a, "delivery");
     let bound = run.is_some() && !delivery.is_empty();
@@ -240,24 +285,7 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
     files.extend(transient);
     let job_name = text(a, "jobName").to_owned();
     let images = attachments(a, "images")?;
-    if body.is_empty() && files.is_empty() && images.is_empty() {
-        return Err("请输入任务内容".into());
-    }
-    if body.chars().count()
-        + files
-            .iter()
-            .map(|f| text(f, "text").chars().count())
-            .sum::<usize>()
-        > 128000
-    {
-        return Err("正文与资料合计不能超过 128000 个字符".into());
-    }
-    if images.iter().any(|i| {
-        !matches!(text(i, "mediaType"), "image/jpeg" | "image/png")
-            || text(i, "data").len() > 4194304
-    }) {
-        return Err("图片格式应为 PNG 或 JPEG，每张不超过 3 MB".into());
-    }
+    validate_input(body, &files, &images)?;
     let ws = app.state::<Workspace>();
     let quotes = match run {
         Some(run) => crate::stock::is_run(db, run, body)?,
@@ -269,7 +297,7 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
     }
     // The profile must stay valid from the first load until the running
     // task is registered. Profile updates take the same lock.
-    let agent_guard = if project_agent || selected || a["autoProject"] == true {
+    let agent_guard = if queued.is_some() || project_agent || selected || a["autoProject"] == true {
         Some(ws.active.lock().map_err(err)?)
     } else {
         None
@@ -407,6 +435,9 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(err)?;
+    if let Some(ticket) = queued {
+        ticket.check(&tx, &key, &profile.model)?;
+    }
     let created = now();
     let mut folder = text(a, "folder").to_string();
     if !text(a, "id").is_empty() && !chat_exists(&tx, &key)? {
@@ -551,6 +582,9 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
     } else {
         history(&tx, &key, latest)?
     };
+    if let Some(ticket) = queued {
+        ticket.add_interrupted_goal(&tx, &key, &mut context)?;
+    }
     let private = run.is_some() || revision != 0 || matches!(tool.as_str(), "web" | "code");
     let saved_files = if revision != 0 {
         json!([])
@@ -656,6 +690,10 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
           return Err("计划已失效".into())
         }
     }
+    let queued_more = match queued {
+        Some(ticket) => ticket.consume(&tx, &key, mid)?,
+        None => false,
+    };
     tx.commit().map_err(err)?;
     let stop = CancellationToken::new();
     let (pause, paused) = watch::channel(false);
@@ -664,6 +702,7 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
     active.insert(
         key.clone(),
         Generation {
+            queued: queued_more,
             mid,
             live: live.clone(),
             progress: progress.clone(),
@@ -1118,9 +1157,13 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
                 ),
             }
         });
-        if let Ok(mut active) = ws.active.lock() {
-            active.remove(&key);
-        }
+        let queued = ws
+            .active
+            .lock()
+            .ok()
+            .and_then(|mut active| active.remove(&key))
+            .is_some_and(|run| run.queued);
+        let saved = save_error.is_none();
         if let Some(error) = save_error {
             let _ = app.emit_to("main", "workspace-error", error);
         }
@@ -1129,6 +1172,11 @@ pub fn start(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> {
             "changed",
             json!({"id":key,"mid":mid,"finished":true}),
         );
+        if queued {
+            tauri::async_runtime::spawn_blocking(move || {
+                followups::advance(&app, &key, mid, saved);
+            });
+        }
     });
     Ok(out)
 }
@@ -1656,16 +1704,7 @@ fn retry_request(db: &Connection, mid: i64) -> Result<V> {
     };
     let files = decode(&row["files"])?;
     let images = decode(&row["images"])?;
-    if files
-        .iter()
-        .any(|file| text(file, "name").trim().is_empty() || !file["text"].is_string())
-        || images.iter().any(|image| {
-            let data = text(image, "data");
-            !matches!(text(image, "mediaType"), "image/png" | "image/jpeg")
-                || data.trim().is_empty()
-                || data.len() > 4_194_304
-        })
-    {
+    if !valid_stored_attachments(&files, &images) {
         return Err(INVALID_ATTACHMENTS.into());
     }
     let mut request = json!({

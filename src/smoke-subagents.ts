@@ -232,11 +232,38 @@ export async function checkSubagents({
     throw Error("task instructions obscured live progress");
   control('[aria-label="展开摘要"]')!.click();
   await wait(() => rows("running").length === 2, "subagents-summary-live");
+  await wait(() => {
+    const meters = (parent: string) =>
+      Array.from(
+        document.querySelectorAll(parent + " [data-live-child]"),
+        (element) => [
+          element.getAttribute("data-live-child"),
+          element.textContent,
+        ],
+      ).sort();
+    const inline = meters(turn);
+    const drawer = meters(summary);
+    return (
+      inline.length === 2 &&
+      drawer.length === 2 &&
+      inline.every(
+        ([id, label], index) =>
+          id === drawer[index][0] &&
+          label?.includes("等待模型") &&
+          label.includes("第 1 次调用") &&
+          drawer[index][1]?.includes("等待模型"),
+      )
+    );
+  }, "subagents-live-request-counters");
   await api("pause", first);
   await wait(
     async () =>
       !!(await status(first))?.progress?.paused && rows("paused").length === 2,
     "subagents-summary-paused",
+  );
+  await wait(
+    () => !control("[data-live-child]"),
+    "subagents-paused-no-counters",
   );
   const beforeFirst = await received();
   if (!(await signal("release")))

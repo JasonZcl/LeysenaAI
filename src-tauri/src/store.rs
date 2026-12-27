@@ -663,7 +663,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
   "versions" if mid< -1=>return list(db,"SELECT revision,body,created FROM snippet_versions WHERE snippet=-?1-1 ORDER BY revision DESC",[mid]),
   "versions"=>return list(db,"SELECT revision,body,created FROM edits WHERE message=? ORDER BY revision DESC",[mid]),
   "result" if mid< -1=>return list(db,"SELECT -s.id-1 AS id,m.chat,m.model,s.body,m.state,s.favorite,coalesce(nullif(s.title,''),s.filename) title,'snippet' tool,s.category,s.filename FROM snippets s JOIN messages m ON m.id=s.mid WHERE s.id=-?1-1",[mid]),
-  "result"=>return list(db,"SELECT m.id,chat,model,workflow,body,state,favorite,(SELECT receipt FROM code_reviews WHERE mid=m.id) reviewId,(SELECT mode FROM code_context WHERE mid=m.id) fileMode,x.title,x.tool,x.category,(SELECT name FROM archive WHERE mid=m.id) original FROM messages m LEFT JOIN extras x ON x.mid=m.id WHERE m.id=?",[mid]),
+  "result"=>return list(db,"SELECT m.id,chat,model,workflow,body,state,notice,elapsed,favorite,(SELECT receipt FROM code_reviews WHERE mid=m.id) reviewId,(SELECT mode FROM code_context WHERE mid=m.id) fileMode,x.title,x.tool,x.category,(SELECT name FROM archive WHERE mid=m.id) original FROM messages m LEFT JOIN extras x ON x.mid=m.id WHERE m.id=?",[mid]),
   "tasks"=>return list(db,include_str!("tasks.sql"),params![term,key,offset,text(a,"kind"),a["paused"].to_string(),text(a,"category"),text(a,"project"),a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX),text(a,"model"),text(a,"chat")]),
   "library" | "libraryFeed" | "artifacts"=>{
    let documents="SELECT id,name,created,length(body) AS length,substr(body,1,90) AS preview FROM library WHERE ?1='' OR instr(lower(name),lower(?1)) OR instr(lower(body),lower(?1))";

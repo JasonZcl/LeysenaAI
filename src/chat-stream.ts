@@ -8,6 +8,7 @@ type StreamEntry = {
   finished: boolean;
   sequence: number;
   wanted: number;
+  quietMs: number;
   syncing?: boolean;
   deferred?: boolean;
   queued?: Map<number, string>;
@@ -34,6 +35,7 @@ export class ChatStreams {
         finished: false,
         sequence: 0,
         wanted: 0,
+        quietMs: 0,
       };
       this.entries.set(key, entry);
     }
@@ -42,6 +44,10 @@ export class ChatStreams {
 
   read(id: string, mid: number): string {
     return this.entries.get(`${mid}:${id}`)?.body ?? "";
+  }
+
+  quietTime(id: string, mid: number): number {
+    return this.entries.get(`${mid}:${id}`)?.quietMs ?? 0;
   }
 
   subscribe(id: string, mid: number, notify: Listener): () => void {
@@ -90,6 +96,7 @@ export class ChatStreams {
   }
 
   private publish(entry: StreamEntry) {
+    entry.quietMs = 0;
     const pending = entry.queued;
     if (pending) {
       for (const seq of pending.keys()) {
@@ -106,9 +113,24 @@ export class ChatStreams {
   }
 
   // A heartbeat also catches a missing last chunk during a pause or silence.
-  reconcile(id: string, mid: number, sequence: number) {
+  reconcile(id: string, mid: number, sequence: number, idleMs = 0) {
     const key = `${mid}:${id}`;
-    if (!sequence || this.finished.has(key)) return;
+    if (this.finished.has(key)) return;
+    // Don't let a delayed heartbeat reintroduce a hint after a newer chunk.
+    // No render or snapshot request is needed while the stream is healthy.
+    const current = this.entries.get(key);
+    if (
+      current &&
+      sequence === current.sequence &&
+      sequence >= current.wanted
+    ) {
+      const quietMs = idleMs >= 30_000 ? idleMs : 0;
+      if (current.quietMs !== quietMs) {
+        current.quietMs = quietMs;
+        for (const notify of current.listeners) notify();
+      }
+    }
+    if (!sequence) return;
     const entry = this.entry(key);
     if (sequence <= entry.sequence) return;
     entry.wanted = Math.max(entry.wanted, sequence);

@@ -694,6 +694,13 @@
   color: var(--muted);
 }
 
+.projectDelegate [data-live-child],
+.summaryChildName [data-live-child] {
+  display: block;
+  color: var(--accent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 .projectDelegateCurrent {
   margin: 6px 0 2px;
   color: var(--muted);

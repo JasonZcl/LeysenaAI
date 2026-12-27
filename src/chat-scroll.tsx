@@ -1,14 +1,46 @@
-import { useCallback, useRef, useState } from "react";
+import {
+  useCallback,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import type { ListProps } from "react-virtuoso";
 
-type ChatContext = { hasOld: boolean; previous: () => void; next?: () => void };
+type ChatContext = {
+  hasOld: boolean;
+  previous: () => void;
+  next?: () => void;
+  align: () => void;
+};
 export type Reading = { mid: number; offset: number };
 
 function Space() {
   return <div className="space" aria-hidden="true" />;
 }
 
+// Virtuoso can commit a new padding estimate after the reported total height
+// changes, without resizing the viewport. Observe the final box including
+// both virtual spacers. align() still yields to a user's upward scroll.
+function MeasuredList({
+  context,
+  ref,
+  ...props
+}: ListProps & { context: ChatContext }) {
+  const list = useRef<HTMLDivElement>(null);
+  useImperativeHandle(ref, () => list.current!, []);
+  const { align } = context;
+  useLayoutEffect(() => {
+    const resize = new ResizeObserver(align);
+    resize.observe(list.current!, { box: "border-box" });
+    return () => resize.disconnect();
+  }, [align]);
+  return <div ref={list} {...props} />;
+}
+
 // Virtuoso measures the header and footer boxes, excluding collapsed margins.
 export const chatListComponents = {
+  List: MeasuredList,
   Header: ({ context }: { context: ChatContext }) =>
     context.hasOld ? (
       <div className="historyHeader">
@@ -174,6 +206,9 @@ export function useChatScroll(anchor: Reading | undefined, newer: boolean) {
             now - lastAlignment.current < 80;
           if (settling && now - input >= 120) align();
           else follow(false);
+        } else if (following.current) {
+          // A downward layout correction can land just short of the end.
+          align();
         }
         input = -Infinity;
         previousTop = top;

@@ -80,7 +80,13 @@ export function useActiveTurnSync(
         const turn = live.find(
           (item) => item.id === current.id && item.mid === current.running,
         );
-        if (turn) streams.reconcile(turn.id, turn.mid, turn.sequence);
+        if (turn)
+          streams.reconcile(
+            turn.id,
+            turn.mid,
+            turn.sequence,
+            turn.paused || turn.stopping ? 0 : turn.idleMs,
+          );
         if (
           before.meta !== current.meta ||
           before.id !== current.id ||

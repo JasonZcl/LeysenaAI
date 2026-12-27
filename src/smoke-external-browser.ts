@@ -13,12 +13,14 @@ type Status = { active: boolean; steps: Step[] };
 export async function checkExternalBrowser({
   wait,
   button,
+  set,
 }: {
   wait: (
     check: () => boolean | Promise<boolean>,
     point: string,
   ) => Promise<void>;
   button: (text: string) => HTMLButtonElement | undefined;
+  set: (node: HTMLTextAreaElement, text: string) => void;
 }) {
   const url = "http://127.0.0.1:42971/browser-check?case=review-only";
   const profile = await api<string>("saveProfile", {
@@ -61,16 +63,45 @@ export async function checkExternalBrowser({
     async () => (await status(old))?.steps[0]?.state === "waiting",
     "external-old-export-waiting",
   );
-  await api("stop", old);
-  await wait(
-    async () => (await result(old)).state === "stopped",
-    "external-old-export-stopped",
-  );
+  const oldApproval = (await status(old))!.steps[0].id;
   for (const [index, body] of [
     "你把它交给我平时用的那个窗口就行，接下来的步骤我自己来。",
     "还是刚才那个地址，让我自己处理就好。",
   ].entries()) {
-    const run = await send(body);
+    let run = old;
+    if (index === 0) {
+      await wait(
+        () => !!document.querySelector(`[data-agent-step="${oldApproval}"]`),
+        "external-old-approval-visible",
+      );
+      set(document.querySelector<HTMLTextAreaElement>("#prompt")!, body);
+      await wait(
+        () => !!document.querySelector("#interrupt-send:enabled"),
+        "external-interrupt-ready",
+      );
+      document.getElementById("interrupt-send")!.click();
+      await wait(async () => {
+        const rows = await api<Msg[]>("messages", { id: old.id });
+        const last = rows.at(-1)!;
+        if (last.id <= old.mid || rows.at(-2)?.body !== body) return false;
+        run = { id: old.id, mid: last.id };
+        return (
+          (await result(old)).state === "stopped" &&
+          !(await status(old))?.active
+        );
+      }, "external-old-export-stopped");
+      const stale = await api("agentApprove", {
+        mid: old.mid,
+        step: oldApproval,
+        allow: true,
+      }).then(
+        () => true,
+        () => false,
+      );
+      if (stale) throw Error("obsolete approval remained active");
+    } else {
+      run = await send(body);
+    }
     let step: Step | undefined;
     await wait(async () => {
       const message = await result(run);

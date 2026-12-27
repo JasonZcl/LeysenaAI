@@ -204,6 +204,7 @@ export function ChatTimeline({
             renderRow(m, rows[i - view.first - 1], view.highlight === m.id)
           }
           context={{
+            align,
             hasOld: !!rows[0].hasOlder,
             previous: () => void page(false),
             next: newer ? () => void page(true) : undefined,

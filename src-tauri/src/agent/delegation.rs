@@ -1,8 +1,8 @@
 //! A batch belongs to one project turn. Its futures are polled together by
 //! that turn, never detached, and join before the parent can perform a write.
 use super::{
-    accumulate, agent_protocol, bound, boundary, connect, err, notify, text, Calls, Progress,
-    Reply, Result, Step, Task, WorkspaceTools,
+    accumulate, agent_protocol, bound, boundary, connect, err, notify, text, Calls, Reply, Result,
+    Step, Task, WorkspaceTools,
 };
 use crate::{agent_children, store::pref};
 use futures_util::{stream::FuturesUnordered, StreamExt};
@@ -380,9 +380,9 @@ impl Task<'_> {
             root
         };
         notify(self.app, self.mid);
-        let progress = Progress::default();
+        let meter = self.progress.child(child.id);
         let task = Task {
-            progress: &progress,
+            progress: &meter.progress,
             ..*self
         };
         let system = agent_protocol::instructions("child", false);

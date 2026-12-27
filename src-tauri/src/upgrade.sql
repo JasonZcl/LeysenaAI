@@ -62,6 +62,19 @@ END;
 CREATE TABLE IF NOT EXISTS chat_options(
  chat TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, options TEXT NOT NULL
 );
+-- A queued request is a draft until the runner has atomically created its
+-- message pair. It must never participate in history, search or tool routing.
+CREATE TABLE IF NOT EXISTS chat_outbox(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ chat TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+ after_mid INTEGER NOT NULL, interrupt INTEGER NOT NULL,
+ scope BLOB NOT NULL, reason TEXT NOT NULL DEFAULT '',
+ preview TEXT NOT NULL, attachments INTEGER NOT NULL, payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_outbox_order ON chat_outbox(chat,after_mid,id);
+CREATE INDEX IF NOT EXISTS chat_outbox_held ON chat_outbox(chat) WHERE reason<>'';
+-- No network or tool requests are replayed automatically across a restart.
+UPDATE chat_outbox SET reason='应用已重启' WHERE reason='';
 -- Repair only the old six-level Responses gateway fallback. A provider's own
 -- list must survive upgrades, even when it contains the same six IDs.
 -- Keep malformed legacy values intact. CASE short-circuits JSON parsing even

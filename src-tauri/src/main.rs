@@ -183,10 +183,21 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
         let ws = app.state::<Workspace>();
         if a["op"] == "activeTurns" {
             let active = ws.active.lock().map_err(err)?;
-            return Ok(V::Array(active.iter().map(|(id, run)| json!({
-                "id": id, "mid": run.mid, "paused": *run.pause.borrow(),
-                "stopping": run.stop.is_cancelled(), "sequence": run.live.sequence()
-            })).collect()));
+            return Ok(V::Array(active.iter().map(|(id, run)| {
+                let (sequence, idle_ms) = run.live.activity();
+                json!({
+                    "id": id, "mid": run.mid, "paused": *run.pause.borrow(),
+                    "stopping": run.stop.is_cancelled(), "sequence": sequence,
+                    "idleMs": idle_ms
+                })
+            }).collect()));
+        }
+        if a["op"] == "childProgress" {
+            let mid = a["mid"].as_i64().ok_or("缺少项目任务")?;
+            let running = ws.active.lock().map_err(err)?.values()
+                .find(|run| run.mid == mid && !run.stop.is_cancelled() && !*run.pause.borrow())
+                .map(|run| run.progress.clone());
+            return Ok(running.map_or_else(|| json!({}), |p| p.live_children()));
         }
         if a["op"] == "streamSnapshot" {
             // Do not serialize a long reply while holding the workspace lock.
@@ -307,6 +318,9 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
                 Ok(value)
             },
             "send" => runner::start(&app, &mut db, &a),
+            "queueMessage" | "prioritizeQueued" | "outbox" | "editQueued" | "removeQueued" => {
+                runner::followups::command(&app, &mut db, &a)
+            },
             "overview" => {
                 let mut summary = store::query(&mut db, &a)?;
                 let active=ws.active.lock().map_err(err)?;
@@ -314,6 +328,7 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
                 let runs = active.iter().map(|(id, run)| (id.clone(), run.mid, run.stop.is_cancelled())).collect::<Vec<_>>();
                 drop(active);
                 summary["activity"] = sidebar_activity::snapshot(&db, &runs)?;
+                summary["held"] = runner::followups::held(&db)?;
                 Ok(summary)
             }
             "stop" | "pause" | "resume" => {
@@ -322,11 +337,23 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
                 if let Some(run) = active.get(id) {
                     if a["mid"].as_i64().is_some_and(|mid|mid!=run.mid){return Err("这一轮已结束".into())}
                     match text(&a,"op"){
-                        "stop"=>run.stop.cancel(),
-                        state=>{run.pause.send_replace(state=="pause");}
+                        "stop"=>{
+                            run.stop.cancel();
+                            runner::followups::stop(&db,id,run.mid)?;
+                        },
+                        state=>{
+                            if run.pause.send_replace(state=="pause") && state=="resume" {
+                                run.live.resumed();
+                            }
+                        }
+                    }
+                } else if a["op"]=="stop" {
+                    if let Some(mid)=a["mid"].as_i64(){
+                        runner::followups::stop(&db,id,mid)?;
                     }
                 }
                 drop(active);
+                if a["op"]=="stop"{let _=app.emit_to("main","outbox-changed",id);}
                 let _=app.emit_to("main","changed",json!({"id":id}));
                 Ok(V::Null)
             }

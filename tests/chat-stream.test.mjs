@@ -179,3 +179,26 @@ test("1000 deltas notify only the active row in a 4000-message conversation", ()
   streams.finish("long", 4000);
   assert.equal(streams.read("long", 4000), "");
 });
+
+test("existing heartbeats can surface quiet initial and partial replies without extra reads", () => {
+  let requests = 0;
+  const streams = new ChatStreams(async () => {
+    requests++;
+    return null;
+  });
+  const visible = [];
+  streams.subscribe("chat", 42, () =>
+    visible.push(streams.quietTime("chat", 42)),
+  );
+  streams.reconcile("chat", 42, 0, 29_999);
+  assert.deepEqual(visible, []);
+  streams.reconcile("chat", 42, 0, 36_000);
+  streams.append("chat", 42, "答", 1);
+  streams.reconcile("chat", 42, 0, 42_000);
+  assert.deepEqual(visible, [36_000, 0]);
+  streams.reconcile("chat", 42, 1, 31_000);
+  streams.reconcile("chat", 42, 1, 0);
+  assert.equal(streams.read("chat", 42), "答");
+  assert.deepEqual(visible, [36_000, 0, 31_000, 0]);
+  assert.equal(requests, 0);
+});

@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { ChildProgress } from "./ChildProgress";
 import {
   Check,
   ChevronDown,
@@ -194,6 +195,9 @@ function DelegateOutput({
                       {status.label} · {child.steps} 步
                     </small>
                   </div>
+                  {status.state === "running" && !!child.mid && (
+                    <ChildProgress mid={child.mid} id={child.id} />
+                  )}
                   {child.currentStep && (
                     <p
                       className="projectDelegateCurrent"

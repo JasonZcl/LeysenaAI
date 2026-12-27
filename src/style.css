@@ -754,6 +754,12 @@ pre {
   border: 1px solid var(--line);
   box-shadow: var(--shadow);
 }
+.quietStream {
+  display: block;
+  color: var(--muted);
+  margin-top: 8px;
+  font-size: 13px;
+}
 .cursor {
   display: inline-block;
   width: 3px;

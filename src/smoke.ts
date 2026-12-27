@@ -376,6 +376,18 @@ export async function run() {
       await checkLongChat(profile);
       return;
     }
+    if (previewMode === "read-progress") {
+      const { checkReadProgress } = await import("./smoke-read-progress");
+      await checkReadProgress({ wait, button });
+      await report("ok");
+      return;
+    }
+    if (previewMode === "followups") {
+      const { checkFollowups } = await import("./smoke-followups");
+      await checkFollowups({wait, button, set});
+      await report("ok");
+      return;
+    }
     if (previewMode === "chat-retry" || previewMode === "chat-recovery") {
       const recovery = previewMode === "chat-recovery";
       const profile = await api<string>("saveProfile", {
@@ -587,7 +599,7 @@ export async function run() {
     }
     if (previewMode === "external-browser") {
       const { checkExternalBrowser } = await import("./smoke-external-browser");
-      await checkExternalBrowser({ wait, button });
+      await checkExternalBrowser({ wait, button, set });
       await report("ok");
       return;
     }
@@ -4242,6 +4254,37 @@ export async function run() {
     );
     await sleep(260);
     checkBottom("long-chat-final-markdown");
+    // Late virtual-list spacer measurements can arrive after both Markdown
+    // and the scroller dimensions have settled. No synthetic scroll event.
+    const list = messagePanel().querySelector<HTMLElement>(
+      '[data-testid="virtuoso-item-list"]',
+    )!;
+    const lateLayout = (side: "paddingTop" | "paddingBottom") => {
+      const previous = list.style[side];
+      const adjusted = parseFloat(getComputedStyle(list)[side]) + 28 + "px";
+      list.style[side] = adjusted;
+      return () => {
+        if (list.style[side] === adjusted) list.style[side] = previous;
+      };
+    };
+    for (const side of ["paddingTop", "paddingBottom"] as const) {
+      const restore = lateLayout(side);
+      await sleep(240);
+      checkBottom("long-chat-late-measurement-" + side);
+      restore();
+      await sleep(160);
+    }
+    scrollUp(160);
+    await wait(() => !!latestButton(), "long-chat-late-detach");
+    const readingTop = messagePanel().scrollTop;
+    const restore = lateLayout("paddingBottom");
+    await sleep(240);
+    if (!latestButton() || Math.abs(messagePanel().scrollTop - readingTop) > 2)
+      throw Error("late list resize moved a detached reader");
+    restore();
+    latestButton()!.click();
+    await sleep(200);
+    checkBottom("long-chat-late-reader-back");
     await checkFind();
     await sleep(260);
     checkBottom("long-chat-search-return");

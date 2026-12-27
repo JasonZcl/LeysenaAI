@@ -142,3 +142,24 @@ test("collapsed failures show one reason and never dump command output", () => {
     assert.equal(projectStepProblem(output), "展开查看失败原因");
   }
 });
+
+test("quiet streams show actual inactivity without confusing pauses or active tools", () => {
+  const reading = {
+    ...request,
+    phase: "receiving",
+    receivedChars: 1000,
+    elapsedMs: 122000,
+    idleMs: 73000,
+  };
+  assert.match(projectStatus(reading).hint, /1 分 13 秒/);
+  assert.equal(projectStatus({ ...reading, idleMs: 29999 }).hint, undefined);
+  assert.equal(projectStatus({ ...reading, paused: true }).hint, undefined);
+  assert.equal(
+    projectStatus(reading, { tool: "browser", state: "waiting" }).hint,
+    undefined,
+  );
+  assert.match(
+    projectStatus({ ...reading, idleMs: 20, repeatedReads: true }).hint,
+    /相同结果/,
+  );
+});

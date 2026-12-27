@@ -51,6 +51,7 @@ export type ActiveTurn = {
   id: string;
   mid: number;
   sequence: number;
+  idleMs?: number;
   paused: boolean;
   stopping: boolean;
 };

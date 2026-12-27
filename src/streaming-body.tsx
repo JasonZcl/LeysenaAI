@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { ChatStreams } from "./chat-stream";
 import type { Msg } from "./core";
+import { elapsedTime } from "./project-progress";
 
 export function StreamingBody({
   streams,
@@ -20,6 +21,9 @@ export function StreamingBody({
   );
   const body = useSyncExternalStore(subscribe, () => streams.read(chatId, mid));
   const agent = message.tool === "agent";
+  const quiet = useSyncExternalStore(subscribe, () =>
+    agent || paused ? 0 : streams.quietTime(chatId, mid),
+  );
 
   return (
     <div className="plain">
@@ -32,6 +36,14 @@ export function StreamingBody({
         </small>
       ) : (
         !agent && <i className="cursor" />
+      )}
+      {quiet > 0 && (
+        <small className="quietStream">
+          {body || message.body
+            ? `已连续 ${elapsedTime(quiet)} 没有新内容`
+            : `已等待 ${elapsedTime(quiet)}，尚未收到回复`}
+          。可以继续等待，或停止后调整要求。
+        </small>
       )}
     </div>
   );
