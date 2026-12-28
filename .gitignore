@@ -6,6 +6,7 @@
 /sample-workspace/
 /.local-tools/
 /release/
+/outputs/
 *.log
 
 # Private settings
