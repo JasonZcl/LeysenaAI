@@ -1,4 +1,4 @@
-# LeysenaAI Desktop · 0.3.0 预览版
+# LeysenaAI Desktop · 0.4.0 预览版
 
 仓库根目录是 LeysenaAI 的桌面工程。以 Tauri 2 为外壳，Rust 处理模型请求、本地数据库、原生文件对话框、凭据和任务调度，TypeScript 与 React 负责界面与文档处理。客户端运行时无需 Node、.NET、C# 或独立 HTTP 服务。Windows 使用系统 WebView2，macOS 使用系统 WebKit。可参阅 [Tauri 的 WebView 说明](https://v2.tauri.app/reference/webview-versions/)。
 

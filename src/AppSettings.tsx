@@ -14,6 +14,7 @@ import {
   ListEnd,
   CornerUpLeft,
 } from "lucide-react";
+import desktop from "../src-tauri/tauri.conf.json" with { type: "json" };
 import type { FollowupMode } from "./followups";
 import { Control } from "./control";
 import { DataSettings } from "./DataSettings";
@@ -127,7 +128,9 @@ export function AppSettings({
               <span>{label}</span>
             </button>
           ))}
-          <small className="appSettingsVersion">LeysenaAI 0.3.0</small>
+          <small className="appSettingsVersion">
+            {desktop.productName} {desktop.version}
+          </small>
         </nav>
         <div className="appSettingsMain" data-settings-page={section}>
           <div className="appSettingsHeading">

@@ -1,3 +1,4 @@
+import { getVersion } from "@tauri-apps/api/app";
 import {
   checkInterruptedTask,
   checkProjectImages,
@@ -971,6 +972,13 @@ export async function run() {
       () => !!document.querySelector(".appSettings"),
       "settings-general-opened",
     );
+    const nativeVersion = await getVersion();
+    if (
+      document.querySelector(".appSettingsVersion")?.textContent !==
+      "LeysenaAI " + nativeVersion
+    )
+      throw Error("Settings version differs from the desktop app version");
+    milestones.push("settings-version-matches-desktop");
     if (
       document.querySelectorAll(".appSettingsNav button[data-settings-section]")
         .length !== 8
