@@ -1,3 +1,9 @@
+import {
+  plannedSearchRestriction,
+  toolVendor,
+  toolRestriction,
+  usesRetrieval,
+} from "./tool-services";
 import { scheduleDraft } from "./timing";
 import { Activity, track } from "./activity";
 import { TaskCleanupButton, TaskPinButton } from "./TaskCleanup";
@@ -712,7 +718,8 @@ export function Settings({
                 </label>
               )}
             </div>
-            {presets.slice(0, 14).some((x) => x[2] === p.url) && (
+            {(presets.slice(0, 14).some((x) => x[2] === p.url) ||
+              ["qwen", "grok"].includes(toolVendor(p.url))) && (
               <label className="check">
                 <input
                   type="checkbox"
@@ -1274,9 +1281,9 @@ export function Empty({
 }
 
 type TaskViewProps = Shared & { show: (id: number) => void } & (
-  | { artifacts: false; start: () => void }
-  | { artifacts: true; libraryQuery: string; favoritesOnly: boolean }
-);
+    | { artifacts: false; start: () => void }
+    | { artifacts: true; libraryQuery: string; favoritesOnly: boolean }
+  );
 
 export function Tasks(props: TaskViewProps) {
   const { artifacts, meta, open, tick, show, refresh, info } = props;
@@ -1515,7 +1522,15 @@ export function Tasks(props: TaskViewProps) {
         <Empty
           icon={<Bookmark />}
           title={
-            q.trim() || id || filterKind || category || project || from || to || model || chat
+            q.trim() ||
+            id ||
+            filterKind ||
+            category ||
+            project ||
+            from ||
+            to ||
+            model ||
+            chat
               ? "没有匹配的结果"
               : trash
                 ? "回收站为空"
@@ -1526,7 +1541,15 @@ export function Tasks(props: TaskViewProps) {
                     : "还没有任务"
           }
           body={
-            q.trim() || id || filterKind || category || project || from || to || model || chat
+            q.trim() ||
+            id ||
+            filterKind ||
+            category ||
+            project ||
+            from ||
+            to ||
+            model ||
+            chat
               ? "试试其他关键词或调整筛选条件。"
               : trash
                 ? "移入回收站的成果会显示在这里。"
@@ -1660,7 +1683,14 @@ export function Tasks(props: TaskViewProps) {
               <button
                 onClick={async () => {
                   if (t.job) {
-                    if (await confirm("使用当前计划重新执行一次？"))
+                    if (
+                      await confirm(
+                        jobConfirmation(
+                          meta.jobs.find((j) => j.id === t.job),
+                          meta,
+                        ),
+                      )
+                    )
                       open(
                         (await api<{ id: string }>("runJob", { id: t.job })).id,
                       );
@@ -2151,6 +2181,24 @@ function localDate(at: number) {
   ].join("-");
   return `${day}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
+function jobConfirmation(job: Job | undefined, meta: Meta) {
+  if (job?.quoteJob === 1) return "确认本次访问行情服务？";
+  if (job?.tool !== "search") return "使用当前计划重新执行一次？";
+  const service = meta.profiles.find((p) => p.id === job.service);
+  if (service && usesRetrieval(service)) {
+    return (
+      "仅将以下检索词发给 " +
+      service.url +
+      "。主模型将收到完整任务要求、引用资料和检索结果，可能分别计费。\n\n" +
+      (job.searchQuery || job.prompt)
+    );
+  }
+  return (
+    "确认本次按计划将任务要求和引用资料发送给搜索服务" +
+    (service ? " " + service.url : "") +
+    "？"
+  );
+}
 export function Jobs({
   meta,
   refresh,
@@ -2170,8 +2218,9 @@ export function Jobs({
     [checkedIds, pick] = useState<string[]>([]);
   const [editing, edit] = useState<Job | null>(initial);
   const add = () => {
-    if (!meta.profiles.length) {
-      info("请先在模型中心添加连接");
+    const eligible = meta.profiles.find((p) => p.protocol !== "acp");
+    if (!eligible) {
+      info("请先添加支持定时任务的 API 或 ChatGPT 会员连接");
       return;
     }
     edit({
@@ -2180,7 +2229,7 @@ export function Jobs({
       at: Date.now() + 3600000,
       prompt: "",
       repeat: "daily",
-      profile: meta.profiles[0].id,
+      profile: eligible.id,
       workflow: null,
       last_chat: "",
       enabled: 1,
@@ -2207,6 +2256,26 @@ export function Jobs({
     if (selected.length !== checkedIds.length) pick(selected);
   }, [checkedIds, selected]);
   const j = editing;
+  const searchService =
+    j?.tool === "search"
+      ? j.service || meta.searchService || j.profile
+      : undefined;
+  const searchProfile = meta.profiles.find((p) => p.id === searchService);
+  const searchError =
+    j?.tool === "search"
+      ? plannedSearchRestriction(
+          meta.profiles.find((p) => p.id === j.profile),
+          searchProfile,
+          j,
+          meta,
+        )
+      : "";
+  const retrieval = searchProfile && usesRetrieval(searchProfile);
+  const queryLength =
+    retrieval && j
+      ? Array.from(j.searchQuery?.trim() || j.prompt.trim()).length
+      : 0;
+  const invalidQuery = !!retrieval && (queryLength < 1 || queryLength > 240);
   return (
     <div className="page">
       <div className="toolbar">
@@ -2306,11 +2375,7 @@ export function Jobs({
             onClick={async () => {
               if (
                 (t.tool === "search" || t.quoteJob === 1) &&
-                !(await confirm(
-                  t.quoteJob === 1
-                    ? "确认本次访问行情服务？"
-                    : "确认本次按计划将任务要求和引用资料发送给搜索服务？",
-                ))
+                !(await confirm(jobConfirmation(t, meta)))
               )
                 return;
               const r = await api<{ id: string }>("runJob", { id: t.id });
@@ -2387,7 +2452,13 @@ export function Jobs({
             }}
             onSubmit={async (e) => {
               e.preventDefault();
-              await api("job", { ...j, editing: !!j.id });
+              if (invalidQuery || searchError) return;
+              await api("job", {
+                ...j,
+                editing: !!j.id,
+                expectedSearchService: searchService,
+                searchQuery: retrieval ? j.searchQuery : undefined,
+              });
               if (fromChat) {
                 saved();
                 from(false);
@@ -2419,15 +2490,28 @@ export function Jobs({
                 <select
                   value={j.profile}
                   onChange={(e) =>
-                    edit({ ...j, profile: e.target.value, fixedModel: "" })
+                    edit({
+                      ...j,
+                      profile: e.target.value,
+                      fixedModel: "",
+                      searchQuery:
+                        j.service || meta.searchService
+                          ? j.searchQuery
+                          : undefined,
+                    })
                   }
                 >
                   {!meta.profiles.some((p) => p.id === j.profile) && (
                     <option value="">请选择有效连接</option>
                   )}
                   {meta.profiles.map((p) => (
-                    <option value={p.id} key={p.id}>
+                    <option
+                      value={p.id}
+                      key={p.id}
+                      disabled={p.protocol === "acp"}
+                    >
                       {p.name} · {p.model}
+                      {p.protocol === "acp" ? "（不支持定时任务）" : ""}
                     </option>
                   ))}
                 </select>
@@ -2549,28 +2633,69 @@ export function Jobs({
                   <select
                     value={j.service || ""}
                     onChange={(e) =>
-                      edit({ ...j, service: e.target.value, service_model: "" })
+                      edit({
+                        ...j,
+                        service: e.target.value,
+                        service_model: "",
+                        searchQuery: undefined,
+                      })
                     }
                   >
-                    <option value="">保存时采用工具设置</option>
-                    {meta.profiles.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
+                    <option value="">
+                      保存时采用工具设置
+                      {!j.service && searchProfile
+                        ? " · " + searchProfile.name
+                        : ""}
+                    </option>
+                    {j.service && !searchProfile && (
+                      <option value={j.service} disabled>
+                        连接已移除，请重新选择
                       </option>
-                    ))}
+                    )}
+                    {meta.profiles.map((p) => {
+                      const reason = toolRestriction(
+                        p,
+                        "search",
+                        meta.profiles.find((item) => item.id === j.profile),
+                      );
+                      return (
+                        <option key={p.id} value={p.id} disabled={!!reason}>
+                          {p.name}
+                          {reason ? "（" + reason + "）" : ""}
+                        </option>
+                      );
+                    })}
                   </select>
                 </label>
                 <label>
                   搜索模型 ID
                   <input
                     value={j.service_model || ""}
-                    placeholder="使用连接默认值"
+                    placeholder={retrieval ? "使用检索接口" : "使用连接默认值"}
+                    disabled={!!retrieval}
                     onChange={(e) =>
                       edit({ ...j, service_model: e.target.value })
                     }
                   />
                 </label>
               </div>
+            )}
+            {searchError && <small role="alert">{searchError}</small>}
+            {retrieval && (
+              <label>
+                Kimi 检索词（{queryLength} / 240 字）
+                <input
+                  value={j.searchQuery || ""}
+                  placeholder="留空使用任务要求"
+                  aria-invalid={invalidQuery}
+                  onChange={(e) => edit({ ...j, searchQuery: e.target.value })}
+                />
+                <small role={invalidQuery ? "alert" : undefined}>
+                  {invalidQuery ? "请填写 1 至 240 字的检索词。" : ""}
+                  仅将检索词发给 {searchProfile?.url}
+                  ，主模型结合完整任务、引用资料和检索结果回答。两次调用可能分别计费。
+                </small>
+              </label>
             )}
             <label className="check">
               <input
@@ -2587,7 +2712,10 @@ export function Jobs({
                 ? "启用后将按计划向绑定模型发送任务，可能产生 API 费用。起始时间已过去的周期计划从下一次开始执行。"
                 : "保存后保持暂停，不会自动执行。已过去的时间可以保留，启用时会重新核对。"}
             </small>
-            <button className="primary">
+            <button
+              className="primary"
+              disabled={invalidQuery || !!searchError}
+            >
               {j.enabled ? "保存并启用" : "保存为暂停"}
             </button>
           </form>

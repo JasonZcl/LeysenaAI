@@ -30,7 +30,7 @@ export function mockFollowups(data, res) {
   const latest = data.messages.at(-1).content;
   const before = data.messages.slice(1, -1).map((m) => m.content);
   counts.set(latest, 1 + (counts.get(latest) || 0));
-  if (["A", "D", "E", "F", "Q"].includes(latest)) {
+  if (["A", "D", "E", "F", "H", "Q"].includes(latest)) {
     waiting.set(latest, res);
     res.on("close", () => {
       if (waiting.get(latest) === res) waiting.delete(latest);

@@ -11,7 +11,10 @@ import {
   Sun,
   Moon,
   Monitor,
+  ListEnd,
+  CornerUpLeft,
 } from "lucide-react";
+import type { FollowupMode } from "./followups";
 import { Control } from "./control";
 import { DataSettings } from "./DataSettings";
 import { Settings, type Shared } from "./views";
@@ -33,7 +36,7 @@ const sections = [
     id: "general",
     label: "通用",
     icon: Palette,
-    description: "让界面按你的习惯显示。",
+    description: "设置界面外观、回复统计和项目追问方式。",
   },
   {
     id: "models",
@@ -89,6 +92,8 @@ export function AppSettings({
   onAppearance,
   details,
   onDetails,
+  projectFollowup,
+  onProjectFollowup,
   ...shared
 }: Shared & {
   initial?: SettingsSection;
@@ -99,6 +104,8 @@ export function AppSettings({
   onAppearance: (value: Appearance) => void;
   details: boolean;
   onDetails: (value: boolean) => void;
+  projectFollowup: FollowupMode;
+  onProjectFollowup: (value: FollowupMode) => void;
 }) {
   const [section, navigate] = useState<SettingsSection>(initial);
   const [accountId, selectAccount] = useState(model);
@@ -176,6 +183,41 @@ export function AppSettings({
                   <span />
                 </button>
               </section>
+              <section className="appPreference projectFollowupSetting">
+                <div>
+                  <strong>项目任务进行时按 Enter</strong>
+                  <p>
+                    {projectFollowup === "queue"
+                      ? "当前任务完成后再发送。"
+                      : "将新要求加入当前任务，尚未执行的旧提议会失效。"}
+                    普通对话始终排队。
+                  </p>
+                </div>
+                <div
+                  className="appearanceChoices"
+                  role="group"
+                  aria-label="项目追问方式"
+                >
+                  {(
+                    [
+                      ["queue", "排队发送", ListEnd],
+                      ["steer", "补充本轮", CornerUpLeft],
+                    ] as const
+                  ).map(([value, label, Icon]) => (
+                    <button
+                      type="button"
+                      key={value}
+                      data-followup-mode={value}
+                      aria-pressed={projectFollowup === value}
+                      className={projectFollowup === value ? "active" : ""}
+                      onClick={() => onProjectFollowup(value)}
+                    >
+                      <Icon />
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </section>
               <div className="appSettingsShortcuts">
                 <strong>快捷键</strong>
                 <p>
@@ -185,6 +227,15 @@ export function AppSettings({
                 <p>
                   <span>消息换行</span>
                   <kbd>Shift + Enter</kbd>
+                </p>
+                <p>
+                  <span>
+                    项目追问时临时
+                    {projectFollowup === "queue" ? "补充本轮" : "排队发送"}
+                  </span>
+                  <kbd>
+                    {navigator.platform.includes("Mac") ? "⌘" : "Ctrl + "}Enter
+                  </kbd>
                 </p>
                 <p>
                   <span>新建对话</span>

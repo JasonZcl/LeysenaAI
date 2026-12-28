@@ -20,7 +20,14 @@ import { slashQuery } from "./composer-input";
 import { approvalMode, automaticWrite, type ApprovalMode } from "./approval";
 import { useEffect, useLayoutEffect, useState } from "react";
 import { VoiceSession } from "./voice-session";
-import { confirm, Modal } from "./dialogs";
+import { confirm, confirmText, Modal } from "./dialogs";
+import {
+  initialImage,
+  referenceRestriction,
+  splitAuto,
+  toolRestriction,
+  usesRetrieval,
+} from "./tool-services";
 import { displayProjectPath } from "./project-progress";
 import { diffLines } from "diff";
 import {
@@ -41,7 +48,7 @@ export const toolLabels: Record<string, string> = {
   compute: "数据分析",
   auto: "智能工具",
   web: "读取网页",
-  browser: "独立浏览器",
+  browser: "内置浏览器",
   image: "绘图与编辑",
   code: "代码工作区",
   agent: "项目编程",
@@ -59,26 +66,10 @@ export type Review = {
   ready?: boolean;
   processing?: boolean;
 };
+type SelectionReceipt = { selected: string[] | null; receipt: string };
 const reviews = new Map<string, Review>();
 const pending = new Map<number, Review>();
 const pref = <T,>(id: string) => api<T>("pref", { id });
-const initialImage = (p: Profile, editing: boolean) => {
-  const url = p.url;
-  if (url.includes("siliconflow") && editing && !p.model.includes("-Edit"))
-    return "Qwen/Qwen-Image-Edit-2509";
-  if (/image|seedream/i.test(p.model)) return p.model;
-  if (p.protocol === "gemini") return "gemini-3.1-flash-image";
-  if (url.includes("dashscope")) return "qwen-image-3.0";
-  if (url.includes("siliconflow"))
-    return editing ? "Qwen/Qwen-Image-Edit" : "Qwen/Qwen-Image";
-  if (url.includes("open.bigmodel")) return "glm-image";
-  if (url.includes("volces.com")) return "doubao-seedream-4-5-251128";
-  if (url.includes("minimax")) return "MiniMax-H3-Image";
-  if (url.includes("api.x.ai")) return "grok-imagine-image-2.0";
-  if (url.includes("openrouter.ai")) return "bytedance-seed/seedream-4.5";
-  if (url.includes("api.openai.com")) return "gpt-image-2.6-flare";
-  return p.model;
-};
 // A local convenience for the manual picker only. Never use its results
 // to select or send sources automatically.
 export function matchingSources(paths: string[], body: string) {
@@ -106,15 +97,10 @@ export async function prepare(
   const scope = manualScope(d, project);
   let tool = scope ? "code" : d.tool || "";
   let secondary: { id: string; model: string } | undefined;
-  if (
-    tool === "auto" &&
-    !tools.auto?.id &&
-    !tools.auto?.model &&
-    (tools.compute?.id ||
-      tools.search?.id ||
-      tools.compute?.model ||
-      tools.search?.model)
-  ) {
+  let preparation: string | undefined;
+  const resolve = (id?: string) =>
+    id && id !== p.id ? profiles.find((x) => x.id === id) : p;
+  if (tool === "auto" && splitAuto(p, tools)) {
     if (
       mode !== "fullAccess" &&
       !(await confirm(
@@ -124,35 +110,56 @@ export async function prepare(
       ))
     )
       return;
-    const selected = await api<string[] | null>("routeTools", {
+    const { selected, receipt } = await api<SelectionReceipt>("routeTools", {
+      withReceipt: true,
       id: p.id,
       model: p.model,
       body: d.body,
     });
+    preparation = receipt;
     if (!selected)
       throw Error("模型未返回工具选择，请重试或手动选择工具。草稿已保留。");
     const search = selected.includes("search");
     const compute = selected.includes("compute");
     tool = search ? "search" : compute ? "compute" : "";
     if (search && compute) {
-      const target = tools.compute?.id
-        ? profiles.find((x) => x.id === tools.compute.id)
-        : p;
+      const target = resolve(tools.compute?.id);
       if (!target) throw Error("计算服务已移除，请重新绑定");
       secondary = {
         id: target.id,
         model: tools.compute?.model || target.model,
       };
+      const reason = toolRestriction(
+        { ...target, model: secondary.model },
+        "compute",
+      );
+      if (reason) throw Error(reason);
     }
   }
   const route = tools[tool];
-  const service = route?.id ? profiles.find((x) => x.id === route.id) : p;
+  const service = resolve(route?.id);
   if (!service) throw Error("此工具绑定的连接已移除，请在工具与计价重新设置");
   const serviceModel =
     route?.model ||
     (tool === "image"
       ? initialImage(service, !!d.images.length)
       : service.model);
+  const reason = toolRestriction(
+    { ...service, model: serviceModel },
+    tool,
+    p,
+    !!secondary,
+  );
+  if (reason) throw Error(reason);
+  if (tool === "image") {
+    const invalid = referenceRestriction(
+      { ...service, model: serviceModel },
+      d.images.length,
+    );
+    if (invalid) throw Error(invalid);
+  }
+  if (tool === "image" && !d.body.trim() && !d.images.length)
+    throw Error("请填写绘图提示词或添加参考图，文字附件不会发送给绘图服务。");
   const agent = scope === "browser" || scope === "web";
   const web = scope === "web";
   const payload = {
@@ -173,6 +180,8 @@ export async function prepare(
     agentRoot: scope && !web ? project?.root || "" : undefined,
     agentApproval: mode,
     secondary,
+    preparation,
+    searchQuery: undefined as string | undefined,
     tool,
     workflow: tool === "code" || tool === "image" ? null : (d.workflow ?? null),
     service: service.id,
@@ -206,12 +215,17 @@ export async function prepare(
         )
           return;
         const candidates = [...new Set(names)].slice(0, 400);
-        const selection = await api<string[] | null>("selectSources", {
-          id: p.id,
-          model: p.model,
-          paths: candidates,
-          body: d.body,
-        });
+        const { selected: selection, receipt } = await api<SelectionReceipt>(
+          "selectSources",
+          {
+            withReceipt: true,
+            id: p.id,
+            model: p.model,
+            paths: candidates,
+            body: d.body,
+          },
+        );
+        payload.preparation = receipt;
         if (selection?.length)
           paths = [
             ...new Set(selection.filter((p) => candidates.includes(p))),
@@ -269,6 +283,30 @@ export async function prepare(
         name: url,
         text: await api<string>("web", { url }),
       });
+  } else if (tool === "search" && usesRetrieval(service)) {
+    payload.searchQuery = await confirmText(
+      "仅将下方检索词发送到 " +
+        service.url +
+        "。\n" +
+        (secondary
+          ? "计算服务 " +
+            resolve(secondary.id)?.url +
+            "（" +
+            secondary.model +
+            "）会收到本轮问题、附件和搜索结果。\n"
+          : "") +
+        "主模型 " +
+        p.url +
+        "（" +
+        p.model +
+        "）会结合原问题、会话上下文、附件和工具结果作答。各服务可能分别计费。",
+      { label: "检索词", value: d.body, limit: 240 },
+      {
+        title: "确认 Kimi 检索词",
+        confirmLabel: secondary ? "搜索并计算" : "搜索并回答",
+      },
+    );
+    if (!payload.searchQuery) return;
   } else if (tool) {
     if (
       mode !== "fullAccess" &&
@@ -298,7 +336,7 @@ export async function prepare(
           (secondary
             ? ""
             : tool === "image"
-              ? "仅发送本轮提示词与图片。"
+              ? "仅发送本轮提示词与图片，不发送文字附件或历史消息。"
               : service.id !== p.id || serviceModel !== p.model
                 ? "仅发送本轮提问和附件，结果交给主模型。"
                 : "使用当前会话上下文。") +
@@ -637,10 +675,9 @@ function MediaContent({
   useEffect(() => {
     let active = true;
     setFailed(false);
-    void api<{ media: string | null; downloads: string | null; profile: string }[]>(
-      "media",
-      { mid },
-    )
+    void api<
+      { media: string | null; downloads: string | null; profile: string }[]
+    >("media", { mid })
       .then(([row]) => {
         if (!active) return;
         const pictures = storedGeneratedPictures(row?.media);
@@ -669,7 +706,9 @@ function MediaContent({
   if (failed)
     return (
       <div className="bar wrap">
-        <small className="danger" role="alert">附件加载失败</small>
+        <small className="danger" role="alert">
+          附件加载失败
+        </small>
         <button onClick={() => retry((n) => n + 1)}>重新加载</button>
       </div>
     );
@@ -681,7 +720,11 @@ function MediaContent({
           部分图片或分析文件的记录已损坏，已保留可用附件。
         </small>
       )}
-      {error && <small className="danger" role="alert">{error}</small>}
+      {error && (
+        <small className="danger" role="alert">
+          {error}
+        </small>
+      )}
       {content.images.map((img, i) => (
         <div key={i} className="mediaCard">
           <img
@@ -690,51 +733,64 @@ function MediaContent({
           />
           <div className="bar">
             <button
-              onClick={() => void perform(() =>
-                api("export", {
-                  ext: img.extension,
-                  name: "LeysenaAI",
-                  encoded: img.data,
-                }),
-              )}
+              onClick={() =>
+                void perform(() =>
+                  api("export", {
+                    ext: img.extension,
+                    name: "LeysenaAI",
+                    encoded: img.data,
+                  }),
+                )
+              }
             >
               另存图片
             </button>
             <button
-              onClick={() => void perform(async () => {
-                const blob = await (
-                  await fetch("data:" + img.mediaType + ";base64," + img.data)
-                ).blob();
-                const canvas = document.createElement("canvas");
-                const bmp = await createImageBitmap(blob);
-                try {
-                  canvas.width = bmp.width;
-                  canvas.height = bmp.height;
-                  const context = canvas.getContext("2d");
-                  if (!context) throw Error("无法复制图片");
-                  context.drawImage(bmp, 0, 0);
-                } finally {
-                  bmp.close();
-                }
-                const png = await new Promise<Blob>((r, j) =>
-                  canvas.toBlob((b) => (b ? r(b) : j(Error("无法复制图片")))),
-                );
-                await navigator.clipboard.write([
-                  new ClipboardItem({ "image/png": png }),
-                ]);
-              })}
+              onClick={() =>
+                void perform(async () => {
+                  const blob = await (
+                    await fetch("data:" + img.mediaType + ";base64," + img.data)
+                  ).blob();
+                  const canvas = document.createElement("canvas");
+                  const bmp = await createImageBitmap(blob);
+                  try {
+                    canvas.width = bmp.width;
+                    canvas.height = bmp.height;
+                    const context = canvas.getContext("2d");
+                    if (!context) throw Error("无法复制图片");
+                    context.drawImage(bmp, 0, 0);
+                  } finally {
+                    bmp.close();
+                  }
+                  const png = await new Promise<Blob>((r, j) =>
+                    canvas.toBlob((b) => (b ? r(b) : j(Error("无法复制图片")))),
+                  );
+                  await navigator.clipboard.write([
+                    new ClipboardItem({ "image/png": png }),
+                  ]);
+                })
+              }
             >
               复制图片
             </button>
-            {edit && (
-              img.extension !== "webp" && img.data.length <= 4_194_304 ? (
-                <button onClick={() => edit({ name: img.name, mediaType: img.mediaType, data: img.data })}>
+            {edit &&
+              (img.extension !== "webp" && img.data.length <= 4_194_304 ? (
+                <button
+                  onClick={() =>
+                    edit({
+                      name: img.name,
+                      mediaType: img.mediaType,
+                      data: img.data,
+                    })
+                  }
+                >
                   继续编辑
                 </button>
               ) : (
-                <small className="hint">继续编辑仅支持 3 MB 以内的 PNG 或 JPEG 图片</small>
-              )
-            )}
+                <small className="hint">
+                  继续编辑仅支持 3 MB 以内的 PNG 或 JPEG 图片
+                </small>
+              ))}
           </div>
         </div>
       ))}
@@ -756,7 +812,9 @@ function MediaContent({
               onClick={() =>
                 void perform(() =>
                   track("导出分析文件 · " + f.name, async () => {
-                    const encoded = await read(ext ? "导出到本机" : "打包为 ZIP 导出");
+                    const encoded = await read(
+                      ext ? "导出到本机" : "打包为 ZIP 导出",
+                    );
                     if (encoded === null) return null;
                     return api<boolean>(
                       "export",
@@ -766,7 +824,8 @@ function MediaContent({
                 )
               }
             >
-              {!ext ? "导出为 ZIP" : f.cached ? "导出本地缓存" : "下载分析文件"} · {f.name}
+              {!ext ? "导出为 ZIP" : f.cached ? "导出本地缓存" : "下载分析文件"}{" "}
+              · {f.name}
             </button>
             {canArchive ? (
               <button
@@ -793,7 +852,9 @@ function MediaContent({
               </button>
             ) : (
               <small className="hint">
-                {ext ? "文件名过长，暂不支持单独归档" : "此格式支持 ZIP 导出，暂不支持单独归档"}
+                {ext
+                  ? "文件名过长，暂不支持单独归档"
+                  : "此格式支持 ZIP 导出，暂不支持单独归档"}
               </small>
             )}
           </div>
@@ -846,7 +907,7 @@ export function Voice({
       prepare: async () => {
         const tool = (await pref<Tools>("tools"))?.voice;
         const profile = tool?.id ? profiles.find((x) => x.id === tool.id) : p;
-        if (profile?.url !== "https://api.openai.com/v1")
+        if (!profile || toolRestriction(profile, "voice"))
           throw Error("请在工具与计价中为语音选择 OpenAI 官方连接");
         const model = tool?.model || "";
         return {
@@ -880,9 +941,7 @@ export function Voice({
             ) {
               session.setTalking(false);
               set(
-                status === "failed"
-                  ? "语音回复失败，请重试"
-                  : "语音回复未完成",
+                status === "failed" ? "语音回复失败，请重试" : "语音回复未完成",
               );
               return;
             }
@@ -900,7 +959,8 @@ export function Voice({
               set(talking ? "正在回答…" : "等待说话");
             }
             if (
-              v.type === "conversation.item.input_audio_transcription.completed" &&
+              v.type ===
+                "conversation.item.input_audio_transcription.completed" &&
               typeof v.transcript === "string"
             )
               subtitle((s) => s + "\n我  " + v.transcript + "\n");

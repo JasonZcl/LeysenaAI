@@ -93,6 +93,27 @@
   overflow-wrap: anywhere;
   min-width: 0;
 }
+.appConfirmText {
+  display: grid;
+  gap: 6px;
+  margin-top: 14px;
+  font-size: 13px;
+}
+.appConfirmText span {
+  display: flex;
+  justify-content: space-between;
+}
+.appConfirmText textarea {
+  width: 100%;
+  min-height: 68px;
+  max-height: 24vh;
+  resize: vertical;
+  padding: 10px;
+  line-height: 1.55;
+}
+.appConfirmText textarea[aria-invalid="true"] {
+  border-color: var(--danger);
+}
 .appConfirmActions {
   display: flex;
   justify-content: flex-end;

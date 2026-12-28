@@ -101,6 +101,12 @@ pub fn options(a: &V, local: bool) -> V {
     out
 }
 fn env_var(url: &str, protocol: &str) -> Option<&'static str> {
+    // Keep other regional providers' credentials isolated. Only these
+    // documented aliases share their provider's existing opt-in variable.
+    let url = match crate::tool_providers::vendor(url) {
+        "qwen" | "grok" => crate::tool_providers::canonical(url),
+        _ => url,
+    };
     Some(match (url, protocol) {
         ("https://api.openai.com/v1", "responses" | "chat") => "OPENAI_API_KEY",
         ("https://api.anthropic.com/v1", "claude") => "ANTHROPIC_API_KEY",
@@ -108,7 +114,9 @@ fn env_var(url: &str, protocol: &str) -> Option<&'static str> {
         ("https://api.deepseek.com" | "https://api.deepseek.com/v1", "chat" | "responses") => {
             "DEEPSEEK_API_KEY"
         }
-        ("https://dashscope.aliyuncs.com/compatible-mode/v1", "chat") => "DASHSCOPE_API_KEY",
+        ("https://dashscope.aliyuncs.com/compatible-mode/v1", "chat" | "responses") => {
+            "DASHSCOPE_API_KEY"
+        }
         ("https://api.moonshot.cn/v1", "chat") => "MOONSHOT_API_KEY",
         ("https://api.x.ai/v1", "chat" | "responses") => "XAI_API_KEY",
         ("https://openrouter.ai/api/v1", "chat") => "OPENROUTER_API_KEY",
@@ -357,16 +365,25 @@ fn parts(m: &V, p: &str) -> V {
     }
     V::Array(out)
 }
+fn environment_key(url: &str, protocol: &str) -> Option<String> {
+    let value = std::env::var(env_var(url, protocol)?).ok()?;
+    let key = value.trim();
+    (!key.is_empty() && key.len() <= 1500 && key.bytes().all(|b| b.is_ascii_graphic()))
+        .then(|| key.to_owned())
+}
+
+// A fallback connection with only a session key reverts to membership after
+// restart. Do not read a stored key from the OS vault while listing profiles.
+pub(crate) fn api_configured(p: &V, session: &std::collections::HashSet<String>) -> bool {
+    p["remember"] == 1
+        || session.contains(text(p, "id"))
+        || p["envKey"] == 1 && environment_key(text(p, "url"), text(p, "protocol")).is_some()
+}
+
 impl Profile {
     pub fn environment(&mut self) {
         if self.key.is_empty() && self.options["envKey"] == true {
-            if let Some(name) = env_var(&self.url, &self.protocol) {
-                let key = std::env::var(name).unwrap_or_default();
-                let key = key.trim();
-                if key.len() <= 1500 && key.bytes().all(|b| b.is_ascii_graphic()) {
-                    self.key = key.into();
-                }
-            }
+            self.key = environment_key(&self.url, &self.protocol).unwrap_or_default();
         }
     }
     pub fn select(&mut self, model: &str, selection: &V) -> Result<()> {
@@ -570,7 +587,12 @@ pub struct Reply {
     pub cached: Option<i64>,
     pub media: Vec<V>,
     pub downloads: Vec<V>,
+    pub sources: Vec<String>,
     pub tool_cost: f64,
+    // False for local rejections and stages skipped after an earlier error.
+    pub tool_requested: bool,
+    // An optional-tool answer can be summarized by a different model.
+    pub direct_tool_answer: bool,
     pub limits: Option<V>,
     done: bool,
     action_complete: bool,
@@ -578,6 +600,49 @@ pub struct Reply {
     responses: responses::Output,
 }
 impl Reply {
+    fn record_usage(&mut self, u: &V, g: &V) {
+        let count = |x: &V| x.as_i64().filter(|n| *n >= 0);
+        // The Messages API reports uncached input separately. Chat and
+        // Responses already include cache hits in their prompt counts.
+        let messages_input = count(&u["input_tokens"]).map(|n| {
+            if u["input_tokens_details"].is_object() {
+                return n;
+            }
+            n.saturating_add(count(&u["cache_read_input_tokens"]).unwrap_or(0))
+                .saturating_add(count(&u["cache_creation_input_tokens"]).unwrap_or(0))
+        });
+        // Gemini's four counters are disjoint. Cached content is already
+        // included in promptTokenCount. Do not turn a missing side into zero.
+        self.input = messages_input
+            .or(count(&u["prompt_tokens"]))
+            .or_else(|| {
+                count(&g["promptTokenCount"])
+                    .map(|n| n.saturating_add(count(&g["toolUsePromptTokenCount"]).unwrap_or(0)))
+            })
+            .or(self.input);
+        self.output = count(&u["output_tokens"])
+            .or(count(&u["completion_tokens"]))
+            .or_else(|| {
+                count(&g["candidatesTokenCount"])
+                    .map(|n| n.saturating_add(count(&g["thoughtsTokenCount"]).unwrap_or(0)))
+            })
+            .or(self.output);
+        self.cached = [
+            &u["input_tokens_details"]["cached_tokens"],
+            &u["prompt_tokens_details"]["cached_tokens"],
+            &u["cache_read_input_tokens"],
+            &u["prompt_cache_hit_tokens"],
+            &u["cached_tokens"],
+            &g["cachedContentTokenCount"],
+        ]
+        .into_iter()
+        .find_map(count)
+        .or(self.cached);
+    }
+
+    pub fn action_blocked(&self) -> bool {
+        self.action_blocked
+    }
     pub fn action_complete(&self) -> bool {
         self.action_complete && !self.action_blocked
     }
@@ -664,24 +729,7 @@ impl Reply {
             "message_start" => &v["message"],
             _ => &v,
         };
-        let u = &obj["usage"];
-        let g = &v["usageMetadata"];
-        self.input = u["input_tokens"]
-            .as_i64()
-            .or(u["prompt_tokens"].as_i64())
-            .or(g["promptTokenCount"].as_i64())
-            .or(self.input);
-        self.output = u["output_tokens"]
-            .as_i64()
-            .or(u["completion_tokens"].as_i64())
-            .or(g["candidatesTokenCount"].as_i64())
-            .or(self.output);
-        self.cached = u["input_tokens_details"]["cached_tokens"]
-            .as_i64()
-            .or(u["prompt_tokens_details"]["cached_tokens"].as_i64())
-            .or(u["cache_read_input_tokens"].as_i64())
-            .or(g["cachedContentTokenCount"].as_i64())
-            .or(self.cached);
+        self.record_usage(&obj["usage"], &v["usageMetadata"]);
         let c = &v["choices"][0];
         let gem = &v["candidates"][0];
         if c["finish_reason"] == "length"
@@ -945,6 +993,29 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn usage_uses_provider_semantics_and_does_not_sum_stream_snapshots() {
+        let mut r = Reply::default();
+        r.record_usage(&json!({"input_tokens":4,"cache_read_input_tokens":20,"cache_creation_input_tokens":5,"output_tokens":1}),&V::Null);
+        r.record_usage(&json!({"output_tokens":6}), &V::Null);
+        assert_eq!((r.input, r.output, r.cached), (Some(29), Some(6), Some(20)));
+        let mut r = Reply::default();
+        let gemini = json!({"promptTokenCount":11,"cachedContentTokenCount":8,"candidatesTokenCount":6,"toolUsePromptTokenCount":3,"thoughtsTokenCount":7});
+        for _ in 0..2 {
+            r.record_usage(&V::Null, &gemini);
+        }
+        assert_eq!((r.input, r.output, r.cached), (Some(14), Some(13), Some(8)));
+        let mut r = Reply::default();
+        r.record_usage(
+            &json!({"prompt_tokens":22,"completion_tokens":0,"prompt_cache_hit_tokens":13}),
+            &V::Null,
+        );
+        assert_eq!((r.input, r.output, r.cached), (Some(22), Some(0), Some(13)));
+        let mut r = Reply::default();
+        r.record_usage(&json!({"prompt_tokens":-1,"cached_tokens":3}), &V::Null);
+        assert_eq!((r.input, r.output, r.cached), (None, None, Some(3)));
+    }
+
     #[test]
     fn project_actions_accept_usage_tails_but_not_text_after_termination() {
         let mut reply = Reply::default();

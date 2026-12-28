@@ -196,6 +196,41 @@ export async function checkFollowups({
     "held-draft-restored-once",
   );
   set(prompt(), "");
+  await begin("H");
+  await queue("X", 1);
+  await queue("原内容", 2);
+  const openText = ".followupItem:last-child button.followupText";
+  const editor = () =>
+    document.querySelector<HTMLTextAreaElement>(".queuedEditor textarea");
+  click(openText);
+  await wait(() => editor()?.value === "原内容", "opened-text-editor");
+  set(editor()!, "新内容");
+  if (!(await signal("release/H"))) throw Error("missing H");
+  await wait(
+    () =>
+      document.querySelectorAll(".followupItem.held").length === 2 &&
+      editor()?.value === "新内容" &&
+      !!document
+        .querySelector(".queuedEditor [role=status]")
+        ?.textContent?.includes("取回再发送"),
+    "reply-holds-chain-during-edit",
+  );
+  click(".queuedEditor .primary");
+  await wait(
+    async () =>
+      !editor() &&
+      (await pending()).map((draft) => draft.body).join() === "X,新内容" &&
+      (await messages()).at(-1)?.body === "已完成 H" &&
+      (await signal("ordered/all")),
+    "saved-held-queue-not-sent",
+  );
+  for (const remaining of [1, 0]) {
+    click('.followupItem button[title="移除待发消息"]');
+    await wait(
+      () => document.querySelectorAll(".followupItem").length === remaining,
+      "held-drafts-remaining-" + remaining,
+    );
+  }
   await begin("Q");
   const png = await (await fetch("/logo.png")).blob();
   const paste = new Event("paste", { bubbles: true, cancelable: true });
@@ -211,7 +246,40 @@ export async function checkFollowups({
   const attachments = () =>
     document.querySelectorAll(".composer .attached button");
   await wait(() => attachments().length === 2, "queued-attachments-loaded");
-  await queue("请核对附件", 1);
+  await queue("旧标题", 1);
+  click(openText);
+  await wait(
+    () =>
+      editor()?.value === "旧标题" &&
+      document.querySelectorAll(".queuedEditor li").length === 2 &&
+      !!document
+        .querySelector(".queuedEditor ul")
+        ?.textContent?.includes("note.txt"),
+    "queue-attachment-names-only",
+  );
+  set(editor()!, "弃用的编辑");
+  click(".queuedEditor button[title=关闭]");
+  await wait(
+    () => !!document.querySelector(".appConfirmDestructive"),
+    "unsaved-edit-protected",
+  );
+  click(".appConfirmDestructive");
+  await wait(
+    async () => !editor() && (await pending())[0]?.body === "旧标题",
+    "discard-only-edit",
+  );
+  click(openText);
+  await wait(() => editor()?.value === "旧标题", "reopen-original");
+  set(editor()!, "请核对附件");
+  await wait(
+    () => !!document.querySelector(".queuedEditor .primary:enabled"),
+    "save-ready-with-files",
+  );
+  click(".queuedEditor .primary");
+  await wait(
+    async () => !editor() && (await pending())[0]?.body === "请核对附件",
+    "updated-prompt-keeping-attachments",
+  );
   const [row] = await pending();
   if (
     row.attachments !== 2 ||

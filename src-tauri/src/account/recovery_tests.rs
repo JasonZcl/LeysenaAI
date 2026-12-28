@@ -74,6 +74,30 @@ impl Profile {
 }
 
 #[tokio::test]
+async fn cancelled_account_rpc_releases_only_its_private_working_directory() {
+    use tokio::time::{sleep, timeout, Duration};
+    let profile = Profile::new("hang");
+    let mut session = Session::open(Some(&profile.home)).await.unwrap();
+    let cwd = session._process.cwd().to_owned();
+    assert!(cwd.is_dir());
+    assert!(timeout(Duration::from_millis(100), async move {
+        session
+            .request("account/read", json!({"refreshToken":false}))
+            .await
+    })
+    .await
+    .is_err());
+    timeout(Duration::from_secs(5), async {
+        while cwd.exists() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cancelled client did not release its directory");
+    assert!(profile.home.join("mock-session").is_file());
+}
+
+#[tokio::test]
 async fn turn_events_preserve_the_answer_once_without_replaying_a_turn() {
     for mode in [
         "events-early",

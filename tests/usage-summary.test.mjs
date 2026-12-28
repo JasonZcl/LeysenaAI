@@ -112,4 +112,25 @@ test("Quick local totals keep connections isolated and distinguish unknown usage
   assert.equal(member.apiCalls, 0);
   assert.equal(member.unpriced, 0);
   assert.equal(member.cost, null);
+  const fees = localSummary(
+    [
+      row({
+        reported: 0,
+        partial: 1,
+        partialTokens: 12,
+        tokens: null,
+        cost: 0.04,
+        toolCost: 0.04,
+        priced: 0,
+        feeOnly: 1,
+      }),
+    ],
+    "p",
+    "2026-12",
+    now,
+  );
+  assert.equal(fees.tokens, 12);
+  assert.equal(fees.cost, 0.04);
+  assert.equal(fees.feeOnly, 1);
+  assert.equal(fees.unpriced, 0);
 });

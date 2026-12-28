@@ -14,20 +14,54 @@ export async function checkModelDecisions(
   { wait, button, send, escape }: Checks,
 ) {
   const title = "模型决策回归";
-  const { id } = await api<{ id: string }>("send", { profile, body: title });
+  const { id, mid } = await api<{ id: string; mid: number }>("send", {
+    profile,
+    body: title,
+  });
   const rows = () => api<Msg[]>("messages", { id });
   const prompt = () => document.querySelector<HTMLTextAreaElement>("#prompt");
+  const entry = () =>
+    document.querySelector<HTMLButtonElement>(
+      '.sidelist .entry button.grow[title="' + title + '"]',
+    );
+  const ready = () =>
+    !!document.querySelector('#send:enabled:not([title="停止生成"])');
   const jobs = async () =>
     (await api<Meta>("overview")).jobs.map((job) => job.id).sort().join(",");
   const before = await jobs();
-  await wait(() => !!button(title), "decision-chat-created");
-  button(title)!.click();
-  await wait(
-    () =>
-      !!document.querySelector(".messages")?.textContent?.includes(title) &&
-      !!document.querySelector('#send:enabled:not([title="停止生成"])'),
-    "decision-chat-open",
-  );
+  // The sidebar appears before the initial streaming reply has committed.
+  // Start this decision test from a completed pair, then verify that the
+  // selected conversation and rendered reply both belong to that pair.
+  await wait(async () => {
+    const [question, reply] = await rows();
+    if (!reply || reply.state === "running") return false;
+    if (question.body !== title || reply.id !== mid || reply.state !== "done")
+      throw Error("Unexpected decision seed reply: " + reply.state);
+    const target = entry();
+    return !!target && !target.querySelector("[data-activity]");
+  }, "decision-chat-created");
+  entry()!.click();
+  const selected = () => entry()?.getAttribute("aria-current") === "page";
+  const rendered = () =>
+    !!document.querySelector(
+      '.messages article[data-message-id="' + mid + '"]',
+    );
+  const hasTitle = () =>
+    !!document.querySelector(".messages")?.textContent?.includes(title);
+  try {
+    await wait(
+      () => selected() && rendered() && hasTitle() && ready(),
+      "decision-chat-open",
+    );
+  } catch (error) {
+    const state = {
+      selected: selected(),
+      rendered: rendered(),
+      hasTitle: hasTitle(),
+      ready: ready(),
+    };
+    throw Error(String(error) + " " + JSON.stringify(state));
+  }
   async function turn(body: string, name: string) {
     const length = (await rows()).length;
     await send(body);
@@ -44,8 +78,7 @@ export async function checkModelDecisions(
         last.body.includes("leysena_tool")
       )
         throw Error(name + ": " + (last.notice || last.body).slice(0, 120));
-      return !prompt()?.value &&
-        !!document.querySelector('#send:enabled:not([title="停止生成"])');
+      return !prompt()?.value && ready();
     }, name);
     return (await rows()).at(-1)!;
   }

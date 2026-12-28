@@ -457,6 +457,15 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
                             <strong>{cost}</strong>
                           </div>
                         )}
+                        {!!local.toolCost && (
+                          <small>
+                            含工具费 {number(local.toolCost * local.scale)}{" "}
+                            {local.unit}
+                            {local.feeOnly
+                              ? ` · ${local.feeOnly} 次仅计工具费`
+                              : ""}
+                          </small>
+                        )}
                         {!!local.members && (
                           <small>
                             {local.members} 次会员调用不计入 API 费用
@@ -466,7 +475,7 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
                           <small>
                             {[
                               local.unreported
-                                ? `${local.unreported} 次未返回 Token`
+                                ? `${local.unreported} 次未完整返回 Token`
                                 : "",
                               local.unpriced
                                 ? `${local.unpriced} 次未估价`

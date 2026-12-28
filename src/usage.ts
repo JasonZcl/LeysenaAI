@@ -10,6 +10,10 @@ export type UsageRow = {
   output: number | null;
   tokens: number | null;
   reported: number;
+  partial?: number;
+  partialTokens?: number | null;
+  toolCost?: number | null;
+  feeOnly?: number;
   cost: number | null;
   priced: number;
 };
@@ -45,6 +49,9 @@ const emptyTotals = () => ({
   cached: 0,
   cost: 0,
   reported: 0,
+  partial: 0,
+  toolCost: 0,
+  feeOnly: 0,
   priced: 0,
   members: 0,
   unreported: 0,
@@ -64,12 +71,16 @@ function add(total: Totals, row: UsageRow) {
   total.calls += row.calls;
   total.reported += row.reported;
   total.unreported += row.calls - row.reported;
-  total.tokens += row.tokens ?? 0;
+  total.partial += row.partial ?? 0;
+  total.tokens += (row.tokens ?? 0) + (row.partialTokens ?? 0);
   total.cached += row.cached ?? 0;
   total.members += member ? row.calls : 0;
   total.priced += member ? 0 : row.priced;
   total.unknown += member ? 0 : row.calls - row.priced;
+  // cost already includes any known tool fees, even for unpriced requests.
   total.cost += member ? 0 : (row.cost ?? 0);
+  total.toolCost += member ? 0 : (row.toolCost ?? 0);
+  total.feeOnly += member ? 0 : (row.feeOnly ?? 0);
 }
 
 // Advance in local calendar days, never fixed 24-hour increments (DST).
@@ -137,10 +148,10 @@ export function usageTrend(
         : !point.calls
           ? 0
           : metric === "tokens"
-            ? point.reported
+            ? point.reported || point.partial
               ? point.tokens
               : null
-            : point.priced
+            : point.priced || point.feeOnly
               ? point.cost * scale
               : null;
     point.incomplete =
@@ -166,16 +177,23 @@ export function usageDetail(point: UsagePoint, symbol: string, scale: number) {
     `调用 ${point.calls} 次` +
     (point.members ? ` · 会员 ${point.members} 次` : "");
   const tokens =
-    (point.reported
-      ? `Token ${point.tokens.toLocaleString()}`
+    (point.reported || point.partial
+      ? `${point.unreported ? "已上报 " : ""}Token ${point.tokens.toLocaleString()}`
       : "Token 未返回") +
-    (point.unreported ? ` · ${point.unreported} 次未返回` : "");
+    (point.unreported ? ` · ${point.unreported} 次未完整返回` : "") +
+    (point.partial ? `（其中 ${point.partial} 次部分返回）` : "");
   const cost =
     point.members === point.calls
       ? "会员调用不计入 API 费用"
-      : (point.priced
+      : (point.priced || point.feeOnly
           ? `API 预估费用 ${symbol}${(point.cost * scale).toFixed(5)}`
           : "API 费用未估价") +
-        (point.unknown ? ` · ${point.unknown} 次未估价` : "");
+        (point.toolCost
+          ? ` · 含工具费 ${symbol}${(point.toolCost * scale).toFixed(5)}`
+          : "") +
+        (point.feeOnly ? ` · ${point.feeOnly} 次仅计工具费` : "") +
+        (point.unknown > point.feeOnly
+          ? ` · ${point.unknown - point.feeOnly} 次未估价`
+          : "");
   return `${date}\n${calls}\n${tokens}\n${cost}`;
 }

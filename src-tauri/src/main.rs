@@ -33,14 +33,15 @@ mod stock;
 mod store;
 mod summary_git;
 mod task_center;
+mod tool_providers;
 mod usage_status;
 mod web_artifacts;
 mod web_tasks;
 mod web_verify;
 mod website;
-mod workspace_tools;
 #[cfg(target_os = "macos")]
 mod workspace_menu;
+mod workspace_tools;
 use serde_json::{json, Value as V};
 use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
 use store::{connect, err, text, Result};
@@ -87,11 +88,25 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
     #[cfg(feature = "smoke")]
     {
         let op = text(&a, "op");
+        if op == "testLiveStitchProject"
+            && std::env::var("LEYSENA_SMOKE_PREVIEW").as_deref() == Ok("stitch-live")
+        {
+            web_tasks::chrome::folder::fixture_settings(&app)?;
+            return Ok(json!(
+                std::env::var("LEYSENA_LIVE_PROJECT").map_err(|_| "未指定实际项目")?
+            ));
+        }
         if op == "testExternalUrl" {
             return Ok(json!(*browser_pane::EXTERNAL_URL.lock().map_err(err)?));
         }
+        if op == "testChromeUrl" {
+            return Ok(json!(*browser_pane::CHROME_URL.lock().map_err(err)?));
+        }
         if op == "testBrowserBounds" {
             return browser_pane::test_bounds(&webview);
+        }
+        if op == "testNativeBrowserDock" {
+            return browser_pane::test_dock(&webview, text(&a, "key"));
         }
         if op == "testDelay" {
             let ms = a["ms"].as_u64().unwrap_or(0).min(10_000);
@@ -148,7 +163,52 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
         return summary_git::read(&app.state::<Workspace>().path, text(&a, "id"), file).await;
     }
     if text(&a, "op") == "website" {
-        return website::handle(&app, &a).await;
+        return website::handle(&webview, &a).await;
+    }
+    if text(&a, "op") == "agentBrowserTabs" {
+        return browser::dock::inventory(&app);
+    }
+    if text(&a, "op") == "cancelWebImport" {
+        return web_tasks::local::cancel(
+            &app,
+            a["mid"].as_i64().ok_or("缺少网页任务")?,
+            text(&a, "jobId"),
+        );
+    }
+    if text(&a, "op") == "chromeDownloadDirectory" {
+        let choose = a["choose"] == true;
+        return tauri::async_runtime::spawn_blocking(move || {
+            web_tasks::chrome::folder::display(&app, choose).map(V::String)
+        })
+        .await
+        .map_err(err)?;
+    }
+    if text(&a, "op") == "quickStitchChrome" {
+        return web_tasks::local::quick(&app, &a).await;
+    }
+    if text(&a, "op") == "quickStitchStatus" {
+        return web_tasks::local::status(&app, 0);
+    }
+    #[cfg(not(feature = "smoke"))]
+    if text(&a, "op") == "applyStitchLayout" {
+        let receipt = text(&a, "receipt").to_owned();
+        return tauri::async_runtime::spawn_blocking(move || {
+            web_tasks::local::apply_layout(&app, &receipt)
+        })
+        .await
+        .map_err(err)?;
+    }
+    if text(&a, "op") == "quickStitchFolder" {
+        let (root, _) = web_tasks::local::quick_result(&app, text(&a, "receipt"))?;
+        open::that_detached(root).map_err(err)?;
+        return Ok(V::Null);
+    }
+    if matches!(
+        text(&a, "op"),
+        "importWebZip" | "exportStitch" | "exportStitchChrome"
+    ) {
+        let mid = a["mid"].as_i64().ok_or("缺少网页任务")?;
+        return web_tasks::local::recover(&app, mid, &a).await;
     }
     if matches!(text(&a, "op"), "browserPane" | "openExternalLink") {
         return tauri::async_runtime::spawn_blocking(move || browser_pane::handle(&webview, &a))
@@ -208,6 +268,13 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
             return Ok(stream.map_or(V::Null, |live| live.snapshot()));
         }
         let mut db = connect(&ws.path)?;
+        // Capture only connection IDs, never the credentials. Release the key
+        // cache before a plan transaction can acquire a database write lock.
+        let query_with_session = |db: &mut rusqlite::Connection| {
+            let session = ws.keys.lock().map_err(err)?.iter()
+                .filter(|(_, key)| !key.is_empty()).map(|(id, _)| id.clone()).collect();
+            store::query_in_session(db, &a, &session)
+        };
         match text(&a, "op") {
             #[cfg(feature="smoke")]
             "testRejectLedger" => {
@@ -290,7 +357,16 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
               Ok(V::Null)
             }
             #[cfg(feature="smoke")]
-            "testExit"=>{app.exit(0); Ok(V::Null)}
+            "testExit"=>{
+              // Let WebView2 destroy its children via the normal window-close
+              // path. Exiting the event loop first can leave native UI classes
+              // registered during teardown.
+              #[cfg(windows)]
+              app.get_window("main").ok_or("测试窗口不存在")?.close().map_err(err)?;
+              #[cfg(not(windows))]
+              app.exit(0);
+              Ok(V::Null)
+            }
             "summaryAttachments"=>chat_summary::attachments(&db,text(&a,"id")),
             "summaryActivity"=>chat_summary::activity(&db,text(&a,"id")),
             "summaryChatDiff"=>chat_summary::file_diff(&db,text(&a,"id"),text(&a,"path")),
@@ -318,11 +394,13 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
                 Ok(value)
             },
             "send" => runner::start(&app, &mut db, &a),
-            "queueMessage" | "prioritizeQueued" | "outbox" | "editQueued" | "removeQueued" => {
+            "queueMessage" | "prioritizeQueued" | "moveQueued" | "steer" | "outbox" |
+            "openQueuedText" | "closeQueuedText" | "editQueued" | "removeQueued" => {
                 runner::followups::command(&app, &mut db, &a)
             },
+            "job" | "jobBatch" | "toggleJob" => query_with_session(&mut db),
             "overview" => {
-                let mut summary = store::query(&mut db, &a)?;
+                let mut summary = query_with_session(&mut db)?;
                 let active=ws.active.lock().map_err(err)?;
                 summary["paused"]=json!(active.iter().filter(|(_,run)|*run.pause.borrow()).map(|(id,_)|id).collect::<Vec<_>>());
                 let runs = active.iter().map(|(id, run)| (id.clone(), run.mid, run.stop.is_cancelled())).collect::<Vec<_>>();
@@ -430,6 +508,11 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
             "voiceUsage"=>runner::voice_usage(&db,&a),
             "retry"=>runner::retry(&app,&mut db,&a),
             "runJob" => runner::job(&app, &mut db, text(&a, "id"), true),
+            "deleteChat" => {
+                let result=store::query(&mut db,&a)?;
+                browser::dock::close_chat(&app,text(&a,"id"));
+                Ok(result)
+            }
             _ => store::query(&mut db, &a),
         }
     })
@@ -438,6 +521,21 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
 }
 fn main() {
     let context = tauri::generate_context!();
+    #[cfg(all(windows, feature = "smoke"))]
+    let context = {
+        let mut context = context;
+        // Give only the test shell a fresh profile. A process-wide WebView2
+        // override would silently merge all children into the same profile.
+        let main = &mut context.config_mut().app.windows[0];
+        main.create = false;
+        // Only --preview is interactive. Unattended desktop regression runs
+        // must never steal the current user's window focus.
+        if std::env::var("LEYSENA_SMOKE_INTERACTIVE").as_deref() == Ok("0") {
+            main.visible = false;
+            main.focus = false;
+        }
+        context
+    };
     #[cfg(all(target_os = "macos", feature = "smoke"))]
     let context = {
         // A hidden test window must still be able to run assertions and
@@ -450,6 +548,9 @@ fn main() {
         context
     };
     tauri::Builder::default()
+        .manage(browser::dock::Dock::default())
+        .manage(web_tasks::local::Imports::default())
+        .manage(web_tasks::local::QuickResults::default())
         .plugin(tauri_plugin_dialog::init())
         .on_window_event(|window, event| {
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
@@ -458,6 +559,8 @@ fn main() {
             }
         })
         .setup(|app| {
+            #[cfg(windows)]
+            app.manage(browser_pane::Sessions::default());
             #[cfg(target_os = "macos")]
             workspace_menu::install(app.handle())?;
             #[cfg(not(feature = "smoke"))]
@@ -465,6 +568,18 @@ fn main() {
             #[cfg(feature = "smoke")]
             let root = std::env::temp_dir().join(format!("leysena-smoke-{}", std::process::id()));
             std::fs::create_dir_all(&root)?;
+            #[cfg(all(windows, feature = "smoke"))]
+            {
+                let visible = std::env::var("LEYSENA_SMOKE_INTERACTIVE").as_deref() != Ok("0");
+                // An invisible test window has no taskbar button. Calling
+                // ITaskbarList::DeleteTab here can block startup indefinitely
+                // when Explorer is busy, before WebView2 is even created.
+                tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+                    .visible(visible)
+                    .focused(visible)
+                    .data_directory(root.join("shell-webview"))
+                    .build()?;
+            }
             let lock = std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)

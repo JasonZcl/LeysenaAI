@@ -1,4 +1,7 @@
 //! Chat-scoped web exports. The model and the frontend never choose the root.
+pub(crate) mod chrome;
+pub(crate) mod local;
+pub(crate) mod stitch;
 use crate::{
     store::{err, text, Result},
     web_artifacts, workspace_tools,
@@ -27,11 +30,16 @@ pub fn root(
         .canonicalize()
         .map_err(err)?;
     let hash = Sha256::digest(json!([chat, folder, profile]).to_string());
-    let mut dir = base;
-    for name in [
-        "WebExports".to_string(),
+    directory(
+        base,
+        "WebExports",
         hash.iter().map(|b| format!("{b:02x}")).collect(),
-    ] {
+        create,
+    )
+}
+
+fn directory(mut dir: PathBuf, namespace: &str, key: String, create: bool) -> Result<PathBuf> {
+    for name in [namespace.to_owned(), key] {
         dir.push(name);
         if create && !dir.exists() {
             fs::create_dir(&dir).map_err(err)?;
@@ -42,6 +50,31 @@ pub fn root(
         }
     }
     Ok(dir)
+}
+
+// An archive selected from the user's computer belongs to the user. Keep it
+// outside the read/write root available to present and future model calls.
+pub(crate) fn delivery_root(
+    db: &Connection,
+    mid: i64,
+    local: bool,
+    create: bool,
+) -> Result<PathBuf> {
+    let root = bound(db, mid)?.ok_or("网页任务已移除")?;
+    if !local {
+        return Ok(root);
+    }
+    let base = root
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("工作目录不可用")?;
+    let id = Sha256::digest(json!([root.file_name().and_then(|s| s.to_str()), mid]).to_string());
+    directory(
+        base.to_owned(),
+        "WebImports",
+        id.iter().map(|b| format!("{b:02x}")).collect(),
+        create,
+    )
 }
 
 pub fn bound(db: &Connection, mid: i64) -> Result<Option<PathBuf>> {
@@ -75,12 +108,20 @@ pub fn routine(targets: &[tauri::Url], review: &V) -> bool {
 
 pub fn deliver(app: &AppHandle, db: &Connection, a: &V) -> Result<V> {
     let mid = a["mid"].as_i64().ok_or("缺少网页任务")?;
-    let root = bound(db, mid)?.ok_or("网页任务已移除")?;
+    let root = delivery_root(db, mid, a["local"] == true, false)?;
     if a["op"] == "webTaskFolder" {
         open::that_detached(root).map_err(err)?;
         return Ok(V::Null);
     }
     let file = web_artifacts::output_path(&root, text(a, "path"))?;
+    let gallery = a["gallery"] == true;
+    if gallery
+        && !file
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("html"))
+    {
+        return Err("请选择网页目录页".into());
+    }
     let ext = file
         .extension()
         .and_then(|e| e.to_str())
@@ -94,7 +135,7 @@ pub fn deliver(app: &AppHandle, db: &Connection, a: &V) -> Result<V> {
         .file()
         .set_title("另存网页成果")
         .add_filter(ext, &[ext])
-        .set_file_name(name)
+        .set_file_name(if gallery { "页面总览.html" } else { name })
         .blocking_save_file()
     else {
         return Ok(V::Null);
@@ -103,10 +144,16 @@ pub fn deliver(app: &AppHandle, db: &Connection, a: &V) -> Result<V> {
     if target.extension() != file.extension() {
         return Err("另存时请保留原始文件类型".into());
     }
-    let mut source = fs::File::open(&file).map_err(err)?;
     let mut tmp =
         tempfile::NamedTempFile::new_in(target.parent().ok_or("请选择保存位置")?).map_err(err)?;
-    std::io::copy(&mut source, &mut tmp).map_err(err)?;
+    if gallery {
+        use std::io::Write;
+        let body = web_artifacts::viewer::for_app(app, &root, text(a, "path"), true)?;
+        tmp.write_all(body.as_bytes()).map_err(err)?;
+    } else {
+        let mut source = fs::File::open(&file).map_err(err)?;
+        std::io::copy(&mut source, &mut tmp).map_err(err)?;
+    }
     tmp.persist_noclobber(&target)
         .map_err(|_| "无法保存，请确认文件名未被占用且目录可写")?;
     Ok(json!(true))

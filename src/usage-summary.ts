@@ -76,11 +76,20 @@ export function localSummary(
   );
   return {
     calls: totals.calls,
-    tokens: totals.calls && !totals.reported ? null : totals.tokens,
+    tokens:
+      totals.calls && !totals.reported && !totals.partial
+        ? null
+        : totals.tokens,
     unreported: totals.unreported,
     members: totals.members,
     apiCalls: totals.calls - totals.members,
-    cost: !totals.calls ? 0 : totals.priced ? totals.cost : null,
-    unpriced: totals.unknown,
+    cost: !totals.calls
+      ? 0
+      : totals.priced || totals.feeOnly
+        ? totals.cost
+        : null,
+    unpriced: totals.unknown - totals.feeOnly,
+    feeOnly: totals.feeOnly,
+    toolCost: totals.toolCost,
   };
 }

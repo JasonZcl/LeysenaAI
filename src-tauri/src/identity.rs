@@ -29,7 +29,7 @@ pub(crate) fn api_host_provider(host: Option<&str>) -> Option<&'static str> {
         Some(
             "dashscope.aliyuncs.com" | "dashscope-intl.aliyuncs.com" | "dashscope-us.aliyuncs.com",
         ) => "阿里云百炼",
-        Some(host) if host.ends_with(".maas.aliyuncs.com") => "阿里云百炼",
+        Some(host) if crate::tool_providers::workspace_host(host) => "阿里云百炼",
         Some("api.moonshot.cn" | "api.moonshot.ai") => "月之暗面 Moonshot AI",
         Some("tokenhub.tencentmaas.com" | "api.hunyuan.cloud.tencent.com") => "腾讯云",
         Some("open.bigmodel.cn") => "智谱 AI",
@@ -37,7 +37,7 @@ pub(crate) fn api_host_provider(host: Option<&str>) -> Option<&'static str> {
         Some("api.minimax.cn" | "api.minimax.io") => "MiniMax",
         Some("api.siliconflow.cn" | "api.siliconflow.com") => "硅基流动 SiliconFlow",
         Some("openrouter.ai") => "OpenRouter",
-        Some("api.x.ai") => "xAI",
+        Some("api.x.ai" | "api.grok.com") => "xAI",
         Some("api.mistral.ai") => "Mistral AI",
         // Protocols, model names and localhost ports do not establish a vendor.
         _ => return None,

@@ -38,6 +38,23 @@ impl ReadProgress {
             "list_files" => json!(["list_files", path, result]),
             "search" => json!(["search", path, action["query"], result]),
             "read_reports" => json!(["read_reports", action["page"], result]),
+            // A repeated open now selects the same child. Compare the actual
+            // observation, ignoring transient counters and user-facing titles.
+            "browser"
+                if matches!(
+                    text(action, "op"),
+                    "snapshot" | "tabs" | "scroll" | "switch" | "open" | "login" | "reload"
+                ) && result["denied"] != true =>
+            {
+                json!([
+                    "browser",
+                    action["op"],
+                    action["tabId"],
+                    action["url"],
+                    action["direction"],
+                    result
+                ])
+            }
             _ => {
                 // Delegation, browser operations, commands and mutations may
                 // all invalidate earlier evidence. Never infer their effects.
@@ -56,6 +73,14 @@ impl ReadProgress {
             return Ok("");
         }
         self.repeats += 1;
+        if action["tool"] == "browser" {
+            if self.repeats >= STOP {
+                return Err("网页连续返回相同结果，已停止重复访问。可在右侧查看页面，或在网页任务下导入已下载的 ZIP。".into());
+            }
+            if self.repeats >= WARN {
+                return Ok("【网页进度提醒】连续操作未获得新内容。不要重复 open、刷新、读取相同页面或重复要求登录。根据已有页面进行有效操作，无法继续请 finish 说明实际阻碍和未完成部分。\n");
+            }
+        }
         if self.repeats >= STOP {
             return Err("多次检查得到相同结果，提醒模型后仍在重复读取，已停止本轮。可展开步骤查看已检查的文件，补充具体目标后继续。".into());
         }
@@ -114,6 +139,34 @@ mod tests {
             assert!(checks.recent.is_empty());
             assert_eq!(checks.repeats, 0);
         }
+    }
+
+    #[test]
+    fn repeated_browser_open_snapshot_cycles_stop_without_counting_new_evidence() {
+        let mut checks = ReadProgress::default();
+        let mut open = json!({"tool":"browser","op":"open","url":"https://example.org/"});
+        let read = json!({"tool":"browser","op":"snapshot"});
+        let blank = json!({"ok":true,"elements":[],"text":""});
+        for i in 0..5 {
+            let value = json!({"text":i});
+            assert_eq!(checks.observe(&read, &value).unwrap(), "");
+        }
+        for i in 0..7 {
+            open["title"] = json!(format!("第 {i} 次尝试"));
+            let result = checks.observe(if i % 2 == 0 { &open } else { &read }, &blank);
+            match i {
+                0..=3 => assert_eq!(result.unwrap(), ""),
+                4..=5 => assert!(result.unwrap().contains("finish")),
+                _ => assert!(result.unwrap_err().contains("停止重复访问")),
+            }
+        }
+        checks
+            .observe(
+                &json!({"tool":"browser","op":"click","id":1}),
+                &json!({"ok":true}),
+            )
+            .unwrap();
+        assert_eq!(checks.observe(&read, &blank).unwrap(), "");
     }
 
     #[test]

@@ -402,18 +402,63 @@ fn catalog_page(base: &str, page: &V) -> Vec<V> {
         })
         .collect()
 }
+pub(crate) fn mistral_file_id(part: &V) -> Option<&str> {
+    let id = text(part, "file_id");
+    (!id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then_some(id)
+}
+
 pub async fn json_req(req: RequestBuilder) -> Result<V> {
     json_with_limits(req, &mut None).await
 }
 pub async fn json_with_limits(req: RequestBuilder, limits: &mut Option<V>) -> Result<V> {
+    read_json(req, limits, None).await
+}
+
+/// Image creation is non-idempotent. A timeout does not establish that the
+/// provider stopped working. Never retry this request automatically.
+pub(crate) async fn read_json(
+    req: RequestBuilder,
+    limits: &mut Option<V>,
+    image_wait: Option<Duration>,
+) -> Result<V> {
+    let unknown =
+        "绘图服务未在等待时间内返回完整结果，任务可能仍在执行并计费，请先核对服务记录再重试";
     let r = req
-        .timeout(Duration::from_secs(240))
+        .timeout(image_wait.unwrap_or(Duration::from_secs(240)))
         .send()
         .await
-        .map_err(|_| "请求失败，请检查网络和服务地址")?;
+        .map_err(|e| {
+            if image_wait.is_some() && !e.is_connect() {
+                unknown
+            } else {
+                "请求失败，请检查网络和服务地址"
+            }
+        })?;
     *limits = Some(crate::limits::read(&r));
-    let bytes = bounded(r, 40 * 1024 * 1024).await?;
-    let v: V = serde_json::from_slice(&bytes).map_err(|_| "服务未返回 JSON")?;
+    // A gateway can stop waiting even after the upstream accepted the job.
+    // Keep ordinary client errors (bad model, permissions, rate limit) clear.
+    if image_wait.is_some() && (r.status().as_u16() == 408 || r.status().is_server_error()) {
+        return Err(format!("服务返回 HTTP {}，{unknown}", r.status().as_u16()));
+    }
+    let bytes = bounded(r, 40 * 1024 * 1024).await.map_err(|e| {
+        if image_wait.is_some() && e == "下载中断" {
+            unknown.to_owned()
+        } else {
+            e
+        }
+    })?;
+    let v: V = serde_json::from_slice(&bytes).map_err(|_| {
+        if image_wait.is_some() {
+            unknown
+        } else {
+            "服务未返回 JSON"
+        }
+    })?;
     if !v["error"].is_null() {
         return Err("服务未接受请求，请核对模型与权限".into());
     }
@@ -681,7 +726,7 @@ pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
             };
             let member = bill["mode"] == "member" || bill["mode"] == "fallback" && p.key.is_empty();
             let context = [json!({"user":true,"body":body})];
-            if p.protocol == "acp" {
+            let request = if p.protocol == "acp" {
                 crate::acp::chat(
                     text(&p.options, "access"),
                     &p.model,
@@ -691,7 +736,7 @@ pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
                     &mut out,
                     |_| {},
                 )
-                .await?;
+                .await
             } else if member {
                 let home = crate::account::scope(
                     &ws.path,
@@ -710,12 +755,12 @@ pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
                     &mut out,
                     |_| {},
                 )
-                .await?;
+                .await
             } else {
-                p.request(&c, &context, sys, &mut out, |_| {}).await?;
-            }
-            if !text(a, "id").is_empty() {
-                crate::runner::ledger(
+                p.request(&c, &context, sys, &mut out, |_| {}).await
+            };
+            let receipt = if !text(a, "id").is_empty() {
+                Some(crate::runner::ledger(
                     &store::connect(&ws.path)?,
                     0,
                     text(a, "id"),
@@ -726,8 +771,11 @@ pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
                         op
                     },
                     &out,
-                )?;
-            }
+                )?)
+            } else {
+                None
+            };
+            request?;
             if op == "testModel" {
                 return Ok(out.body.chars().take(100).collect::<String>().into());
             }
@@ -736,10 +784,16 @@ pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
             } else {
                 a["paths"].clone()
             };
-            if !member && p.protocol != "acp" && !out.action_complete() {
-                return Ok(V::Null);
+            let selected = if !member && p.protocol != "acp" && !out.action_complete() {
+                V::Null
+            } else {
+                valid_selection(&out.body, &allowed)
+            };
+            if a["withReceipt"] == true {
+                Ok(json!({"selected":selected,"receipt":receipt}))
+            } else {
+                Ok(selected)
             }
-            Ok(valid_selection(&out.body, &allowed))
         }
         "catalog" => {
             let entries = catalog_entries(&p, &c).await?;
@@ -823,16 +877,18 @@ pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
             if !valid(container) || !valid(file) {
                 return Err("无效的分析文件编号".into());
             }
-            let r = auth(
-                &p,
-                c.get(format!(
-                    "{base}/containers/{container}/files/{file}/content"
-                )),
-            )
-            .timeout(Duration::from_secs(60))
-            .send()
-            .await
-            .map_err(|_| "文件已失效或网络错误")?;
+            let url = if container == "mistral-files"
+                && crate::tool_providers::adapter(&p) == "mistral"
+            {
+                format!("{base}/files/{file}/content")
+            } else {
+                format!("{base}/containers/{container}/files/{file}/content")
+            };
+            let r = auth(&p, c.get(url))
+                .timeout(Duration::from_secs(60))
+                .send()
+                .await
+                .map_err(|_| "文件已失效或网络错误")?;
             let bytes = bounded(r, 32 * 1024 * 1024).await?;
             let db = store::connect(&ws.path)?;
             db.execute(
@@ -860,6 +916,76 @@ mod tests {
             request.extend_from_slice(&chunk[..read]);
         }
         String::from_utf8(request).unwrap()
+    }
+
+    #[tokio::test]
+    async fn generation_errors_distinguish_unconfirmed_results_from_client_rejections() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/generate", listener.local_addr().unwrap());
+        let client = Client::builder().no_proxy().build().unwrap();
+        for (status, drawing, uncertain) in [
+            (408, true, true),
+            (502, true, true),
+            (503, true, true),
+            (504, true, true),
+            (200, true, true), // truncated JSON with an otherwise complete HTTP body
+            (403, true, false),
+            (429, true, false),
+            (504, false, false),
+        ] {
+            let mut limits = None;
+            let request = read_json(
+                client.post(&url),
+                &mut limits,
+                drawing.then_some(Duration::from_secs(3)),
+            );
+            let serve = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_probe(&mut stream).await;
+                stream.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Length: 1\r\nConnection: close\r\n\r\n[").as_bytes()).await.unwrap();
+            };
+            let (result, _) = tokio::join!(request, serve);
+            let error = result.unwrap_err();
+            if status != 200 {
+                assert!(error.contains(&format!("HTTP {status}")));
+            }
+            assert_eq!(error.contains("可能仍在执行并计费"), uncertain);
+        }
+    }
+
+    #[tokio::test]
+    async fn image_timeout_does_not_replay_or_claim_cancellation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/generate", listener.local_addr().unwrap());
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut limits = None;
+        let request = read_json(
+            client.post(url),
+            &mut limits,
+            Some(Duration::from_millis(350)),
+        );
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let headers = read_probe(&mut stream).await;
+            assert!(headers.starts_with("POST /generate "));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\n{}")
+                .await
+                .unwrap();
+            stream
+        };
+        // Keep a partial body open until the client's deadline expires.
+        let (result, _stream) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(request, serve)
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().contains("可能仍在执行并计费"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -956,13 +1082,7 @@ fn source(base: &str) -> &'static V {
         serde_json::from_str(include_str!("../model-sources.json"))
             .expect("invalid model source data")
     });
-    &v[match base {
-        "https://api.deepseek.com/v1" => "https://api.deepseek.com",
-        "https://generativelanguage.googleapis.com/v1" => {
-            "https://generativelanguage.googleapis.com/v1beta"
-        }
-        other => other,
-    }]
+    &v[crate::tool_providers::canonical(base)]
 }
 fn available(base: &str, name: &str, day: &str) -> bool {
     source(base)["ends"][name.to_ascii_lowercase()]

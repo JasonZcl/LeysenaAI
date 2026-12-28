@@ -114,7 +114,14 @@ impl Gate {
             .tempdir()
             .map_err(|_| FAILED)?;
         let (send, receive) = oneshot::channel();
-        let start_by = Instant::now() + Duration::from_secs(15);
+        // Large design archives are built before the browser starts the
+        // transfer. Keep ordinary link grants short and single-use.
+        let wait = if link.is_none() && super::design_site(&page) {
+            90
+        } else {
+            15
+        };
+        let start_by = Instant::now() + Duration::from_secs(wait);
         *gate = Some(Grant {
             page,
             link,
@@ -201,7 +208,7 @@ impl Pending {
                 result = &mut self.receive => break result.map_err(|_| FAILED)??,
                 _ = &mut deadline => {
                     abort();
-                    return Err("下载超过 120 秒，已关闭下载窗口".into());
+                    return Err("下载超过 120 秒，已关闭下载标签页".into());
                 }
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {
                     if !live() {
@@ -322,6 +329,7 @@ pub(super) fn standalone(url: &Url) -> Result<()> {
     let host = url.host_str().unwrap_or("");
     if [
         "stitch.withgoogle.com",
+        "stitch.google.com",
         "figma.com",
         "canva.com",
         "accounts.google.com",

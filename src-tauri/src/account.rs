@@ -44,13 +44,55 @@ pub(super) fn login_changed(home: Option<&Path>) {
 pub(super) struct Session {
     home: Option<PathBuf>,
     generation: u64,
-    _process: Child,
-    _cwd: tempfile::TempDir,
+    _process: ClientProcess,
     input: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     seq: i32,
     early: VecDeque<V>,
 }
+
+/// Keep a CLI's private working directory alive until the process releases it.
+/// This guard also runs when initialization fails or a request is cancelled.
+pub(super) struct ClientProcess(Option<(Child, tempfile::TempDir)>);
+
+impl ClientProcess {
+    pub(super) fn new(child: Child, cwd: tempfile::TempDir) -> Self {
+        Self(Some((child, cwd)))
+    }
+
+    #[cfg(feature = "smoke")]
+    pub(super) fn child(&mut self) -> &mut Child {
+        &mut self.0.as_mut().unwrap().0
+    }
+
+    #[cfg(all(test, feature = "smoke"))]
+    fn id(&self) -> Option<u32> {
+        self.0.as_ref()?.0.id()
+    }
+
+    #[cfg(all(test, feature = "smoke"))]
+    pub(super) fn cwd(&self) -> &Path {
+        self.0.as_ref().unwrap().1.path()
+    }
+}
+
+impl Drop for ClientProcess {
+    fn drop(&mut self) {
+        let Some((mut child, cwd)) = self.0.take() else {
+            return;
+        };
+        // kill_on_drop initiates termination but does not wait. Windows keeps
+        // the current directory locked until the process has actually exited.
+        let _ = child.start_kill();
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            tauri::async_runtime::spawn(async move {
+                let _ = timeout(Duration::from_secs(3), child.wait()).await;
+                drop(cwd);
+            });
+        }
+    }
+}
+
 pub(super) fn member_root(db: &Path) -> Result<PathBuf> {
     let root = db.with_file_name("MemberProfiles");
     if root.is_symlink() {
@@ -203,8 +245,7 @@ impl Session {
             generation,
             input: child.stdin.take().ok_or("无法打开 Codex")?,
             lines: BufReader::new(child.stdout.take().ok_or("无法读取 Codex")?).lines(),
-            _process: child,
-            _cwd: dir,
+            _process: ClientProcess::new(child, dir),
             seq: 0,
             early: VecDeque::new(),
         };
@@ -667,6 +708,7 @@ pub(super) async fn chat(
         loop {
             let event = session.read().await?;
             if response.event(&event, thread, turn_id, out, &mut update)? {
+                if search { response.verify_search()?; }
                 return Ok((session, thread.to_owned()));
             }
         }

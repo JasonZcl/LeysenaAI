@@ -1,10 +1,48 @@
-.followupQueue {
-  max-height: min(146px, 20vh);
-  overflow: auto;
+.followupPanel {
   margin: 0 5px 7px;
   background: var(--paper);
   border-radius: 15px;
   border: 1px solid var(--line);
+  overflow: hidden;
+}
+.followupToggle {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 7px 13px;
+  font-size: 12px;
+  color: var(--muted);
+  border-radius: 0;
+}
+.followupToggle[aria-expanded="true"] {
+  border-bottom: 1px solid var(--line);
+}
+.followupToggle svg {
+  width: 15px;
+  height: 15px;
+}
+.followupToggle svg:last-child {
+  margin-left: auto;
+}
+.followupToggle span:first-of-type {
+  color: var(--text);
+  font-weight: 500;
+}
+.followupHeld {
+  color: var(--danger);
+}
+.followupQueue {
+  container-type: inline-size;
+  --queue-row: 42px;
+  max-height: calc(3 * var(--queue-row));
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-snap-type: y proximity;
+}
+@media (max-height: 700px) {
+  .followupQueue {
+    max-height: calc(2 * var(--queue-row));
+  }
 }
 .followupItem,
 .followupActions {
@@ -15,7 +53,12 @@
   color: var(--muted);
 }
 .followupItem {
-  padding: 5px 8px 5px 13px;
+  min-height: var(--queue-row);
+  padding: 3px 8px 3px 13px;
+  scroll-snap-align: start;
+}
+.followupItem > :not(.followupText) {
+  flex: none;
 }
 .followupItem + .followupItem {
   border-top: 1px solid var(--line);
@@ -31,6 +74,7 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  line-height: 17px;
 }
 .followupQueue small,
 .followupActions small {
@@ -57,25 +101,130 @@
 .followupItem button {
   padding: 6px;
 }
-.followupItem .prioritizeQueued {
+.followupItem button.followupText {
+  display: block;
+  padding: 0 4px;
+  min-height: 32px;
+  text-align: left;
+  color: var(--text);
+}
+.followupItem button.followupText:not(:disabled):hover {
   color: var(--accent);
+}
+.followupMove {
+  display: flex;
+}
+.followupMove button:disabled {
+  opacity: 0.28;
+}
+.followupToggle:focus-visible {
+  outline-offset: -3px;
+}
+.followupPanel button:focus-visible,
+.followupActions button:focus-visible {
+  outline: 2px solid var(--accent);
+}
+.followupItem .steerQueued,
+.followupItem .prioritizeQueued {
+  gap: 4px;
   font-size: 12px;
   white-space: nowrap;
+}
+.followupItem .steerQueued {
+  color: var(--accent);
+}
+.followupItem .prioritizeQueued:not(:disabled):hover,
+#interrupt-send:not(:disabled):hover {
+  color: var(--danger);
 }
 .followupItem svg,
 .followupActions svg {
   width: 15px;
   height: 15px;
 }
-#queue-send {
+.followupActions .followupPrimary {
   background: var(--active);
   color: var(--accent);
 }
-#queue-send:not(:disabled):hover {
+.followupActions .followupPrimary:not(:disabled):hover {
   background: var(--purple);
   color: white;
 }
-#queue-send svg:last-child {
-  width: 13px;
+.followupActions kbd {
+  display: inline-flex;
+  align-items: center;
+  font: inherit;
+  font-size: 11px;
   opacity: 0.8;
+}
+.followupActions kbd svg {
+  width: 13px;
+}
+.queuedEditor textarea {
+  display: block;
+  min-height: 90px;
+  max-height: 45dvh;
+}
+.queuedEditor p {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 10px 0 0;
+  overflow-wrap: anywhere;
+}
+.queuedEditor p[role="alert"] {
+  color: var(--danger);
+}
+.queuedEditor ul,
+.queuedEditor li,
+.queuedEditor footer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.queuedEditor ul {
+  flex-wrap: wrap;
+  list-style: none;
+  padding: 0;
+  margin: 10px 0 0;
+}
+.queuedEditor li {
+  max-width: 100%;
+  font-size: 12px;
+  background: var(--shade);
+  border-radius: 8px;
+  padding: 4px 8px;
+}
+.queuedEditor li svg {
+  width: 14px;
+}
+.queuedEditor li span {
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.queuedEditor footer {
+  justify-content: flex-end;
+  margin-top: 20px;
+}
+@container (max-width: 550px) {
+  .followupItem .steerQueued span,
+  .followupItem .prioritizeQueued span {
+    display: none;
+  }
+  .followupItem {
+    gap: 2px;
+    padding-inline: 7px;
+  }
+}
+@container (max-width: 360px) {
+  .followupItem {
+    flex-wrap: wrap;
+  }
+  .followupText {
+    min-width: 55%;
+  }
+  .followupMove {
+    margin-left: auto;
+  }
 }

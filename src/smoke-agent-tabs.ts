@@ -1,4 +1,5 @@
 import { api, type Msg } from "./core";
+import { taskDock } from "./smoke-dock";
 
 type Step = {
   id: number;
@@ -115,6 +116,17 @@ export async function checkAgentTabs({
             (seq === denied ? ":not(.primary)" : ".primary"),
         );
         if (!details || !choice) return false;
+        if (seq === 2 && !(await taskDock(mid, 1, 1))) return false;
+        if (
+          seq === 2 &&
+          !document
+            .querySelector('.browserTab[data-task="true"]')
+            ?.textContent?.includes("浏览器本地交互验证")
+        )
+          return false;
+        if (seq === 6 && !(await taskDock(mid, 2, 2))) return false;
+        if (seq === 9 && !(await taskDock(mid, 1, 2))) return false;
+        if (seq === 13 && !(await taskDock(mid, 1, 1))) return false;
         if (
           op !== "tabs" &&
           !details
@@ -149,7 +161,7 @@ export async function checkAgentTabs({
     )
       throw Error("unexpected browser receipts");
     if (
-      /browserReview|case=|Leysena 浏览验证|测试关键词|等待填写|已收到输入事件|浏览器本地测试页|fixture-/.test(
+      /browserReview|case=|Leysena 浏览验证|测试关键词|等待填写|已收到输入事件|浏览器本地测试页|浏览器本地交互验证|fixture-/.test(
         JSON.stringify(run.steps),
       )
     )
@@ -158,4 +170,9 @@ export async function checkAgentTabs({
       );
     return true;
   }, "agent-tabs-state-and-redacted-history");
+  await wait(
+    async () =>
+      (await taskDock(mid, 0, 0)) && !document.querySelector(".browserPane"),
+    "agent-tabs-closed",
+  );
 }

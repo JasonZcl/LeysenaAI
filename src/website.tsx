@@ -1,5 +1,7 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useLayoutEffect } from "react";
 import { api } from "./core";
+import { browserBounds } from "./browser-tabs";
+import { Modal, useActiveLayer } from "./dialogs";
 import { parseUsage, type Reading, type UsageWindow } from "./quota";
 
 type Snapshot = {
@@ -94,23 +96,81 @@ export function ApiLimits({ id, tick }: { id: string; tick: number }) {
   );
 }
 const url = "https://chatgpt.com/settings/usage";
-const site = (mode: string, email = "") =>
-  api<string>("website", { mode, email });
+let pendingSite = Promise.resolve();
+function site(mode: string, email = "", bounds?: number[]) {
+  const next = pendingSite.then(() =>
+    api<string>("website", { mode, email, bounds }),
+  );
+  pendingSite = next.then(
+    () => {},
+    () => {},
+  );
+  return next;
+}
+
+function UsageViewport({
+  ready,
+  note,
+}: {
+  ready: (flag: boolean) => void;
+  note: (s: string) => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const layer = useActiveLayer();
+  useLayoutEffect(
+    () => () => {
+      void site("close").catch(() => {});
+    },
+    [],
+  );
+  useLayoutEffect(() => {
+    const element = ref.current!;
+    if (!layer.contains(element) || element.closest("[inert]")) {
+      void site("hide").catch(() => {});
+      return;
+    }
+    let live = true;
+    let previous = "";
+    const update = () => {
+      const bounds = browserBounds(element);
+      if (!bounds[2] || !bounds[3] || previous === bounds.join()) return;
+      previous = bounds.join();
+      void site("open", "", bounds).then(
+        () => {
+          if (live) ready(true);
+        },
+        (e) => {
+          if (live) note(String(e));
+        },
+      );
+    };
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    window.addEventListener("resize", update);
+    update();
+    return () => {
+      live = false;
+      observer.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, [layer, note, ready]);
+  return <div className="usageViewport" ref={ref} />;
+}
 export function WebsiteUsage({ expected }: { expected: string }) {
   const [usage, show] = useState<Reading>(),
     [pending, busy] = useState(false),
     [notice, note] = useState(""),
     [paste, edit] = useState(false),
     [value, set] = useState("");
-  const alive = useRef(true),
-    opened = useRef(false);
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-      if (opened.current) void site("close").catch(() => {});
-    };
-  }, []);
+  const [visible, present] = useState(false);
+  const [ready, setReady] = useState(false);
+  const session = useRef(0);
+  function dismiss() {
+    session.current++;
+    setReady(false);
+    present(false);
+    note("");
+  }
   function display(s: string) {
     const data = parseUsage(s, Date.now(), expected);
     if (!data)
@@ -122,6 +182,7 @@ export function WebsiteUsage({ expected }: { expected: string }) {
     note("");
   }
   async function run(action: string) {
+    const target = session.current;
     busy(true);
     note("");
     try {
@@ -137,31 +198,30 @@ export function WebsiteUsage({ expected }: { expected: string }) {
             set("");
           }
           return;
-        case "read":
+        case "read": {
           show(undefined);
-          display(await site("read", expected));
+          const result = await site("read", expected);
+          if (target !== session.current) return;
+          display(result);
+          dismiss();
           return;
+        }
         case "close":
-          await site("close");
-          opened.current = false;
+          dismiss();
           set("");
           edit(false);
           show(undefined);
-          note("官网窗口已关闭，已清空本次读取。");
+          note("已清空本次读取。");
           return;
-        default:
-          await site(action);
-          opened.current = true;
-          if (!alive.current) {
-            await site("close");
-            return;
-          }
-          note(
-            "请在官网窗口完成登录，等用量显示后回到这里点击「读取当前页」。",
-          );
+        case "back":
+          await site("back");
+          return;
+        case "open":
+          present(true);
+          return;
       }
     } catch (e) {
-      note(String(e).replace(/^Error: /, ""));
+      if (target === session.current) note(String(e).replace(/^Error: /, ""));
     } finally {
       busy(false);
     }
@@ -169,7 +229,11 @@ export function WebsiteUsage({ expected }: { expected: string }) {
   const action = (mode: string, label: string) => (
     <button
       className={mode === "read" || mode === "paste" ? "primary" : ""}
-      disabled={pending || (mode === "paste" && !value.trim())}
+      disabled={
+        pending ||
+        (mode === "paste" && !value.trim()) ||
+        (["read", "back"].includes(mode) && !ready)
+      }
       onClick={() => void run(mode)}
     >
       {label}
@@ -186,10 +250,23 @@ export function WebsiteUsage({ expected }: { expected: string }) {
       </small>
       <div className="bar">
         {action("open", "打开官网")}
-        {action("back", "回到用量页")}
-        {action("read", "读取当前页")}
-        {action("close", "关闭并清空")}
+        {action("close", "清空读取结果")}
       </div>
+      {visible && (
+        <Modal title="ChatGPT 官网用量" className="usageDialog" close={dismiss}>
+          <div className="bar">
+            <small role="status">
+              {notice ||
+                (ready
+                  ? "请在下方登录，核对账号和用量后再读取。"
+                  : "正在打开官网…")}
+            </small>
+            {action("back", "回到用量页")}
+            {action("read", "读取当前页")}
+          </div>
+          <UsageViewport ready={setReady} note={note} />
+        </Modal>
+      )}
       <div className="bar">
         {action("external", "用系统浏览器打开")}
         <button
@@ -217,7 +294,7 @@ export function WebsiteUsage({ expected }: { expected: string }) {
           <div className="bar">{action("paste", "识别额度")}</div>
         </>
       )}
-      {notice && <small role="status">{notice}</small>}
+      {!visible && notice && <small role="status">{notice}</small>}
       {usage && (
         <section className="websiteReading">
           <div className="usageHeading">

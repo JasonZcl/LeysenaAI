@@ -36,9 +36,19 @@ pub(super) struct Turn {
     items: HashMap<String, Message>,
     current: Option<String>,
     bytes: usize,
+    searched: bool,
+    search_failed: bool,
 }
 
 impl Turn {
+    pub(super) fn verify_search(&self) -> Result<()> {
+        if self.searched && !self.search_failed {
+            Ok(())
+        } else {
+            Err("未收到会员服务已完成的联网搜索记录，正文仅供参考".into())
+        }
+    }
+
     pub(super) fn event(
         &mut self,
         event: &V,
@@ -136,6 +146,18 @@ impl Turn {
         out: &mut Reply,
         update: &mut impl FnMut(&str),
     ) -> Result<()> {
+        // Only completed items from the current turn count. A request,
+        // progress notification or links in prose are not a search result.
+        if data["type"] == "webSearch" && complete && !text(data, "id").is_empty() {
+            let status = text(data, "status");
+            if data["error"].is_null()
+                && matches!(status, "" | "completed" | "success" | "succeeded")
+            {
+                self.searched = true;
+            } else {
+                self.search_failed = true;
+            }
+        }
         if data["type"] != "agentMessage" {
             return Ok(());
         }
@@ -229,6 +251,36 @@ mod tests {
 
     fn answer(text: &str) -> V {
         json!({"type":"agentMessage","id":"a","phase":"final_answer","text":text})
+    }
+
+    #[test]
+    fn explicit_search_requires_a_completed_item_from_this_turn() {
+        let mut turn = Turn::default();
+        let mut out = Reply::default();
+        let search = json!({"id":"s","type":"webSearch","query":"news"});
+        let event = |method: &str, thread: &str| json!({"method":method,"params":{"threadId":thread,"turnId":"t","item":search}});
+        for msg in [
+            event("item/started", "thread"),
+            event("item/completed", "other"),
+        ] {
+            turn.event(&msg, "thread", "t", &mut out, &mut |_| {})
+                .unwrap();
+            assert!(turn.verify_search().is_err());
+        }
+        turn.event(
+            &event("item/completed", "thread"),
+            "thread",
+            "t",
+            &mut out,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(turn.verify_search().is_ok());
+        let mut failure = event("item/completed", "thread");
+        failure["params"]["item"]["status"] = "failed".into();
+        turn.event(&failure, "thread", "t", &mut out, &mut |_| {})
+            .unwrap();
+        assert!(turn.verify_search().is_err());
     }
 
     #[test]

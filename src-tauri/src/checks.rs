@@ -5,6 +5,10 @@ use std::{
     io::{Read, Write},
     time::Instant,
 };
+
+#[cfg(not(feature = "smoke"))]
+mod provider_audit;
+
 #[test]
 fn store_query_paths() {
     let mut db = Connection::open_in_memory().unwrap();

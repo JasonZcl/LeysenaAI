@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension, Params};
 use serde_json::{json, Value as V};
-use std::{path::Path, time::Duration};
+use std::{collections::HashSet, path::Path, time::Duration};
 use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -58,6 +58,7 @@ fn setup_workspace(db: &rusqlite::Transaction<'_>) -> Result<()> {
  CREATE TABLE IF NOT EXISTS groups(chat TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,folder TEXT REFERENCES folders(id) ON DELETE CASCADE);
  CREATE TABLE IF NOT EXISTS plans(id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,minutes INTEGER,delivery TEXT,docs TEXT,tool TEXT);
  CREATE TABLE IF NOT EXISTS bindings(job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,model TEXT,service TEXT,service_model TEXT);
+ CREATE TABLE IF NOT EXISTS job_search_queries(job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,query TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY,job TEXT,title TEXT,started INTEGER,mid INTEGER,error TEXT);
  CREATE INDEX IF NOT EXISTS by_run_message ON runs(mid);
  CREATE INDEX IF NOT EXISTS by_run_job ON runs(job,mid);
@@ -69,6 +70,8 @@ fn setup_workspace(db: &rusqlite::Transaction<'_>) -> Result<()> {
  CREATE TABLE IF NOT EXISTS filed_artifacts(mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE);
  CREATE TABLE IF NOT EXISTS ledger(id TEXT PRIMARY KEY,mid INTEGER,created INTEGER,profile TEXT,provider TEXT,model TEXT,tool TEXT,input INTEGER,cached INTEGER,output INTEGER,cost REAL);
  CREATE INDEX IF NOT EXISTS ledger_time ON ledger(created);
+ CREATE INDEX IF NOT EXISTS ledger_message ON ledger(mid);
+ CREATE TABLE IF NOT EXISTS ledger_fees(ledger_id TEXT PRIMARY KEY REFERENCES ledger(id) ON DELETE CASCADE,amount REAL NOT NULL CHECK(amount>0));
  CREATE TABLE IF NOT EXISTS snippets(id INTEGER PRIMARY KEY AUTOINCREMENT,mid INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,ordinal INTEGER,filename TEXT,body TEXT,title TEXT,category TEXT,favorite INTEGER,trashed INTEGER,UNIQUE(mid,ordinal));
  CREATE TABLE IF NOT EXISTS cloud(profile TEXT,container TEXT,file TEXT,data BLOB,PRIMARY KEY(profile,container,file));
  CREATE TABLE IF NOT EXISTS archive(mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,name TEXT,data BLOB);
@@ -201,11 +204,46 @@ fn job_schedule(at: i64, repeat: &str, minutes: i64, enabled: bool) -> Result<i6
     .ok_or_else(|| "请为启用的计划选择有效的未来执行时间".to_owned())
 }
 
-fn resume(db: &Connection, key: &str) -> Result<usize> {
+// Resolve the effective tool account both on save and when resuming an
+// existing plan. No credentials are read from the vault in the editor.
+fn job_search<'a>(
+    db: &Connection,
+    session: &HashSet<String>,
+    service: &str,
+    standalone: bool,
+    prompt: &str,
+    query: &'a str,
+) -> Result<Option<&'a str>> {
+    let billing = pref(db, "billing")?;
     let rows = list(
         db,
-        "SELECT j.*,p.minutes,p.delivery,p.docs,x.project,x.locked,
-                b.model,b.service,b.service_model
+        "SELECT p.id,p.protocol,p.url,p.remember,json_extract(o.options,'$.envKey') envKey
+         FROM profiles p LEFT JOIN profile_options o ON o.profile=p.id AND json_valid(o.options)
+         WHERE p.id=?",
+        [service],
+    )?;
+    let p = &rows[0];
+    let mode = text(&billing[service], "mode");
+    crate::tool_providers::member_tool(
+        mode,
+        mode == "fallback" && !crate::model::api_configured(p, session),
+        "search",
+        standalone,
+    )?;
+    if p["protocol"] == "chat" && crate::tool_providers::vendor(text(p, "url")) == "kimi" {
+        if !query.trim().is_empty() {
+            return Ok(Some(crate::media::search_query(query)?));
+        }
+        crate::media::search_query(prompt)?;
+    }
+    Ok(None)
+}
+
+fn resume(db: &Connection, key: &str, session: &HashSet<String>) -> Result<usize> {
+    let rows = list(
+        db,
+        "SELECT j.*,p.minutes,p.delivery,p.docs,p.tool,x.project,x.locked,
+                b.model,b.service,b.service_model,(SELECT query FROM job_search_queries WHERE job=j.id) searchQuery
          FROM jobs j LEFT JOIN plans p ON p.id=j.id
          LEFT JOIN job_context x ON x.job=j.id
          LEFT JOIN bindings b ON b.job=j.id WHERE j.id=?",
@@ -234,6 +272,16 @@ fn resume(db: &Connection, key: &str) -> Result<usize> {
             || !crate::model::valid_model(text(job, "service_model"))
         {
             return Err("请重新绑定计划的模型和服务".into());
+        }
+        if job["tool"] == "search" {
+            job_search(
+                db,
+                session,
+                text(job, "service"),
+                job["profile"] == job["service"] && job["model"] == job["service_model"],
+                prompt,
+                text(job, "searchQuery"),
+            )?;
         }
     }
     let docs = match &job["docs"] {
@@ -361,6 +409,10 @@ fn chat_page(db: &Connection, a: &V, folder: &str, term: &str, offset: i64) -> R
 }
 
 pub fn query(db: &mut Connection, a: &V) -> Result<V> {
+    query_in_session(db, a, &HashSet::new())
+}
+
+pub fn query_in_session(db: &mut Connection, a: &V, session: &HashSet<String>) -> Result<V> {
     let op = text(a, "op");
     let key = text(a, "id");
     let term = text(a, "q").trim();
@@ -415,7 +467,19 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     ) SELECT * FROM history WHERE ?3='' OR state=?3 ORDER BY id DESC LIMIT ?4 OFFSET ?5",
       params![key,a["paused"].to_string(),text(a,"state"),limit,offset])
   },
-  "ledger"=>return list(db,"SELECT date(created/1000,'unixepoch','localtime') day,profile,provider,model,tool,count(*) calls,count(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN 1 END) reported,sum(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN input+output END) tokens,sum(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN input END) input,sum(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN cached END) cached,sum(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN output END) output,sum(cost) cost,count(cost) priced FROM ledger WHERE created>=? AND created<? GROUP BY day,profile,provider,model,tool ORDER BY day",[a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX)]),
+  "ledger"=>return list(db,"SELECT date(created/1000,'unixepoch','localtime') day,
+       profile,provider,model,tool,count(*) calls,
+       count(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN 1 END) reported,
+       sum(input+output) tokens,
+       count(CASE WHEN (input IS NULL)<>(output IS NULL) THEN 1 END) partial,
+       sum(CASE WHEN (input IS NULL)<>(output IS NULL) THEN coalesce(input,output) END) partialTokens,
+       sum(CASE WHEN output IS NOT NULL THEN input END) input,
+       sum(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN cached END) cached,
+       sum(CASE WHEN input IS NOT NULL THEN output END) output,
+       sum(coalesce(cost,f.amount)) cost,count(cost) priced,
+       sum(f.amount) toolCost,count(CASE WHEN cost IS NULL THEN f.amount END) feeOnly
+     FROM ledger LEFT JOIN ledger_fees f ON f.ledger_id=ledger.id
+     WHERE created>=? AND created<? GROUP BY day,profile,provider,model,tool ORDER BY day",[a["from"].as_i64().unwrap_or(0),a["to"].as_i64().unwrap_or(i64::MAX)]),
   "pendingOriginals"=>return list(db,"SELECT m.id,m.workflow,m.body FROM archive_queue q JOIN messages m ON m.id=q.mid ORDER BY m.id",[]),
   "saveOriginal"=>{
     use base64::{engine::general_purpose::STANDARD,Engine};
@@ -553,7 +617,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
        "resume"=>{
          if tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=? AND enabled=1)",[k],|r|r.get::<_,bool>(0)).map_err(err)?{continue}
          let expired=tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=? AND enabled=0 AND repeat='once' AND at<=?)",params![k,now()],|r|r.get::<_,bool>(0)).map_err(err)?;
-         if expired {skipped.push(k);}else{resume(&tx,k)?;}
+         if expired {skipped.push(k);}else{resume(&tx,k,session)?;}
          continue
        },
        "pause"=>tx.execute("UPDATE jobs SET enabled=0 WHERE id=?",[k]),
@@ -563,20 +627,29 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
     if skipped.len()==selected.len(){return Err("单次计划已过期，请先重新设置时间".into())}
     tx.commit().map_err(err)?;return Ok(json!({"skipped":skipped}))
   }
-  "overview"=>return Ok(json!({
-   "profiles":list(db,"SELECT p.*,EXISTS(
-      SELECT 1 FROM prefs b,json_each(CASE WHEN json_valid(b.value) THEN b.value ELSE '{}' END) a
-      WHERE b.name='billing' AND a.key=p.id AND typeof(a.key)='text'
-        AND CASE WHEN a.type='object' THEN json_extract(a.value,'$.mode')='member' ELSE 0 END
-    ) AS member,
+  "overview"=>{
+   let billing=pref(db,"billing")?;
+   let tools=pref(db,"tools")?;
+   let mut profiles=list(db,"SELECT p.*,
     json_extract(o.options,'$.access') access,json_extract(o.options,'$.family') family,
     json_extract(o.options,'$.requestStreamUsage') requestStreamUsage,json_extract(o.options,'$.envKey') envKey,
     json_extract(o.options,'$.serviceTier') serviceTier,json_extract(o.options,'$.reasoningEffort') reasoningEffort
     FROM profiles p LEFT JOIN profile_options o ON o.profile=p.id AND json_valid(o.options)
-    ORDER BY p.rowid",[])?,
+    ORDER BY p.rowid",[])?;
+   for p in profiles.as_array_mut().into_iter().flatten(){
+       let mode=text(&billing[text(p,"id")],"mode");
+       p["member"]=i64::from(mode=="member").into();
+       if mode=="fallback" && !crate::model::api_configured(p,session) {
+           p["memberToolsOnly"]=true.into();
+       }
+   }
+   return Ok(json!({
+   "profiles":profiles,
    "folders":list(db,"SELECT f.*,p.root,p.docs,p.recent FROM folders f LEFT JOIN projects p ON p.id=f.id ORDER BY f.name",[])?,
-   "jobs":list(db,"SELECT j.*,p.minutes,p.delivery,p.docs,p.tool,x.project,x.locked,b.model fixedModel,b.service,b.service_model,EXISTS(SELECT 1 FROM legacy_quote_jobs q WHERE q.job=j.id AND q.prompt=j.prompt) quoteJob FROM jobs j LEFT JOIN plans p ON p.id=j.id LEFT JOIN job_context x ON x.job=j.id LEFT JOIN bindings b ON b.job=j.id ORDER BY at",[])?,
-  })),
+   "searchService":text(&tools["search"],"id"),
+   "searchModel":text(&tools["search"],"model"),
+   "jobs":list(db,"SELECT j.*,p.minutes,p.delivery,p.docs,p.tool,x.project,x.locked,b.model fixedModel,b.service,b.service_model,(SELECT query FROM job_search_queries WHERE job=j.id) searchQuery,EXISTS(SELECT 1 FROM legacy_quote_jobs q WHERE q.job=j.id AND q.prompt=j.prompt) quoteJob FROM jobs j LEFT JOIN plans p ON p.id=j.id LEFT JOIN job_context x ON x.job=j.id LEFT JOIN bindings b ON b.job=j.id ORDER BY at",[])?,
+  }))},
   "chats"=>return chat_page(db,a,key,term,offset),
   "chat"=>return list(db,&format!("SELECT {CHAT_FIELDS} FROM chats c LEFT JOIN chat_options o ON o.chat=c.id WHERE c.id=?"),[key]),
   "chatMatches"=>{
@@ -599,6 +672,9 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
    }else{a["before"].as_i64().unwrap_or(i64::MAX)};
    // One extra visible row distinguishes a full final page without another query.
    let mut page=list(db,"SELECT * FROM (SELECT id,user,body,created,model,state,notice,workflow,coalesce((SELECT m.favorite FROM message_scope s JOIN messages m ON m.id=s.source WHERE s.mid=messages.id AND s.kind='delivery'),favorite) favorite,input,output,elapsed,
+    CASE WHEN user=0 THEN (SELECT count(*) FROM ledger WHERE mid=messages.id) END usageCalls,
+    CASE WHEN user=0 AND (input IS NULL OR output IS NULL) THEN
+      (SELECT sum(coalesce(input+output,input,output)) FROM ledger WHERE mid=messages.id) END knownTokens,
     (SELECT source FROM message_scope WHERE mid=messages.id AND kind='delivery') source,
     (SELECT receipt FROM code_reviews WHERE mid=messages.id) reviewId,
     CASE WHEN state IN ('failed','stopped') AND user=0 THEN
@@ -794,8 +870,9 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
    let requested=text(a,"service_model").trim();
    let sm=if !search {fixed}
        else if !requested.is_empty(){requested}
-       else if service==text(route,"id"){text(route,"model").trim()}
+       else if service==text(route,"id") || (text(a,"service").is_empty() && text(route,"id").is_empty()){text(route,"model").trim()}
        else {""};
+   let sm=if sm.is_empty() && service==profile {fixed} else {sm};
    let (model,service_model,acp):(String,String,bool)=tx.query_row(
        "SELECT coalesce(nullif(?3,''),p.model,''),coalesce(nullif(?4,''),s.model,''),
                coalesce(p.protocol='acp' OR s.protocol='acp',0)
@@ -804,6 +881,12 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
    ).optional().map_err(err)?.ok_or("请重新选择定时任务的模型和工具连接")?;
    if acp{return Err("官方客户端连接使用当前登录账号，不支持后台定时任务".into())}
+   let search_query=if search {
+       if a["expectedSearchService"].as_str().is_some_and(|id|id!=service) {
+            return Err("搜索连接已变更，请刷新计划后重新确认".into());
+       }
+       job_search(&tx,session,service,profile==service && model==service_model,prompt,text(a,"searchQuery"))?
+   } else { None };
    if !crate::model::valid_model(&model){return Err("请检查计划的模型 ID".into())}
    if !crate::model::valid_model(&service_model){return Err("请检查计划的搜索模型 ID".into())}
    changed=tx.execute("INSERT INTO jobs(id,name,prompt,profile,workflow,repeat,at,enabled) SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM profiles WHERE id=?4) ON CONFLICT(id) DO UPDATE SET name=excluded.name,prompt=excluded.prompt,profile=excluded.profile,workflow=excluded.workflow,repeat=excluded.repeat,at=excluded.at,enabled=excluded.enabled",params![jid,name(a)?,prompt,profile,a["workflow"].as_i64(),repeat,at,enabled]).map_err(err)?;
@@ -832,6 +915,10 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
           params![jid,model,service,service_model],
       ).map_err(err)?;
       tx.execute("INSERT OR REPLACE INTO plans VALUES(?,?,?,?,?)",params![jid,minutes,delivery,docs,text(a,"tool")]).map_err(err)?;
+      tx.execute("DELETE FROM job_search_queries WHERE job=?",[&jid]).map_err(err)?;
+      if let Some(query)=search_query {
+          tx.execute("INSERT INTO job_search_queries(job,query) VALUES(?,?)",params![jid,query]).map_err(err)?;
+      }
    }
    tx.commit().map_err(err)?;
   }
@@ -851,7 +938,7 @@ pub fn query(db: &mut Connection, a: &V) -> Result<V> {
            return Err("计划状态、执行时间或最新记录已变化，请刷新后重试".into())
        }
     }
-    changed=if tx.execute("UPDATE jobs SET enabled=0 WHERE id=? AND enabled=1",[key]).map_err(err)?==1{1}else{resume(&tx,key)?};
+    changed=if tx.execute("UPDATE jobs SET enabled=0 WHERE id=? AND enabled=1",[key]).map_err(err)?==1{1}else{resume(&tx,key,session)?};
     tx.commit().map_err(err)?;
   }
   "deleteJob"=>changed=db.execute("DELETE FROM jobs WHERE id=?",[key]).map_err(err)?,
@@ -1919,6 +2006,8 @@ mod usage_tests {
             .unwrap();
         assert_eq!(api["calls"], 4);
         assert_eq!(api["reported"], 2);
+        assert_eq!(api["partial"], 1);
+        assert_eq!(api["partialTokens"], 80);
         assert_eq!(api["tokens"], 20);
         assert_eq!(api["input"], 12);
         assert_eq!(api["output"], 8);

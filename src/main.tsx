@@ -11,12 +11,15 @@ import { displayProjectPath } from "./project-progress";
 import { ChatStreams } from "./chat-stream";
 import { useChatFeed, useActiveTurnSync } from "./use-chat-feed";
 import { FollowupActions, FollowupQueue } from "./FollowupQueue";
-import { canQueueDuring, queuedDraft, type QueuedInput } from "./followups";
 import {
-  isSubmittedDraft,
-  leaveComposer,
-  type SavedDraft,
-} from "./chat-state";
+  canQueueDuring,
+  canSteerDuring,
+  followupMode,
+  queuedDraft,
+  type FollowupAction,
+  type QueuedInput,
+} from "./followups";
+import { isSubmittedDraft, leaveComposer, type SavedDraft } from "./chat-state";
 import type { Reading } from "./chat-scroll";
 import type { TimelineHandle } from "./chat-timeline";
 import { useChatSummary } from "./chat-summary";
@@ -38,6 +41,7 @@ import { ModelOptions, type Selection } from "./ModelOptions";
 import { ApprovalMenu, useApprovalMode } from "./ApprovalMenu";
 import { ComposerAdd } from "./ComposerAdd";
 import { PromptHistory, promptKey, readAttachments } from "./composer-input";
+import { ChromeExport } from "./stitch-export";
 import { peekModelCatalog } from "./model-catalog-cache";
 import { modelControls } from "./model-controls";
 import type { Appearance } from "./AppSettings";
@@ -46,6 +50,7 @@ import {
   preference,
   readAppearance,
   readExpandedFolders,
+  readFollowupMode,
   savePreference,
 } from "./preferences";
 import { UsageQuick } from "./UsageQuick";
@@ -206,7 +211,11 @@ function FolderChats({
   )
     entries.push(active);
   return (
-    <div data-folder-chats={folder} style={{ paddingLeft: 18 }} aria-busy={loading}>
+    <div
+      data-folder-chats={folder}
+      style={{ paddingLeft: 18 }}
+      aria-busy={loading}
+    >
       {entries.map((c) => (
         <SidebarEntry
           key={c.id}
@@ -222,10 +231,14 @@ function FolderChats({
           <small className="hint" role="alert" title={error}>
             {rows.length ? "更多会话加载失败" : "会话加载失败"}
           </small>
-          <button type="button" onClick={retry}>重新加载会话</button>
+          <button type="button" onClick={retry}>
+            重新加载会话
+          </button>
         </>
       ) : loading ? (
-        <small className="hint" role="status">加载中…</small>
+        <small className="hint" role="status">
+          加载中…
+        </small>
       ) : !entries.length ? (
         <small className="hint">暂无会话</small>
       ) : (
@@ -273,6 +286,7 @@ function App() {
   const [replyDetails, setReplyDetails] = useState(
     () => preference("replyDetails") === "true",
   );
+  const [projectFollowup, setProjectFollowup] = useState(readFollowupMode);
   const [selections, setSelections] = useState<Record<string, Selection>>({});
   const [savingApproval, setSavingApproval] = useState(false);
   const [bindingProject, setBindingProject] = useState(false);
@@ -385,15 +399,22 @@ function App() {
   const paused = meta.paused.includes(id);
   const activeFolder = meta.folders.find((f) => f.id === target);
   const autoProject = automaticProject(draft, activeFolder);
-  const followupBlocked = !canQueueDuring(generating)
-    ? "当前任务需单独完成，草稿可在结束后发送"
-    : !autoProject && !explicitPlainChat(draft)
-      ? "已指定工具或工作流，请在本轮结束后确认发送"
-      : chat?.profile !== profile?.id
-        ? "连接已变化，请在本轮结束后核对"
-        : "";
+  const stopping = activity.chats.get(id) === "stopping";
+  const steerable =
+    !stopping && canSteerDuring(generating) && !!activeFolder?.root;
+  const canSteer = steerable && autoProject && !draft.paths?.length;
+  const primary = followupMode(projectFollowup, canSteer);
+  const followupBlocked = stopping
+    ? "正在停止，草稿已保留"
+    : !canQueueDuring(generating)
+      ? "当前任务需单独完成，草稿可在结束后发送"
+      : !autoProject && !explicitPlainChat(draft)
+        ? "已指定工具或工作流，请在本轮结束后确认发送"
+        : chat?.profile !== profile?.id
+          ? "连接已变化，请在本轮结束后核对"
+          : "";
   const lastMessage = messages.at(-1);
-  const browser = useBrowserPane();
+  const browser = useBrowserPane(id);
   const activeLayer = useActiveLayer();
   const fold = sidebarClosed || (compact && browser.visible);
   useEffect(() => {
@@ -592,6 +613,9 @@ function App() {
   useEffect(() => {
     savePreference("replyDetails", String(replyDetails));
   }, [replyDetails]);
+  useEffect(() => {
+    savePreference("projectFollowup", projectFollowup);
+  }, [projectFollowup]);
   useEffect(() => {
     document.documentElement.dataset.mode = dark ? "dark" : "light";
     savePreference("dark", String(dark));
@@ -856,7 +880,9 @@ function App() {
   async function editQueued(item: number) {
     if (sending || reading || pendingFiles.current) return;
     if (hasComposerInput(draft))
-      return info("请先处理输入框中的草稿，再取回消息。");
+      return info(
+        "输入框里已有草稿。点击待发消息正文可直接编辑，取回前请先处理草稿。",
+      );
     const version = visit.current;
     sendLock(true);
     try {
@@ -884,7 +910,7 @@ function App() {
     }
   }
 
-  async function send(interrupt = false) {
+  async function send(action?: FollowupAction) {
     if (
       feedUnavailable ||
       pendingFiles.current ||
@@ -897,7 +923,8 @@ function App() {
     )
       return;
     if (busy && followupBlocked) return info(followupBlocked);
-    if (interrupt && !busy) return;
+    if (action && !busy) return;
+    if (action === "steer" && !canSteer) return;
     if (target && !activeFolder) {
       refresh();
       return info("正在核对当前项目，已保留输入内容。");
@@ -945,14 +972,19 @@ function App() {
           await api("discardReview", { ticket: ready.review.ticket });
       };
       if (!stillHere()) return discard();
-      const sent = await api<Change>(busy ? "queueMessage" : "send", {
+      const command = !busy
+        ? "send"
+        : action === "steer"
+          ? "steer"
+          : "queueMessage";
+      const sent = await api<Change>(command, {
         ...ready.payload,
         reviewId: ready.review?.reviewId,
         id,
         folder: target,
         profile: profile.id,
         selection,
-        ...(busy && { mid: activeMid, interrupt }),
+        ...(busy && { mid: activeMid, interrupt: action === "interrupt" }),
       }).catch(async (e) => {
         await discard();
         throw e;
@@ -1104,7 +1136,9 @@ function App() {
       };
       if (incomplete) {
         if (restore())
-          info("部分附件无法读取，已恢复可用内容。请核对草稿并补充缺失的附件。");
+          info(
+            "部分附件无法读取，已恢复可用内容。请核对草稿并补充缺失的附件。",
+          );
         return;
       }
       if (action === "project" && project) {
@@ -1208,15 +1242,27 @@ function App() {
               {replyDetails && (
                 <>
                   <span>{m.model}</span>
-                  {m.input != null && (
+                  {(m.input != null || m.output != null || !!m.usageCalls) && (
                     <button
                       className="meter"
                       title={
-                        "输入 " + m.input + " · 输出 " + (m.output ?? "未知")
+                        (m.usageCalls ? m.usageCalls + " 次调用 · " : "") +
+                        "输入 " +
+                        (m.input ?? "未知") +
+                        " · 输出 " +
+                        (m.output ?? "未知")
                       }
                       onClick={() => show("usage")}
                     >
-                      {(m.input + (m.output || 0)).toLocaleString()} tokens
+                      {m.input != null && m.output != null
+                        ? (m.input + m.output).toLocaleString() + " tokens"
+                        : m.knownTokens != null
+                          ? "已上报 " +
+                            m.knownTokens.toLocaleString() +
+                            " tokens"
+                          : m.input != null || m.output != null
+                            ? "用量不完整"
+                            : "用量未上报"}
                     </button>
                   )}
                   {!projectReply && m.elapsed != null && (
@@ -1228,7 +1274,7 @@ function App() {
           )}
           {!!m.user && m.pictures > 0 && (
             <MessagePictures
-              key={`${id}:${m.id}`}
+              key={`${id}:${m.id}:${m.pictures}`}
               mid={m.id}
               count={m.pictures}
               onPreview={show}
@@ -1240,7 +1286,8 @@ function App() {
               className="chip"
               onClick={async () => {
                 const version = visit.current;
-                const here = () => visit.current === version && idRef.current === id;
+                const here = () =>
+                  visit.current === version && idRef.current === id;
                 try {
                   const [raw] = await api<StoredAttachments[]>("attachments", {
                     mid: m.id,
@@ -1248,7 +1295,8 @@ function App() {
                   if (!here()) return;
                   if (!raw) return info("原消息已移除");
                   const { items, incomplete } = storedFiles(raw.files);
-                  if (!items.length) return info("没有可预览的附件，原文件可能已损坏或移除。");
+                  if (!items.length)
+                    return info("没有可预览的附件，原文件可能已损坏或移除。");
                   show({ pictures: [], files: items });
                   if (incomplete) info("部分附件无法读取，仅显示可用的文件。");
                 } catch (error) {
@@ -1486,7 +1534,11 @@ function App() {
                         return info("草稿已更新，已保留当前输入内容。");
                       const { files, images, incomplete } =
                         restoreAttachments(raw);
-                      if (!previous.body?.trim() && !files.length && !images.length)
+                      if (
+                        !previous.body?.trim() &&
+                        !files.length &&
+                        !images.length
+                      )
                         return info("原消息没有可恢复的内容，已保留当前草稿。");
                       const restored = draftForEditing(previous, files, images);
                       write((value) =>
@@ -1494,10 +1546,14 @@ function App() {
                       );
                       focus.current?.focus();
                       if (incomplete)
-                        info("部分附件无法读取，已恢复可用内容。请核对草稿并补充缺失的附件。");
+                        info(
+                          "部分附件无法读取，已恢复可用内容。请核对草稿并补充缺失的附件。",
+                        );
                     } catch (error) {
                       if (visit.current === version && idRef.current === id)
-                        info("读取原消息失败，已保留当前草稿。" + String(error));
+                        info(
+                          "读取原消息失败，已保留当前草稿。" + String(error),
+                        );
                     }
                   }}
                 >
@@ -1550,7 +1606,12 @@ function App() {
       e.stopPropagation();
       setSlashIndex(null);
     } else if (action === "select") chooseSuggestion(highlighted);
-    else if (!e.repeat) void send();
+    else if (!e.repeat) {
+      const alternate = (e.ctrlKey || e.metaKey) && !e.altKey;
+      void send(
+        busy ? followupMode(projectFollowup, canSteer, alternate) : undefined,
+      );
+    }
   }
   const composer = (
     <div className={id ? "composeWrap" : "composeWrap newChat"}>
@@ -1559,10 +1620,14 @@ function App() {
           key={id}
           id={id}
           mid={activeMid}
+          steerable={steerable}
+          paused={paused}
           disabled={
             sending ||
             !!reading ||
             bindingProject ||
+            stopping ||
+            savingApproval ||
             restoringSuggestion !== undefined
           }
           edit={editQueued}
@@ -1575,6 +1640,7 @@ function App() {
         </button>
       )}
       <div className="composer">
+        <ChromeExport body={draft.body} />
         <Slash
           items={suggestions}
           active={highlighted}
@@ -1751,7 +1817,11 @@ function App() {
           rows={id ? 2 : 3}
           placeholder={
             busy && !followupBlocked
-              ? "补充要求，按 Enter 排队发送…"
+              ? canSteer
+                ? primary === "steer"
+                  ? `Enter 补充本轮，${mod}Enter 排队发送…`
+                  : `Enter 排队发送，${mod}Enter 补充本轮…`
+                : "补充要求，按 Enter 排队发送…"
               : draft.tool === "browser"
                 ? "输入网址或描述网页操作，例如：打开 http://localhost:5173/ 检查首页…"
                 : draft.workflow !== null
@@ -1793,6 +1863,9 @@ function App() {
                 pendingSelectionKeys.includes(selectionKey)
               }
               blocked={followupBlocked}
+              canSteer={canSteer}
+              primary={primary}
+              modifier={mod}
               send={send}
             />
           )}
@@ -2389,6 +2462,8 @@ function App() {
           onAppearance={setAppearance}
           details={replyDetails}
           onDetails={setReplyDetails}
+          projectFollowup={projectFollowup}
+          onProjectFollowup={setProjectFollowup}
         />
       ) : pop === "voice" ? (
         <Voice profiles={meta.profiles} p={profile} close={close} />

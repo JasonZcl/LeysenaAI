@@ -33,7 +33,7 @@ export const MessagePictures = React.memo(function MessagePictures({
     return () => {
       active = false;
     };
-  }, [mid, attempt]);
+  }, [mid, count, attempt]);
 
   return (
     <div className="messagePictures" role="group" aria-label="消息图片" aria-busy={!pictures}>

@@ -28,6 +28,9 @@ function matchesResult(n, result) {
       result.untrusted === true &&
       result.origin === origin &&
       result.tabId === (n === 6 ? 2 : 1) &&
+      (n !== 6 ||
+        process.platform !== "win32" ||
+        result.text.includes("同组浏览")) &&
       result.text.includes(expected) &&
       !/fixture-|Leysena 浏览验证|验证码/.test(JSON.stringify(result)) &&
       result.elements.some(
@@ -68,7 +71,9 @@ export function mockAgentTabs(data, res) {
   try {
     const current = messages.at(-1).content;
     const valid =
-      messages[0].content.includes("本轮为浏览器模式，只允许 browser 和 finish") &&
+      messages[0].content.includes(
+        "本轮为浏览器模式，只允许 browser 和 finish",
+      ) &&
       (!count ||
         matchesResult(count, JSON.parse(current.slice(current.indexOf("{")))));
     if (!valid) throw Error("unexpected operation");

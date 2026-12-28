@@ -20,6 +20,19 @@ export async function checkWorkspace(
   const base = "http://127.0.0.1:42971";
   const first = base + "/browser-check?case=review-only";
   const target = base + "/browser-check?case=manual#below";
+  const checkSession = async (shared: boolean, point: string) => {
+    if (!navigator.userAgent.includes("Windows")) return;
+    await wait(async () => {
+      const { status } = await api<{ status: number }>("testProxy", {
+        mode: "direct",
+        endpoint: base + "/browser-session",
+      });
+      if (status === 409) return false;
+      if (status !== (shared ? 200 : 204))
+        throw Error(point + " session mismatch, probe returned " + status);
+      return true;
+    }, point);
+  };
   const profile = await api<string>("saveProfile", {
     name: "本地网页测试",
     url: base + "/v1",
@@ -189,6 +202,13 @@ export async function checkWorkspace(
   );
   link("user")!.click();
   await wait(() => loaded(first), "browser-open-plain");
+  await wait(
+    () =>
+      document
+        .querySelector('.browserTab[data-active="true"] button')
+        ?.textContent?.trim() === "浏览器本地交互验证",
+    "browser-title",
+  );
   if (previewMode === "browser-pane") {
     return;
   }
@@ -255,6 +275,7 @@ export async function checkWorkspace(
   await wait(aligned, "browser-native-restore");
   link("bot")!.click();
   await wait(() => loaded(target), "browser-markdown-redirect");
+  await checkSession(true, "browser-manual-session-shared");
   if (
     location.href !== home ||
     document.querySelector(".appConfirm") ||
@@ -272,6 +293,13 @@ export async function checkWorkspace(
       ".shell .browserTab button[aria-pressed]",
     );
   await wait(() => tabs().length === 2, "browser-two-tabs");
+  await wait(
+    () =>
+      [...tabs()].every(
+        (tab) => !/review-only|manual/.test(tab.textContent || ""),
+      ),
+    "browser-caption-no-query-values",
+  );
   const external = toolbar.querySelector<HTMLButtonElement>(
     'button[aria-label="用系统浏览器打开"]',
   )!;
@@ -288,6 +316,33 @@ export async function checkWorkspace(
     "browser-new-tab",
   );
   if (!external.disabled) throw Error("blank tabs cannot open externally");
+  if (navigator.platform.startsWith("Win")) {
+    const chromeButton = toolbar.querySelector<HTMLButtonElement>(
+      'button[aria-label="用已登录的 Chrome 打开"]',
+    );
+    if (!chromeButton?.disabled)
+      throw Error("Chrome should be disabled on an empty tab");
+    set(address(), "https://stitch.google.com/projects/123");
+    await wait(
+      () => !!pane.querySelector(".browserStitch") && !chromeButton.disabled,
+      "browser-chrome-stitch-shortcut",
+    );
+    set(address(), first);
+    await wait(
+      () => !pane.querySelector(".browserStitch") && !chromeButton.disabled,
+      "browser-chrome-plain-url",
+    );
+    chromeButton.click();
+    await wait(
+      async () =>
+        (await api<string>("testChromeUrl")) === first &&
+        !address().value &&
+        tabs().length === 3,
+      "browser-chrome-from-address",
+    );
+    if ((await api<string>("testExternalUrl")) !== target)
+      throw Error("Chrome request replaced the default browser");
+  }
   document
     .querySelector<HTMLButtonElement>(
       '.browserTab[data-active="true"] [aria-label="关闭标签页"]',
@@ -331,8 +386,15 @@ export async function checkWorkspace(
   await wait(() => loaded(first) && tabs().length === 1, "browser-forward");
   click("关闭标签页");
   await wait(() => !document.querySelector(".browserPane"), "browser-close");
+  await wait(async () => {
+    const dock = await api<{ windows: number; manual: number }>(
+      "testNativeBrowserDock",
+    );
+    return dock.windows === 1 && dock.manual === 0;
+  }, "browser-close-native");
   link("bot")!.click();
   await wait(() => loaded(target), "browser-reopen");
+  await checkSession(false, "browser-session-reset-on-close");
   link("user")!.click();
   await wait(
     () => loaded(first) && tabs().length === 2,
@@ -355,6 +417,7 @@ export async function checkWorkspace(
     () => previewAddress()?.value === target && address().value === first,
     "browser-document-open",
   );
+  await checkSession(false, "browser-document-session-isolated");
   previewAddress()!.focus();
   set(previewAddress()!, "编辑中");
   await wait(
@@ -486,9 +549,13 @@ export async function checkProjectImages({
   const buildRequest = "帮我重新打包";
   set(prompt(), buildRequest);
   const destination = () =>
-    document.querySelector<HTMLButtonElement>('[data-suggest-action="project"]');
+    document.querySelector<HTMLButtonElement>(
+      '[data-suggest-action="project"]',
+    );
   await wait(
-    () => prompt().value === buildRequest && !!document.querySelector("#send:enabled"),
+    () =>
+      prompt().value === buildRequest &&
+      !!document.querySelector("#send:enabled"),
     "project-unbound-input",
   );
   if (mode() || destination() || document.querySelector(".projectDestination"))
@@ -523,7 +590,9 @@ export async function checkProjectImages({
     "project-source-suggestion-preserved",
   );
   if ((await sourceMessages()).length !== 2 || (await messages()).length !== 2)
-    throw Error("bringing a request into a project sent it without confirmation");
+    throw Error(
+      "bringing a request into a project sent it without confirmation",
+    );
   const parent = button("截图测试项目")!;
   if (parent.getAttribute("aria-expanded") !== "true") parent.click();
   await wait(() => !!button(title), "project-chat-ready");
@@ -555,7 +624,9 @@ export async function checkProjectImages({
   if (
     !prompt().dispatchEvent(
       new KeyboardEvent("keydown", {
-        key: "ArrowUp", bubbles: true, cancelable: true,
+        key: "ArrowUp",
+        bubbles: true,
+        cancelable: true,
       }),
     )
   )
@@ -775,7 +846,9 @@ export async function checkProjectImages({
   );
   set(prompt(), "帮我打包这些");
   await wait(
-    () => prompt().value === "帮我打包这些" && !!document.querySelector("#send:enabled"),
+    () =>
+      prompt().value === "帮我打包这些" &&
+      !!document.querySelector("#send:enabled"),
     "unbound-project-no-guess",
   );
   if (destination() || document.querySelector(".projectDestination"))
@@ -787,8 +860,11 @@ export async function checkProjectImages({
   );
   if (
     document.querySelector(".messages select") ||
-    document.querySelector(".messages")?.textContent?.includes("截图测试项目") ||
-    (await api<Msg[]>("messages", { id: otherChat.id })).at(-1)?.tool !== "suggest:project" ||
+    document
+      .querySelector(".messages")
+      ?.textContent?.includes("截图测试项目") ||
+    (await api<Msg[]>("messages", { id: otherChat.id })).at(-1)?.tool !==
+      "suggest:project" ||
     prompt().value
   )
     throw Error("project identity lost while preparing to bind a directory");

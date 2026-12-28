@@ -7,6 +7,7 @@ export type FileChange = {
 };
 export type BrowserTarget = {
   id: number;
+  region?: string;
   role: string;
   label: string;
   editable: boolean;
@@ -18,8 +19,13 @@ export type BrowserTarget = {
 export type BrowserReview = { tool: "browser"; tabId?: number } & (
   | { op: "tabs" }
   | { op: "switch"; origin: string }
-  | { op: "open"; origin: string; url: string }
-  | { op: "open_external"; origin: string; url: string; tabId?: never }
+  | { op: "open"; origin: string; url: string; reuse?: boolean }
+  | {
+      op: "open_external" | "open_chrome";
+      origin: string;
+      url: string;
+      tabId?: never;
+    }
   | {
       op: "snapshot" | "back" | "forward" | "reload" | "login" | "save_html";
       origin: string;

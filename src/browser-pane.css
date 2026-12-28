@@ -1,4 +1,6 @@
 .browserPane {
+  position: relative;
+  --browser-max: calc(100% - 660px);
   container-type: inline-size;
   display: flex;
   flex-direction: column;
@@ -40,6 +42,26 @@
   color: var(--text);
   box-shadow: inset 0 -2px var(--accent);
 }
+.browserTab[data-task="true"] {
+  width: 192px;
+  flex-basis: 192px;
+  min-width: 135px;
+}
+.taskTabBadge {
+  flex: none;
+  margin-right: 6px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--active);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+}
+.taskTabBadge[data-running="true"] {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
 .browserTabs button {
   flex: none;
   height: 28px;
@@ -72,8 +94,33 @@
   width: 14px;
   height: 14px;
 }
+.browserTabIcon {
+  flex: none;
+  margin-right: 6px;
+}
 .shell.fold > .browserPane {
+  --browser-max: calc(100% - 390px);
   width: 50%;
+}
+.browserDivider {
+  touch-action: none;
+  position: absolute;
+  inset: 0 auto 0 -5px;
+  z-index: 1;
+  width: 8px;
+  cursor: col-resize;
+}
+.browserDivider:is(:hover, :active, :focus-visible) {
+  background: linear-gradient(
+    90deg,
+    transparent 3px,
+    var(--accent) 3px 5px,
+    transparent 5px
+  );
+}
+.browserToolbar button[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--active);
 }
 .shell > .browserPane[data-full="true"] {
   position: fixed;
@@ -122,6 +169,22 @@
 }
 .browserToolbar form:focus-within {
   border-color: var(--accent);
+}
+.browserStitch {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--accent);
+  background: var(--bg);
+  padding: 7px 12px;
+  font-size: 12px;
+  border-radius: 0;
+  border-bottom: 1px solid var(--line);
+}
+.browserStitch svg {
+  width: 15px;
+  height: 15px;
 }
 .browserToolbar form svg {
   width: 15px;
@@ -187,6 +250,24 @@
   font-size: 16px;
   color: var(--text);
 }
+.browserEmpty .browserLocal {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 12px;
+  padding: 9px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 13px;
+  color: var(--text);
+}
+.browserEmpty .browserLocal:hover {
+  background: var(--active);
+}
+.browserEmpty .browserLocal svg {
+  width: 17px;
+  height: 17px;
+}
 .appScrim > .dialog.browserDialog:not(:has(.appSettings)) {
   padding: 0;
   width: min(1120px, 100%);
@@ -201,6 +282,28 @@
   width: 100%;
   height: 100%;
   border: none;
+}
+.appScrim > .dialog.usageDialog:not(:has(.appSettings)) {
+  display: flex;
+  flex-direction: column;
+  width: min(1060px, 100%);
+  height: min(860px, calc(100dvh - 40px));
+  overflow: hidden;
+  animation: none;
+  padding: 18px;
+}
+.usageDialog > .bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 14px;
+}
+.usageDialog > .bar small {
+  flex: 1;
+}
+.usageViewport {
+  flex: 1;
+  min-height: 0;
 }
 @container (max-width: 560px) {
   .browserToolbar {

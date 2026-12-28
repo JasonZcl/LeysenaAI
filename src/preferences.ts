@@ -1,4 +1,5 @@
 import type { Appearance } from "./AppSettings";
+import type { FollowupMode } from "./followups";
 
 // Preferences are optional. A restricted or full storage area must not
 // prevent the application from starting or responding to user actions.
@@ -27,6 +28,10 @@ export function readAppearance(): Appearance {
   if (legacy === "true") return "dark";
   if (legacy === "false") return "light";
   return "system";
+}
+
+export function readFollowupMode(): FollowupMode {
+  return preference("projectFollowup") === "steer" ? "steer" : "queue";
 }
 
 export function isDarkAppearance(

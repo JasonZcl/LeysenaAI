@@ -7,6 +7,9 @@ use serde_json::{json, Value as V};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
 
+mod editor;
+pub(crate) mod steering;
+
 const CHANGED: &str = "会话、连接或项目设置已变化";
 const EXPIRED: &str = "这一轮已结束或正在停止，输入已保留";
 const LIMIT: i64 = 8;
@@ -49,7 +52,7 @@ fn request(a: &V) -> Result<V> {
     {
         return Err("指定工具或工作流需要在本轮结束后单独确认发送".into());
     }
-    let body = text(a, "body").trim();
+    let body = text(a, "body").trim_end();
     let files = attachments(a, "files")?;
     let images = attachments(a, "images")?;
     validate_input(body, &files, &images)?;
@@ -137,8 +140,8 @@ fn prioritize(db: &mut Connection, chat: &str, mid: i64, item: i64) -> Result<()
         .map_err(err)?;
     let (raw, original): (String, Vec<u8>) = tx
         .query_row(
-            "SELECT payload,scope FROM chat_outbox
-         WHERE id=? AND chat=? AND after_mid=? AND interrupt=0 AND reason=''",
+            "SELECT payload,scope FROM ordered_outbox
+         WHERE id=? AND chat=? AND after_mid=? AND interrupt=0 AND reason='' AND target<>'current' AND editing=''",
             params![item, chat, mid],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -166,6 +169,27 @@ fn enqueue(db: &mut Connection, a: &V, mid: i64, interrupt: bool) -> Result<()> 
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(err)?;
     let fingerprint = validate_target(&tx, chat, &input, mid)?;
+    if interrupt {
+        hold(&tx, chat, mid, "已改为优先发送新要求")?;
+    }
+    let target = if !interrupt && steering::eligible(&input) {
+        "either"
+    } else {
+        "next"
+    };
+    insert(&tx, &input, mid, interrupt, &fingerprint, target)?;
+    tx.commit().map_err(err)
+}
+
+fn insert(
+    tx: &Connection,
+    input: &V,
+    mid: i64,
+    interrupt: bool,
+    fingerprint: &[u8],
+    target: &str,
+) -> Result<()> {
+    let chat = text(input, "id");
     let count: i64 = tx
         .query_row(
             "SELECT count(*) FROM chat_outbox WHERE chat=?",
@@ -178,12 +202,9 @@ fn enqueue(db: &mut Connection, a: &V, mid: i64, interrupt: bool) -> Result<()> 
             "每个会话最多保留 {LIMIT} 条待发消息，请先取回或移除一条"
         ));
     }
-    if interrupt {
-        hold(&tx, chat, mid, "已改为优先发送新要求")?;
-    }
     // Read small summaries without decoding the image payload on every
     // focus, navigation or queue change.
-    let preview = text(&input, "body").chars().take(180).collect::<String>();
+    let preview = text(input, "body").chars().take(180).collect::<String>();
     let count = ["files", "images"]
         .iter()
         .map(|k| input[*k].as_array().map_or(0, Vec::len))
@@ -193,6 +214,49 @@ fn enqueue(db: &mut Connection, a: &V, mid: i64, interrupt: bool) -> Result<()> 
         params![chat, mid, interrupt, fingerprint, preview, count as i64, input.to_string()],
     )
     .map_err(err)?;
+    tx.execute(
+        "INSERT INTO outbox_order(item,position,target) VALUES(?1,?1,?2)",
+        params![tx.last_insert_rowid(), target],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+// Compare the exact adjacent pair shown by the UI. A late click after a
+// withdrawal, a second move or a turn hand-off cannot move a different item.
+fn move_queued(db: &mut Connection, chat: &str, mid: i64, left: i64, right: i64) -> Result<()> {
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(err)?;
+    let order = list(
+        &tx,
+        "SELECT q.id,q.position,q.editing FROM ordered_outbox q JOIN messages m ON m.id=q.after_mid AND m.chat=q.chat
+         WHERE q.chat=? AND q.after_mid=? AND m.state='running' AND q.reason='' AND q.interrupt=0
+           AND q.target<>'current' ORDER BY q.position,q.id",
+        params![chat, mid],
+    )?;
+    let pair = order
+        .as_array()
+        .unwrap()
+        .windows(2)
+        .find(|pair| {
+            pair[0]["id"] == left
+                && pair[1]["id"] == right
+                && pair.iter().all(|row| row["editing"] == "")
+        })
+        .ok_or("待发顺序已变化，请重新查看")?;
+    for (item, position) in [(left, &pair[1]["position"]), (right, &pair[0]["position"])] {
+        if tx
+            .execute(
+                "UPDATE outbox_order SET position=? WHERE item=?",
+                params![position.as_i64(), item],
+            )
+            .map_err(err)?
+            != 1
+        {
+            return Err("待发消息已变化，请重新查看".into());
+        }
+    }
     tx.commit().map_err(err)
 }
 
@@ -200,32 +264,43 @@ pub(crate) fn command(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> 
     let chat = text(a, "id");
     let item = a["item"].as_i64().unwrap_or(0);
     let result = match text(a, "op") {
+        "openQueuedText" => return editor::open(db, chat, item),
+        "closeQueuedText" => editor::close(db, chat, item, a)?,
         "outbox" => {
             return list(
                 db,
-                "SELECT id, interrupt, reason, preview AS body, attachments
-             FROM chat_outbox WHERE chat=? ORDER BY (reason<>''),id",
+                "SELECT id, after_mid AS afterMid, interrupt, reason, preview AS body, attachments, target
+             FROM ordered_outbox WHERE chat=? ORDER BY (reason<>''),(target='current') DESC,position,id",
                 [chat],
             )
         }
-        "queueMessage" | "prioritizeQueued" => {
+        "queueMessage" | "prioritizeQueued" | "moveQueued" | "steer" => {
             let ws = app.state::<Workspace>();
             let mut active = ws.active.lock().map_err(err)?;
             let run = active
                 .get_mut(chat)
                 .filter(|run| Some(run.mid) == a["mid"].as_i64() && !run.stop.is_cancelled())
                 .ok_or(EXPIRED)?;
-            let promote = a["op"] == "prioritizeQueued";
-            let interrupt = promote || a["interrupt"] == true;
-            if promote {
-                prioritize(db, chat, run.mid, item)?;
-            } else {
-                enqueue(db, a, run.mid, interrupt)?;
-            }
-            run.queued = true;
-            // Never cancel on failed validation or failed persistence.
-            if interrupt {
-                run.stop.cancel();
+            match text(a, "op") {
+                "moveQueued" => move_queued(db, chat, run.mid, item, a["next"].as_i64().ok_or("缺少相邻消息")?)?,
+                "steer" => {
+                    run.steering.submit(db, a, run.mid)?;
+                    run.queued = true;
+                }
+                op => {
+                    let promote = op == "prioritizeQueued";
+                    let interrupt = promote || a["interrupt"] == true;
+                    if promote {
+                        prioritize(db, chat, run.mid, item)?;
+                    } else {
+                        enqueue(db, a, run.mid, interrupt)?;
+                    }
+                    run.queued = true;
+                    // Never cancel on failed validation or failed persistence.
+                    if interrupt {
+                        run.stop.cancel();
+                    }
+                }
             }
             V::Null
         }
@@ -235,7 +310,10 @@ pub(crate) fn command(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> 
             let raw: String = db
                 .query_row(
                     "UPDATE chat_outbox SET reason='已暂停自动发送'
-                     WHERE chat=? AND id=? RETURNING payload",
+                     WHERE chat=? AND id=? AND NOT EXISTS(
+                         SELECT 1 FROM outbox_order WHERE item=?2 AND (editing<>'' OR
+                         (target='current' AND chat_outbox.reason=''))
+                     ) RETURNING payload",
                     params![chat, item],
                     |r| r.get(0),
                 )
@@ -247,7 +325,10 @@ pub(crate) fn command(app: &AppHandle, db: &mut Connection, a: &V) -> Result<V> 
         "removeQueued" => {
             if db
                 .execute(
-                    "DELETE FROM chat_outbox WHERE chat=? AND id=?",
+                    "DELETE FROM chat_outbox WHERE chat=? AND id=? AND NOT EXISTS(
+                         SELECT 1 FROM outbox_order WHERE item=?2 AND (editing<>'' OR
+                         (target='current' AND chat_outbox.reason=''))
+                     )",
                     params![chat, item],
                 )
                 .map_err(err)?
@@ -276,8 +357,8 @@ pub(super) struct Ticket {
 impl Ticket {
     fn next(db: &Connection, chat: &str, after: i64) -> Result<Option<Self>> {
         db.query_row(
-            "SELECT id,interrupt,scope,payload FROM chat_outbox
-            WHERE chat=? AND after_mid=? AND reason='' ORDER BY id LIMIT 1",
+            "SELECT id,interrupt,scope,payload FROM ordered_outbox
+            WHERE chat=? AND after_mid=? AND reason='' AND target<>'current' ORDER BY position,id LIMIT 1",
             params![chat, after],
             |r| {
                 Ok(Self {
@@ -308,6 +389,9 @@ impl Ticket {
                  ON m.chat=q.chat AND m.id=q.after_mid AND m.user=0
              WHERE q.id=?1 AND q.chat=?2 AND q.after_mid=?3 AND q.reason=''
                AND m.model=?4 AND (m.state='done' OR (q.interrupt=1 AND m.state='stopped'))
+               AND NOT EXISTS(SELECT 1 FROM outbox_order WHERE item=q.id AND editing<>'')
+               AND q.id=(SELECT id FROM ordered_outbox WHERE chat=?2 AND after_mid=?3 AND reason=''
+                         ORDER BY (target='current') DESC,position,id LIMIT 1)
                AND m.id=(SELECT max(id) FROM visible_chat_messages WHERE chat=?2))",
                 params![self.id, chat, self.after, model],
                 |r| r.get(0),
@@ -390,6 +474,10 @@ fn dispatch(app: &AppHandle, chat: &str, after: i64, saved: bool) -> Result<()> 
         .optional()
         .map_err(err)?
         .unwrap_or_default();
+    // A correction must never fall through to a fresh, tool-selecting turn.
+    if steering::pending(&db, after)? {
+        return hold(&db, chat, after, "本轮结束前未能加入补充要求");
+    }
     while let Some(ticket) = Ticket::next(&db, chat, after)? {
         match state.as_str() {
             "done" => (),
@@ -439,7 +527,7 @@ pub(super) fn advance(app: &AppHandle, chat: &str, after: i64, saved: bool) {
 mod tests {
     use super::*;
 
-    fn fixture() -> (Connection, V) {
+    pub(super) fn fixture() -> (Connection, V) {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
         crate::store::setup(&db).unwrap();
@@ -460,6 +548,65 @@ mod tests {
 
     fn next(db: &Connection, after: i64) -> Ticket {
         Ticket::next(db, "c", after).unwrap().unwrap()
+    }
+
+    #[test]
+    fn reorder_is_scoped_stable_and_changes_real_dispatch_order_without_copying_attachments() {
+        let (mut db, mut a) = fixture();
+        let mut ids = vec![];
+        for body in ["first", "second", "third"] {
+            a["body"] = body.into();
+            a["files"] = json!([{"name":"note.txt","text":body}]);
+            enqueue(&mut db, &a, 2, false).unwrap();
+            ids.push(db.last_insert_rowid());
+        }
+        let head = next(&db, 2);
+        let [first, second, third]: [i64; 3] = ids.try_into().unwrap();
+        for (chat, mid, a, b) in [
+            ("other", 2, first, second),
+            ("c", 6, first, second),
+            ("c", 2, first, third),
+            ("c", 2, first, first),
+            ("c", 2, second, first),
+        ] {
+            assert!(move_queued(&mut db, chat, mid, a, b).is_err());
+        }
+        move_queued(&mut db, "c", 2, second, third).unwrap();
+        move_queued(&mut db, "c", 2, first, third).unwrap();
+        assert!(move_queued(&mut db, "c", 2, first, third).is_err());
+        let moved = next(&db, 2);
+        assert_eq!(moved.id, third);
+        assert_eq!(moved.input("c").unwrap()["files"][0]["text"], "third");
+        db.execute("UPDATE messages SET state='done' WHERE id=2", [])
+            .unwrap();
+        assert!(move_queued(&mut db, "c", 2, third, first).is_err());
+        assert!(head.check(&db, "c", "m").is_err());
+        moved.check(&db, "c", "m").unwrap();
+        assert!(moved.consume(&db, "c", 4).unwrap());
+        assert_eq!(next(&db, 4).id, first);
+        assert!(next(&db, 4).consume(&db, "c", 6).unwrap());
+        assert_eq!(next(&db, 6).id, second);
+        assert!(!next(&db, 6).consume(&db, "c", 8).unwrap());
+        assert_eq!(
+            list(&db, "SELECT * FROM outbox_order", []).unwrap(),
+            json!([])
+        );
+    }
+
+    #[test]
+    fn held_and_interrupting_drafts_cannot_be_reordered_or_reactivated() {
+        let (mut db, a) = fixture();
+        enqueue(&mut db, &a, 2, false).unwrap();
+        let first = db.last_insert_rowid();
+        enqueue(&mut db, &a, 2, false).unwrap();
+        let second = db.last_insert_rowid();
+        db.execute("UPDATE chat_outbox SET reason='edited' WHERE id=?", [first])
+            .unwrap();
+        assert!(move_queued(&mut db, "c", 2, first, second).is_err());
+        enqueue(&mut db, &a, 2, true).unwrap();
+        let active = db.last_insert_rowid();
+        assert!(move_queued(&mut db, "c", 2, second, active).is_err());
+        assert_eq!(next(&db, 2).id, active);
     }
 
     #[test]

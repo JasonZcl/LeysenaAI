@@ -1,5 +1,6 @@
 //! Work only in a caller-owned export directory. Never interpret downloaded
 //! scripts, run build commands, follow links or replace existing files.
+pub(crate) mod viewer;
 use crate::{
     store::{err, text, Result},
     workspace_tools::ensure_single_link,
@@ -437,13 +438,33 @@ fn publish(
     Err("没有可用的导出文件名".into())
 }
 
+const INDEX_START: &str = "<!doctype html><!-- LeysenaAI page directory v1 -->";
+
+// Keep generated entry points in the source ZIP, but avoid recursively
+// listing them as design screens in another gallery built from that ZIP.
+fn generated_index(path: &Path) -> bool {
+    if !path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.starts_with("index") && s.ends_with(".html"))
+    {
+        return false;
+    }
+    let mut header = [0u8; INDEX_START.len()];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .is_ok()
+        && header == INDEX_START.as_bytes()
+}
+
 fn index(root: &Path, dir: &Path) -> Result<V> {
-    let pages = collect(root, dir, true)?;
+    let mut pages = collect(root, dir, true)?;
+    pages.retain(|p| !generated_index(&root.join(p)));
     if pages.is_empty() {
         return Err("目录中没有 HTML 页面".into());
     }
     let mut file = NamedTempFile::new_in(dir).map_err(err)?;
-    writeln!(file, r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+    writeln!(file, r#"{INDEX_START}<html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'">
 <title>页面目录</title><style>body{{font:16px/1.7 system-ui;margin:4vh auto;max-width:54rem;padding:1em;color:#202333;background:#f7f8fc}}li{{margin:.5em 0}}a{{display:block;border-radius:.6em;padding:.65em 1em;background:white;color:#463fa4;overflow-wrap:anywhere}}</style>
@@ -545,6 +566,68 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "opt-in local ZIP, no network or website authentication"]
+    fn local_design_archive_round_trip() {
+        let source = PathBuf::from(
+            std::env::var_os("LEYSENA_TEST_DESIGN_ZIP").expect("set LEYSENA_TEST_DESIGN_ZIP"),
+        );
+        let expected: u64 = std::env::var("LEYSENA_TEST_DESIGN_PAGES")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            source.is_file()
+                && source.is_absolute()
+                && source.metadata().unwrap().len() <= MAX_ARCHIVE
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::copy(&source, root.join("source.zip")).unwrap();
+        let files = run(root, "extract", "source.zip").unwrap();
+        let dir = text(&files, "path");
+        assert_eq!(files["pageCount"], expected);
+        let checked = run(root, "verify", dir).unwrap();
+        assert_eq!(checked["ok"], true);
+        assert_eq!(checked["pageCount"], expected);
+        let index = run(root, "index", dir).unwrap();
+        assert_eq!(index["pages"], expected);
+        let viewer = viewer::build(root, text(&index, "path"), true).unwrap();
+        assert_eq!(viewer.matches("\"body\":").count() as u64, expected);
+        println!(
+            "offline viewer bytes: {}, images: {}",
+            viewer.len(),
+            viewer.matches("\"image\":\"").count()
+        );
+        let packaged = run(root, "zip", dir).unwrap();
+        let restored = run(root, "extract", text(&packaged, "path")).unwrap();
+        assert_eq!(restored["pageCount"], expected + 1);
+        let rebuilt = run(root, "index", text(&restored, "path")).unwrap();
+        assert_eq!(rebuilt["pages"], expected);
+        assert!(
+            viewer::build(root, text(&rebuilt, "path"), true).unwrap() == viewer,
+            "Repacked preview differs"
+        );
+        println!(
+            "{} pages checked, {} remote references, {} files packaged",
+            expected, checked["externalResources"], packaged["files"]
+        );
+        // Optional manual QA output, outside the workspace. Never overwrite an
+        // existing file or write back into the source archive.
+        if let Some(dir) = std::env::var_os("LEYSENA_TEST_DESIGN_OUTPUT") {
+            let dir = PathBuf::from(dir);
+            assert!(dir.is_absolute() && dir.is_dir());
+            let mut html = File::create_new(dir.join("LeysenaAI-页面总览.html")).unwrap();
+            let mut zip = File::create_new(dir.join("LeysenaAI-网页源码.zip")).unwrap();
+            html.write_all(viewer.as_bytes()).unwrap();
+            io::copy(
+                &mut File::open(output_path(root, text(&packaged, "path")).unwrap()).unwrap(),
+                &mut zip,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn downloaded_site_round_trips_with_nested_assets_and_no_overwrite() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -596,6 +679,10 @@ mod tests {
         let restored = run(root, "extract", text(&first, "path")).unwrap();
         assert_ne!(result["path"], restored["path"]);
         assert_eq!(restored["pageCount"], 3);
+        let next = run(root, "index", text(&restored, "path")).unwrap();
+        assert_eq!(next["pages"], 2);
+        let reader = viewer::build(root, text(&next, "path"), true).unwrap();
+        assert_eq!(reader.matches("\"body\":").count(), 2);
         assert_eq!(
             fs::read_to_string(root.join(text(&restored, "path")).join("dist/app.js")).unwrap(),
             "throw new Error('must not run')"

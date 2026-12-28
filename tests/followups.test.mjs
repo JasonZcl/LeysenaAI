@@ -1,8 +1,56 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { canQueueDuring, queuedDraft } from "../src/followups.ts";
+import {
+  canQueueDuring,
+  canSteerDuring,
+  followupMode,
+  queuedDraft,
+  waitingQueue,
+} from "../src/followups.ts";
 import { sidebarActivity } from "../src/sidebar-activity.ts";
 
+test("only a running project agent offers steering, never a pending decision or browser", () => {
+  const active = { state: "running", tool: "agent", projectMode: "inspect" };
+  for (const projectMode of ["inspect", "preview", "apply"])
+    assert.equal(canSteerDuring({ ...active, projectMode }), true);
+  assert.equal(canSteerDuring(undefined), false);
+  for (const changes of [
+    { job: "scheduled" },
+    { workflow: 0 },
+    { state: "done" },
+    { state: "stopped" },
+    { tool: "project-pending" },
+    { tool: "code" },
+    { projectMode: undefined },
+    { projectMode: "web" },
+    { projectMode: "browser" },
+  ])
+    assert.equal(canSteerDuring({ ...active, ...changes }), false);
+});
+test("the temporary shortcut switches only between two available followup modes", () => {
+  for (const preferred of ["queue", "steer"]) {
+    assert.equal(followupMode(preferred, true), preferred);
+    assert.notEqual(followupMode(preferred, true, true), preferred);
+    assert.equal(followupMode(preferred, false), "queue");
+    assert.equal(followupMode(preferred, false, true), "queue");
+  }
+});
+test("the queue preserves native order and excludes held, steering, stopping and stale rows", () => {
+  const row = { afterMid: 4, interrupt: 0, reason: "", target: "either" };
+  const rows = [
+    { ...row, id: 1, target: "current" },
+    { ...row, id: 9 },
+    { ...row, id: 2, interrupt: 1 },
+    { ...row, id: 3, reason: "已停止" },
+    { ...row, id: 6, afterMid: 2 },
+    { ...row, id: 5, target: "next" },
+  ];
+  assert.deepEqual(
+    waitingQueue(rows, 4).map((r) => r.id),
+    [9, 5],
+  );
+  assert.deepEqual(waitingQueue(rows, undefined), []);
+});
 test("ordinary and active agent turns can accept followups, manual tools and jobs cannot", () => {
   const m = { workflow: null };
   for (const tool of [undefined, "", "agent", "project-pending"])

@@ -141,6 +141,38 @@ test("Membership is counted separately and never treated as unpriced API usage",
   assert.equal(mixed.chart[0].tokens, 60);
 });
 
+test("Partial token reports and fee-only estimates remain visible without double counting", () => {
+  const partial = row("2026-12-02", {
+    reported: 0,
+    partial: 1,
+    tokens: null,
+    partialTokens: 55,
+    priced: 0,
+    cost: 0.04,
+    feeOnly: 1,
+    toolCost: 0.04,
+  });
+  const incomplete = trend([partial], "2026-12", "day", "cost");
+  const point = incomplete.chart[1];
+  assert.equal(point.value, 0.04);
+  assert.ok(point.incomplete);
+  assert.equal(point.unknown, 1);
+  assert.match(usageDetail(point, "$", 1), /1 次仅计工具费/);
+  const tokens = trend([partial], "2026-12", "day", "tokens").chart[1];
+  assert.equal(tokens.value, 55);
+  assert.ok(tokens.incomplete);
+  const mixed = trend(
+    [partial, row("2026-12-02", { cost: 1.03, toolCost: 0.03 })],
+    "2026-12",
+    "day",
+    "cost",
+  );
+  assert.equal(mixed.cost, 1.07);
+  assert.equal(mixed.toolCost, 0.07);
+  assert.equal(mixed.tokens, 85);
+  assert.equal(mixed.feeOnly, 1);
+});
+
 test("Local calendar iteration covers DST and model names are literal keys", () => {
   const before = process.env.TZ;
   try {

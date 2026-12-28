@@ -142,6 +142,13 @@
 .subagentConcurrencySetting {
   flex-wrap: wrap;
 }
+.projectFollowupSetting {
+  flex-wrap: wrap;
+  row-gap: 12px;
+}
+.projectFollowupSetting .appearanceChoices {
+  flex-shrink: 0;
+}
 .subagentConcurrencySetting input {
   flex: 0 1 180px;
   width: 180px;

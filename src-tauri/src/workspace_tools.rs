@@ -80,7 +80,7 @@ fn linked(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn ensure_single_link_file(file: &fs::File) -> Result<()> {
+pub(crate) fn ensure_single_link_file(file: &fs::File) -> Result<()> {
     let meta = file.metadata().map_err(err)?;
     if !meta.is_file() || linked(&meta) {
         return Err("仅支持普通项目文件".into());

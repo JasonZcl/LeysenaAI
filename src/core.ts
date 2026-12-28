@@ -32,6 +32,7 @@ export const api = async <T = void>(op: string, params: object = {}) => {
 };
 export type Profile = {
   member?: number;
+  memberToolsOnly?: boolean;
   access?: import("./providers").Access;
   family?: string;
   id: string;
@@ -85,12 +86,15 @@ export type Job = {
   fixedModel?: string;
   service?: string;
   service_model?: string;
+  searchQuery?: string | null;
   minutes?: number;
   delivery?: string;
   docs?: string;
   tool?: string;
 };
 export type Meta = {
+  searchService?: string;
+  searchModel?: string;
   profiles: Profile[];
   folders: Folder[];
   jobs: Job[];
@@ -126,6 +130,8 @@ export type Msg = {
   favorite: number;
   input: number | null;
   output: number | null;
+  usageCalls?: number;
+  knownTokens?: number | null;
   elapsed: number | null;
   filenames: string;
   pictures: number;

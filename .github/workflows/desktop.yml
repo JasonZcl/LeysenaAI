@@ -28,6 +28,7 @@ jobs:
       - run: npm run test:unit
       - run: npm run build
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - run: npm run test:providers
       - run: npm run tauri -- build --bundles ${{ matrix.bundle }}
       - uses: actions/upload-artifact@v4
         with:

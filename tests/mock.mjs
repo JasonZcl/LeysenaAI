@@ -1,8 +1,11 @@
 import { finishReads, mockReadProgress } from "./mock-read-progress.mjs";
 import { followupProbe, mockFollowups } from "./mock-followups.mjs";
+import { mockSteering, steeringProbe } from "./mock-steering.mjs";
 import http from "node:http";
+import { mockProviderRoute } from "./mock-provider-route.mjs";
 import { mockExternalBrowser } from "./mock-external-browser.mjs";
 import { exportPage, webExportModel } from "./mock-web-export.mjs";
+import { mockStitch } from "./mock-stitch.mjs";
 import { mockAgentTabs } from "./mock-agent-tabs.mjs";
 import { mockSubagents, subagentProbe } from "./mock-subagents.mjs";
 import {
@@ -19,7 +22,16 @@ import {
 // Both delivery tests require a real request to be in flight. Finish the
 // first only after the duplicate-run check; the second is cancelled by ID.
 let deliveryReply;
+// Only a boolean from a synthetic HttpOnly cookie is retained by this probe.
+let manualSession;
 const server = http.createServer((req, res) => {
+  if (req.method === "HEAD" && req.url === "/browser-session") {
+    const status =
+      manualSession === undefined ? 409 : manualSession ? 200 : 204;
+    manualSession = undefined;
+    res.writeHead(status);
+    return res.end();
+  }
   if (req.method === "HEAD" && req.url === "/finish-reads") return finishReads(res);
   if (req.method === "HEAD" && req.url.startsWith("/delivery/")) {
     const pending = deliveryReply;
@@ -35,9 +47,12 @@ const server = http.createServer((req, res) => {
   }
   if (req.method === "HEAD" && req.url.startsWith("/followups/"))
     return followupProbe(req.url.slice("/followups/".length), res);
+  if (req.method === "HEAD" && req.url.startsWith("/steering/"))
+    return steeringProbe(req.url.slice("/steering/".length), res);
   if (req.method === "HEAD" && req.url.startsWith("/subagents/"))
     return subagentProbe(req.url.slice("/subagents/".length), res);
   if (req.url.startsWith("/web-export/")) return exportPage(req, res);
+  if (req.url === "/local-stitch/mcp") return mockStitch(req, res);
   // Local-only browser fixture. No external resources, form submissions or
   // real accounts are involved. The page exposes only synthetic test data.
   if (req.method === "GET" && req.url === "/browser-redirect") {
@@ -50,7 +65,18 @@ const server = http.createServer((req, res) => {
       req.url,
     )
   ) {
+    const firstPage = req.url.endsWith("review-only");
+    const sameSession = (req.headers.cookie || "")
+      .split("; ")
+      .includes("dock_test=1");
+    if (!firstPage) manualSession = sameSession;
     res.writeHead(200, {
+      ...(firstPage
+        ? {
+            "Set-Cookie":
+              "dock_test=1; Path=/browser-check; HttpOnly; SameSite=Strict",
+          }
+        : {}),
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'",
@@ -72,6 +98,7 @@ const server = http.createServer((req, res) => {
   <input id="query" type="text" aria-label="测试关键词" value="fixture-initial-value">
   <button id="verify" type="button" disabled>验证输入</button>
   <p id="status" role="status">等待填写</p>
+  <p>${sameSession ? "同组浏览" : "新建会话"}</p>
   <input type="password" aria-label="fixture-private-control" autocomplete="off">
   <p hidden>fixture-hidden-text</p>
   <textarea aria-label="验证码">fixture-excluded-editor-value</textarea>
@@ -80,9 +107,15 @@ const server = http.createServer((req, res) => {
     const query = document.getElementById('query');
     const verify = document.getElementById('verify');
     const status = document.getElementById('status');
+    // This local fixture only accepts the app's scripted fill. Do not let a
+    // focused WebView collect host keystrokes while the smoke run switches tabs.
+    query.addEventListener('beforeinput', event => {
+      if (event.isTrusted) event.preventDefault();
+    });
     query.addEventListener('input', () => {
       verify.disabled = query.value !== 'Leysena 浏览验证';
       status.textContent = verify.disabled ? '输入不匹配' : '已收到输入事件';
+      query.blur();
     });
     verify.addEventListener('click', () => {
       status.textContent = query.value === 'Leysena 浏览验证'
@@ -173,6 +206,8 @@ const server = http.createServer((req, res) => {
     );
     return;
   }
+  if (req.url.startsWith("/kimi/v1/") || req.url.startsWith("/routing/v1/"))
+    return mockProviderRoute(req, res);
   if (req.url === "/v1/responses") {
     let text = "";
     req.setEncoding("utf8");
@@ -180,9 +215,41 @@ const server = http.createServer((req, res) => {
     req.on("end", () => {
       const json = JSON.parse(text),
         compute = json.tools?.[0]?.type === "code_interpreter";
+      if (json.model === "failed-tool") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(
+          JSON.stringify({
+            output: [
+              {
+                type: compute ? "code_interpreter_call" : "web_search_call",
+                status: "in_progress",
+              },
+              {
+                type: "message",
+                content: [{ type: "output_text", text: "未验证的部分正文" }],
+              },
+            ],
+            usage: { input_tokens: 7, output_tokens: 3 },
+          }),
+        );
+      }
       if (!json.tools || json.stream) {
         res.writeHead(400);
         return res.end();
+      }
+      if (json.model === "optional-direct") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(
+          JSON.stringify({
+            output: [
+              {
+                type: "message",
+                content: [{ type: "output_text", text: "直接作答" }],
+              },
+            ],
+            usage: { input_tokens: 7, output_tokens: 3 },
+          }),
+        );
       }
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
@@ -232,6 +299,7 @@ const server = http.createServer((req, res) => {
     const data = JSON.parse(bytes);
     if (data.model === "read-progress") return mockReadProgress(data, res);
     if (data.model === "followups") return mockFollowups(data, res);
+    if (data.model === "project-steer") return mockSteering(data, res);
     if (data.model === "subagents") return mockSubagents(data, res);
     if (data.model === "external-browser-test") return mockExternalBrowser(data, res);
     if (mockProjectDecision(data, res)) return;
@@ -794,7 +862,14 @@ const server = http.createServer((req, res) => {
   });
 });
 server.listen(42971, "127.0.0.1", () => console.log("ready"));
-// Expire abandoned mocks, but never close the listener in the middle of
-// an active desktop regression just because the first request was long ago.
-const idle = setTimeout(() => server.close(), 90_000).unref();
-server.on("request", () => idle.refresh());
+// Managed previews can stay idle while someone inspects the window. A closed
+// IPC channel also releases the listener if the runner exits unexpectedly.
+if (process.connected) {
+  process.once("disconnect", () => {
+    server.close();
+    server.closeAllConnections();
+  });
+} else {
+  const idle = setTimeout(() => server.close(), 90_000).unref();
+  server.on("request", () => idle.refresh());
+}

@@ -3,6 +3,7 @@ import {
   useId,
   useLayoutEffect,
   useRef,
+  useState,
   useSyncExternalStore,
   type ReactNode,
 } from "react";
@@ -249,7 +250,8 @@ type Confirmation = {
   id: number;
   message: string;
   options: ConfirmOptions;
-  resolve: (value: boolean) => void;
+  field?: { label: string; value: string; limit: number };
+  resolve: (value: boolean, text?: string) => void;
 };
 let nextId = 0;
 let queue: Confirmation[] = [];
@@ -267,12 +269,27 @@ export function confirm(
     notify();
   });
 }
-function settle(id: number, accepted: boolean) {
+export function confirmText(
+  message: string,
+  field: NonNullable<Confirmation["field"]>,
+  options: ConfirmOptions = {},
+): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const accept = (ok: boolean, text?: string) =>
+      resolve(ok ? text : undefined);
+    queue = [
+      ...queue,
+      { id: ++nextId, message, options, field, resolve: accept },
+    ];
+    notify();
+  });
+}
+function settle(id: number, accepted: boolean, text?: string) {
   if (queue[0]?.id !== id) return;
   const current = queue[0];
   queue = queue.slice(1);
   notify();
-  current.resolve(accepted);
+  current.resolve(accepted, text);
 }
 function subscribe(listener: () => void) {
   listeners.add(listener);
@@ -284,6 +301,9 @@ const currentConfirmation = () => queue[0];
 
 function ConfirmationDialog({ item }: { item: Confirmation }) {
   const descriptionId = useId();
+  const [value, setValue] = useState(item.field?.value || "");
+  const count = Array.from(value.trim()).length;
+  const invalid = !!item.field && (!count || count > item.field.limit);
   const danger = item.options.tone === "danger";
   const Icon = danger ? TriangleAlert : CircleHelp;
   return (
@@ -302,11 +322,31 @@ function ConfirmationDialog({ item }: { item: Confirmation }) {
           {item.message}
         </div>
       </div>
+      {item.field && (
+        <label className="appConfirmText">
+          <span>
+            {item.field.label}
+            <small aria-live="polite">
+              {count} / {item.field.limit} 字
+            </small>
+          </span>
+          <textarea
+            data-dialog-autofocus
+            rows={4}
+            value={value}
+            aria-invalid={invalid}
+            onChange={(e) => setValue(e.target.value)}
+          />
+          {invalid && (
+            <small>请输入 1 至 {item.field.limit} 个字，原问题会保留。</small>
+          )}
+        </label>
+      )}
       <footer className="appConfirmActions">
         <button
           type="button"
           className="outline"
-          data-dialog-autofocus
+          data-dialog-autofocus={item.field ? undefined : true}
           data-confirm-action="cancel"
           onClick={() => settle(item.id, false)}
         >
@@ -316,7 +356,8 @@ function ConfirmationDialog({ item }: { item: Confirmation }) {
           type="button"
           className={danger ? "appConfirmDestructive" : "primary"}
           data-confirm-action="accept"
-          onClick={() => settle(item.id, true)}
+          disabled={invalid}
+          onClick={() => settle(item.id, true, value.trim())}
         >
           {item.options.confirmLabel || "确认继续"}
         </button>

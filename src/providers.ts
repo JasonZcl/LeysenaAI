@@ -1,4 +1,5 @@
 import type { Profile } from "./core";
+import { toolVendor } from "./tool-services.ts";
 export const providers = [
   {
     id: "openai",
@@ -158,9 +159,10 @@ export function loginMethods(provider: Provider): Login[] {
   }
 }
 export function serviceOf(p: Profile): Provider {
+  const id = p.access ? p.family : toolVendor(p.url);
   return (
     providers.find((v) =>
-      p.access ? v.id === p.family : v.url === p.url.replace(/\/+$/, ""),
+      id ? v.id === id : v.url === p.url.replace(/\/+$/, ""),
     ) ?? providers[providers.length - 1]
   );
 }

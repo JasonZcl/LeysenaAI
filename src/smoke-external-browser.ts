@@ -67,7 +67,10 @@ export async function checkExternalBrowser({
   for (const [index, body] of [
     "你把它交给我平时用的那个窗口就行，接下来的步骤我自己来。",
     "还是刚才那个地址，让我自己处理就好。",
+    "现在指定使用已登录的 Chrome 打开原地址。",
   ].entries()) {
+    const chrome = index === 2;
+    const op = chrome ? "open_chrome" : "open_external";
     let run = old;
     if (index === 0) {
       await wait(
@@ -112,7 +115,7 @@ export async function checkExternalBrowser({
       if (step?.state !== "waiting") return false;
       if (
         current?.steps.length !== 1 ||
-        step.input.op !== "open_external" ||
+        step.input.op !== op ||
         step.browserReview?.url !== url
       )
         throw Error("wrong browser action reached approval");
@@ -124,7 +127,9 @@ export async function checkExternalBrowser({
       () =>
         document
           .querySelector(`[data-agent-step="${step!.id}"]`)
-          ?.textContent?.includes("系统默认浏览器") === true,
+          ?.textContent?.includes(
+            chrome ? "Google Chrome" : "系统默认浏览器",
+          ) === true,
       "external-label-" + index,
     );
     await api("agentApprove", { mid: run.mid, step: step!.id, allow: true });
@@ -133,18 +138,22 @@ export async function checkExternalBrowser({
       if (message.state === "running") return false;
       if (
         message.state !== "done" ||
-        message.body !== "已交给系统默认浏览器，后续由用户操作"
+        message.body !==
+          (chrome
+            ? "已交给 Chrome，后续由用户操作"
+            : "已交给系统默认浏览器，后续由用户操作")
       )
         throw Error("external execution failed " + message.body);
       const current = await status(run);
       if (
         current?.active ||
         current?.steps.length !== 1 ||
-        current.steps[0].input.op !== "open_external"
+        current.steps[0].input.op !== op
       )
         throw Error("external turn retained an internal browser action");
       if (
-        (await api<string>("testExternalUrl")) !== url ||
+        (await api<string>(chrome ? "testChromeUrl" : "testExternalUrl")) !==
+          url ||
         (await windows()).length
       )
         throw Error(

@@ -1,13 +1,24 @@
 // Only embedded by the desktop smoke build, in a temporary cwd.
 const source = process.argv.at(-1);
-const { realpathSync } = require("node:fs");
+const { realpathSync, existsSync, writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+// Each ACP request starts a fresh client. Model a successful login across
+// those processes, scoped to this desktop test's temporary workspace.
+const desktop = join(
+  require("node:os").tmpdir(),
+  "leysena-smoke-" + process.ppid,
+);
+const loginFlag =
+  source === "gemini" && existsSync(join(desktop, "workspace.lock"))
+    ? join(desktop, "mock-gemini-login")
+    : undefined;
 if (
   !["gemini", "qwen", "kimi", "mistral"].includes(source) ||
   process.env.OPENAI_API_KEY ||
   process.env.GEMINI_API_KEY
 )
   process.exit(2);
-let ready = source !== "gemini",
+let ready = source !== "gemini" || (loginFlag && existsSync(loginFlag)),
   model = source + "-default",
   effort = "low",
   speed = false,
@@ -75,6 +86,8 @@ require("node:readline")
         });
       case "authenticate":
         if (params.methodId !== "oauth-personal") process.exit(3);
+        if (loginFlag && !existsSync(loginFlag))
+          writeFileSync(loginFlag, "", { flag: "wx" });
         ready = true;
         return result({});
       case "session/new":
@@ -112,7 +125,16 @@ require("node:readline")
           !params.prompt[0].text.includes("客户端测试")
         )
           process.exit(5);
-        if (params.prompt[0].text.includes("客户端参数验证") && (effort !== "high" || !speed)) process.exit(7);
+        if (
+          params.prompt[0].text.includes("客户端参数验证") &&
+          (effort !== "high" || !speed)
+        )
+          process.exit(7);
+        if (
+          params.prompt[0].text.includes("客户端测试外部搜索") &&
+          !params.prompt[0].text.includes("检索完成")
+        )
+          process.exit(8);
         emit({
           method: "session/update",
           params: {

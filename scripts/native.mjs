@@ -3,6 +3,11 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { delimiter, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  buildsNsis,
+  buildWindowsPackage,
+  runTauri,
+} from "./windows-package.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const env = { ...process.env };
@@ -41,13 +46,32 @@ if (process.platform === "win32" && existsSync(vsPath)) {
 }
 
 const [tool, ...args] = process.argv.slice(2);
+// Smoke tests embed their own frontend. Running them must never replace the
+// normal dist/ or leave a later release build pointing at the test driver.
+if (
+  tool === "cargo" &&
+  args.some(
+    (arg, i) =>
+      args[i - 1] === "--features" && arg.split(/[,\s]+/).includes("smoke"),
+  )
+) {
+  const config = JSON.parse(env.TAURI_CONFIG || "{}");
+  config.build = { ...config.build, frontendDist: "target/smoke/frontend" };
+  env.TAURI_CONFIG = JSON.stringify(config);
+}
 const cli = createRequire(import.meta.url).resolve("@tauri-apps/cli/tauri.js");
 if (tool !== "tauri" && tool !== "cargo")
   throw new Error("Expected tauri or cargo");
-const r = spawnSync(
-  tool === "tauri" ? process.execPath : "cargo",
-  tool === "tauri" ? [cli, ...args] : args,
-  { cwd: root, env, stdio: "inherit" },
-);
-if (r.error) throw r.error;
-process.exitCode = r.status ?? 1;
+if (tool === "tauri" && buildsNsis(args)) {
+  process.exitCode = await buildWindowsPackage(args, (params) =>
+    runTauri(cli, params, { cwd: root, env }),
+  );
+} else {
+  const r = spawnSync(
+    tool === "tauri" ? process.execPath : "cargo",
+    tool === "tauri" ? [cli, ...args] : args,
+    { cwd: root, env, stdio: "inherit" },
+  );
+  if (r.error) throw r.error;
+  process.exitCode = r.status ?? 1;
+}

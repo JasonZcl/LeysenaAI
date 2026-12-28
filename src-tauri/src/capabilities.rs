@@ -26,7 +26,10 @@ enum Provider {
 fn provider(p: &Profile) -> Provider {
     // Match the complete base URL as well as the protocol. A custom OpenAI-like
     // endpoint is not evidence that it accepts OpenAI's optional parameters.
-    match (p.url.trim_end_matches('/'), p.protocol.as_str()) {
+    match (
+        crate::tool_providers::canonical(&p.url),
+        p.protocol.as_str(),
+    ) {
         ("https://api.openai.com/v1", "chat" | "responses") => Provider::OpenAi,
         ("https://api.anthropic.com/v1", "claude") => Provider::Claude,
         (

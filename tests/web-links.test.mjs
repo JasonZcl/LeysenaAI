@@ -8,9 +8,39 @@ import {
   browserAddress,
   remarkWebLinks,
   splitWebLinks,
+  stitchProject,
   webInstruction,
   webUrl,
 } from "../src/web-url.ts";
+
+test("Chrome shortcut accepts only a single unambiguous Stitch project from the user's draft", () => {
+  const url = "https://stitch.google.com/projects/123";
+  for (const body of [
+    url,
+    url + "把这个地址的页面导出 HTML",
+    "请导出 " + url + "?mode=design#canvas",
+    url + "/?mode=design#canvas",
+    url + ".",
+    "[项目](" + url + ")",
+    url + " https://stitch.withgoogle.com/projects/123",
+  ])
+    assert.equal(stitchProject(body), "123", body);
+  for (const body of [
+    "http://stitch.google.com/projects/123",
+    "https://stitch.google.com.invalid/projects/123",
+    "https://fake.example/?next=" + url,
+    url + "x",
+    url + "/../456",
+    url + "/draft",
+    url + "%2f",
+    url + "\\page",
+    url + ".html",
+    url + "0".repeat(30),
+    url + " " + url + "4",
+    "https://stitch.google.com/projects/",
+  ])
+    assert.equal(stitchProject(body), undefined, body);
+});
 
 test("address bar supports local previews without changing chat link parsing", () => {
   for (const [input, expected] of [
@@ -60,7 +90,7 @@ test("plain chat keeps the exact message and separates surrounding punctuation",
 });
 
 test("Chinese requests adjacent to URLs leave real Chinese paths and queries intact", () => {
-  const target = "https://stitch.google.com/projects/14571188717004614087";
+  const target = "https://stitch.google.com/projects/12345678901234567890";
   const tail = "把这个地址的页面给我导出HTML。";
   assert.deepEqual(splitWebLinks(target + tail), [
     { label: target, url: target },
@@ -75,7 +105,7 @@ test("Chinese requests adjacent to URLs leave real Chinese paths and queries int
 });
 
 test("recalling a pasted web instruction never grows the gaps around links", () => {
-  const url = "https://stitch.google.com/projects/14571188717004614087";
+  const url = "https://stitch.google.com/projects/12345678901234567890";
   const glued = "请打开" + url + "把这个地址导出HTML";
   assert.equal(
     webInstruction(glued).prompt,

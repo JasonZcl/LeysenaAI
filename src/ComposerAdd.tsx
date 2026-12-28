@@ -193,7 +193,7 @@ export function ComposerAdd({
             {items.map(row)}
             {page === "more" &&
               browserAvailable &&
-              row(["browser", "独立浏览器", Globe])}
+              row(["browser", "内置浏览器", Globe])}
             {page === "more" &&
               project &&
               row(["code", "代码工作区", FolderCode])}

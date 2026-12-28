@@ -1,3 +1,4 @@
+import { toolBindingOption, toolVendor } from "./tool-services";
 import { useState, useEffect, useMemo } from "react";
 import { WebsiteUsage, ApiLimits } from "./website";
 import { confirm, Modal } from "./dialogs";
@@ -7,7 +8,7 @@ import {
   parseSubagentConcurrency,
   formatSubagentConcurrency,
 } from "./subagents";
-import { api, presets, type Profile } from "./core";
+import { api, type Profile } from "./core";
 import type { Shared } from "./views";
 import {
   blank,
@@ -194,7 +195,7 @@ export function Catalog({
   const [names, list] = useState<string[]>([]),
     [loading, wait] = useState(false);
   useEffect(() => list([]), [p.id, p.url, p.protocol]);
-  const official = presets.slice(0, 14).some((x) => x[2] === p.url);
+  const official = !!toolVendor(p.url);
   return (
     <div className="row">
       <button
@@ -261,26 +262,47 @@ function Provider({
   id,
   choose,
   follow = false,
+  tool,
+  override,
   disabled,
 }: {
   profiles: Profile[];
   id: string;
   choose: (v: string) => void;
   follow?: boolean;
+  tool?: string;
+  override?: string;
   disabled?: boolean;
 }) {
   return (
     <select
+      aria-label={tool ? toolLabels[tool] + "连接" : undefined}
       value={id}
       disabled={disabled}
       onChange={(e) => choose(e.target.value)}
     >
       {follow && <option value="">跟随聊天连接</option>}
-      {profiles.map((p) => (
-        <option key={p.id} value={p.id}>
-          {p.name} · {p.model}
+      {id && !profiles.some((p) => p.id === id) && (
+        <option value={id} disabled>
+          连接已移除，请重新选择
         </option>
-      ))}
+      )}
+      {profiles.map((p) => {
+        const choice = tool
+          ? toolBindingOption(p, tool, p.id === id ? override : "")
+          : undefined;
+        return (
+          <option
+            key={p.id}
+            value={p.id}
+            disabled={choice?.disabled}
+            title={choice?.reason}
+          >
+            {p.name} · {choice?.model || p.model}
+            {choice?.reason ? "（" + choice.reason + "）" : ""}
+          </option>
+        );
+      })}
     </select>
   );
 }
@@ -488,6 +510,13 @@ export function Control({
     refresh();
     note("已保存并应用");
   };
+  const modelIssue = (key: string) => {
+    const route = tools[key];
+    const target = ps.find((profile) => profile.id === route?.id);
+    if (!target) return "";
+    const choice = toolBindingOption(target, key, route?.model);
+    return choice.disabled ? "" : choice.reason;
+  };
   const provider = (
     <Provider
       profiles={ps}
@@ -571,14 +600,18 @@ export function Control({
             <>
               <h3>工具服务</h3>
               <small>
-                固定服务时，仅把本轮问题和附件交给协作模型。模型 ID
-                留空使用该连接的默认型号。绘图与语音有单独的默认型号。
+                独立工具接收本轮问题和附件。组合调用时，数据分析还会收到搜索结果。
+                绘图只发送提示词与图片，Kimi 检索只发送确认的检索词。
+                智能工具选择“跟随聊天连接”并留空模型 ID
+                时，可分别绑定搜索和数据分析。
               </small>
               {["search", "compute", "auto", "image", "voice"].map((k) => (
                 <div className="route" key={k}>
                   <span>{toolLabels[k]}</span>
                   <Provider
                     profiles={ps}
+                    tool={k}
+                    override={tools[k]?.model}
                     id={tools[k]?.id || ""}
                     disabled={pending}
                     follow
@@ -587,9 +620,11 @@ export function Control({
                     }
                   />
                   <input
+                    aria-label={toolLabels[k] + "模型 ID"}
+                    aria-invalid={!!modelIssue(k)}
                     disabled={pending}
                     value={tools[k]?.model || ""}
-                    placeholder="模型 ID（可选）"
+                    placeholder={modelIssue(k) || "模型 ID（可选）"}
                     onChange={(e) =>
                       routes({
                         ...tools,
@@ -675,6 +710,18 @@ export function Control({
                     note(concurrency.error);
                     return;
                   }
+                  const bindings: Tools = {};
+                  for (const [key, route] of Object.entries(tools)) {
+                    const reason = modelIssue(key);
+                    if (reason) {
+                      note(toolLabels[key] + " · " + reason);
+                      return;
+                    }
+                    bindings[key] = {
+                      ...route,
+                      model: route.model?.trim() || "",
+                    };
+                  }
                   const changed = approval !== savedApproval;
                   if (
                     changed &&
@@ -693,10 +740,11 @@ export function Control({
                   )
                     return;
                   await api("saveToolSettings", {
-                    tools,
+                    tools: bindings,
                     subagentConcurrency: concurrency.value,
                     ...(changed ? { approval } : {}),
                   });
+                  routes(bindings);
                   if (changed) {
                     setSavedApproval(approval);
                     window.dispatchEvent(
@@ -788,13 +836,13 @@ export function Control({
                       ["调用次数", stats.calls],
                       [
                         stats.unreported ? "已上报 Token" : "Token 总量",
-                        stats.calls && !stats.reported
+                        stats.calls && !stats.reported && !stats.partial
                           ? "未返回"
                           : stats.tokens.toLocaleString(),
                       ],
                       [
                         "API 预估费用",
-                        stats.calls && !stats.priced
+                        stats.calls && !stats.priced && !stats.feeOnly
                           ? stats.members === stats.calls
                             ? "会员额度"
                             : "未估价"
@@ -808,8 +856,12 @@ export function Control({
                     ))}
                   </div>
                   <small>
-                    缓存读取 {stats.cached} · 未返回 Token {stats.unreported} 次
-                    · 未估价 {stats.unknown} 次
+                    缓存读取 {stats.cached} · Token 未完整返回{" "}
+                    {stats.unreported} 次 · 未估价{" "}
+                    {stats.unknown - stats.feeOnly} 次
+                    {stats.toolCost > 0 &&
+                      ` · 含工具费 ${symbol}${(stats.toolCost * scale).toFixed(5)}`}
+                    {stats.feeOnly > 0 && ` · ${stats.feeOnly} 次仅计工具费`}
                     {stats.members > 0 &&
                       ` · 会员 ${stats.members} 次（不计入 API 费用）`}
                   </small>

@@ -1,5 +1,6 @@
 //! ACP v1 for installed vendor clients. Never accept a command, arguments, or cwd from IPC.
 use crate::{
+    account::ClientProcess,
     model::{valid_model, valid_option, Reply},
     store::{err, text, Result},
 };
@@ -7,7 +8,7 @@ use serde_json::{json, Value as V};
 use std::process::Stdio;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{ChildStdin, ChildStdout, Command},
     time::{timeout, Duration},
 };
 
@@ -33,8 +34,6 @@ fn launch(source: &str) -> Result<Command> {
     let (program, args) = command(source)?;
     let mut cmd = crate::account::installed(program);
     cmd.args(args);
-    #[cfg(windows)]
-    cmd.creation_flags(0x08000000);
     Ok(cmd)
 }
 #[cfg(feature = "smoke")]
@@ -51,10 +50,9 @@ fn launch(source: &str) -> Result<Command> {
     Ok(cmd)
 }
 struct Session {
-    _child: Child,
+    _process: ClientProcess,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
-    _temp: tempfile::TempDir,
     seq: u32,
     sid: String,
     models: Vec<String>,
@@ -227,6 +225,10 @@ impl Session {
         let tmp = tempfile::tempdir().map_err(err)?;
         let (program, _) = command(source)?;
         let mut cmd = launch(source)?;
+        // Keep every ACP transport pipe-only. A console created for a test
+        // client on Windows can close during the initialize handshake.
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         for key in [
             "OPENAI_API_KEY",
             "OPENAI_BASE_URL",
@@ -265,8 +267,7 @@ impl Session {
         let mut s = Self {
             input: child.stdin.take().ok_or("无法写入官方客户端")?,
             output: BufReader::new(child.stdout.take().ok_or("无法读取官方客户端")?),
-            _child: child,
-            _temp: tmp,
+            _process: ClientProcess::new(child, tmp),
             seq: 0,
             sid: String::new(),
             current: String::new(),
@@ -347,14 +348,17 @@ impl Session {
                 {
                     // Report only the internal protocol stage and exit code. Never
                     // include request data or stderr, even in isolated smoke runs.
-                    let exit = match timeout(Duration::from_millis(250), self._child.wait()).await {
-                        Ok(Ok(status)) => status
-                            .code()
-                            .map(|code| code.to_string())
-                            .unwrap_or_else(|| "signal".into()),
-                        Ok(Err(_)) => "unavailable".into(),
-                        Err(_) => "pending".into(),
-                    };
+                    let exit =
+                        match timeout(Duration::from_millis(250), self._process.child().wait())
+                            .await
+                        {
+                            Ok(Ok(status)) => status
+                                .code()
+                                .map(|code| code.to_string())
+                                .unwrap_or_else(|| "signal".into()),
+                            Ok(Err(_)) => "unavailable".into(),
+                            Err(_) => "pending".into(),
+                        };
                     return Err(format!(
                         "官方客户端已退出，请检查版本和登录状态（smoke stage={method}, exit={exit}）"
                     ));
@@ -675,6 +679,28 @@ mod tests {
             error,
             "官方客户端已退出，请检查版本和登录状态（smoke stage=fixture/unexpected, exit=6）"
         );
+    }
+    #[cfg(feature = "smoke")]
+    #[tokio::test]
+    async fn back_to_back_client_sessions_each_complete_their_own_handshake() {
+        let mut paths = Vec::new();
+        for _ in 0..3 {
+            for source in ["kimi", "qwen", "gemini", "mistral"] {
+                let session = Session::open(source, true).await.unwrap();
+                let cwd = session._process.cwd();
+                assert!(cwd.is_dir());
+                paths.push(cwd.to_owned());
+                assert_eq!(session.current, format!("{source}-default"));
+                assert!(session.models.contains(&format!("{source}-alt")));
+            }
+        }
+        timeout(Duration::from_secs(5), async {
+            while paths.iter().any(|dir| dir.exists()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("dropped clients left a working directory behind");
     }
     #[cfg(feature = "smoke")]
     #[tokio::test]

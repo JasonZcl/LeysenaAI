@@ -1,16 +1,21 @@
 use crate::{
-    store::{self, err, text, Result},
-    Workspace,
+    browser::{browser_proxy, with_proxy},
+    browser_pane,
+    store::{err, text, Result},
 };
 use reqwest::Url;
 use serde_json::{json, Value as V};
 use std::{sync::Mutex, time::Duration};
 use tauri::{
-    webview::NewWindowResponse, AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    webview::{NewWindowResponse, PermissionResponse, WebviewBuilder},
+    AppHandle, Manager, Webview, WebviewUrl,
 };
 
 const SITE: &str = "usage-site";
+#[cfg(not(feature = "smoke"))]
 const URL: &str = "https://chatgpt.com/settings/usage";
+#[cfg(feature = "smoke")]
+const URL: &str = "about:blank";
 fn allowed(u: &Url) -> bool {
     u.scheme() == "https"
         && u.port().is_none()
@@ -45,74 +50,47 @@ fn usage(u: &Url) -> bool {
                 .is_some_and(|h| h.eq_ignore_ascii_case("settings/usage")))
 }
 pub fn close(app: &AppHandle) -> Result<()> {
-    if let Some(site) = app.get_webview_window(SITE) {
-        site.destroy().map_err(err)?;
+    if let Some(site) = app.get_webview(SITE) {
+        site.close().map_err(err)?;
     }
     Ok(())
 }
-fn open(app: &AppHandle, back: bool) -> Result<()> {
+
+// The account reader has its own profile and allow-list. A model can neither
+// attach it as a task tab nor trigger the explicit, single-use quota read.
+fn open(main: &Webview, a: &V) -> Result<()> {
+    let app = main.app_handle();
+    let rect = browser_pane::bounds(main, a)?;
+    if let Some(site) = app.get_webview(SITE) {
+        site.set_bounds(rect).map_err(err)?;
+        return site.show().map_err(err);
+    }
     let url = Url::parse(URL).map_err(err)?;
-    if let Some(site) = app.get_webview_window(SITE) {
-        if back {
-            site.navigate(url).map_err(err)?;
-        }
-        site.unminimize().map_err(err)?;
-        return site.set_focus().map_err(err);
-    }
-    let db = store::connect(&app.state::<Workspace>().path)?;
-    let proxy = store::pref(&db, "proxy")?;
-    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
-    let mut builder = WebviewWindowBuilder::new(app, SITE, WebviewUrl::External(url))
-        .title("ChatGPT 用量 · 请在主窗口点击「读取当前页」")
-        .inner_size(900., 720.)
+    #[cfg(windows)]
+    let profile = crate::browser::PrivateProfile::new("leysena-usage-")?;
+    let builder = WebviewBuilder::new(SITE, WebviewUrl::External(url))
         .incognito(true)
-        .disable_drag_drop_handler()
-        .on_navigation(allowed)
+        .focused(false)
+        .disable_drag_drop_handler();
+    #[cfg(windows)]
+    let builder = profile.apply(builder);
+    let builder = builder
+        .on_navigation(move |next| {
+            #[cfg(windows)]
+            let _keep_alive = &profile;
+            allowed(next) || (cfg!(feature = "smoke") && next.as_str() == "about:blank")
+        })
         .on_new_window(|_, _| NewWindowResponse::Deny)
+        .on_permission_request(|_, _| PermissionResponse::Deny)
         .on_download(|_, _| false);
-    let unsupported = "内置网页不支持当前代理配置，可在外部浏览器查看后粘贴额度文字。";
-    match text(&proxy, "mode") {
-        "custom" => {
-            let u = Url::parse(text(&proxy, "url")).map_err(|_| unsupported)?;
-            if !text(&proxy, "user").is_empty()
-                || proxy["saved"] == true
-                || !matches!(u.scheme(), "http" | "socks5")
-                || !u.username().is_empty()
-                || u.password().is_some()
-                || u.host_str().is_none()
-                || u.query().is_some()
-                || u.fragment().is_some()
-                || !matches!(u.path(), "" | "/")
-            {
-                return Err(unsupported.into());
-            }
-            #[cfg(target_os = "windows")]
-            {
-                builder = builder.proxy_url(u);
-            }
-            #[cfg(not(target_os = "windows"))]
-            return Err(unsupported.into());
-        }
-        "direct" => {
-            #[cfg(target_os = "windows")]
-            {
-                builder = builder.additional_browser_args(
-                    "--no-proxy-server --disable-features=msWebOOUI,msPdfOOUI",
-                );
-            }
-            #[cfg(not(target_os = "windows"))]
-            return Err(unsupported.into());
-        }
-        "" | "system" => {}
-        _ => return Err(unsupported.into()),
-    }
-    builder
-        .build()
-        .map_err(|_| "官网窗口启动失败，可在浏览器打开后粘贴额度文字")?;
+    let builder = with_proxy(builder, &browser_proxy(app)?);
+    main.window()
+        .add_child(builder, rect.position, rect.size)
+        .map_err(|_| "无法在设置中打开官网，可在系统浏览器查看后粘贴额度文字")?;
     Ok(())
 }
 // Execute once, only after an explicit click. No persistent scripts or page listeners.
-async fn read(site: &WebviewWindow, context: &str, expected: &str) -> Result<V> {
+async fn read(site: &Webview, context: &str, expected: &str) -> Result<V> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sender = Mutex::new(Some(tx));
     let script = format!("({})({context})", include_str!("visible-usage.js"));
@@ -148,13 +126,30 @@ async fn read(site: &WebviewWindow, context: &str, expected: &str) -> Result<V> 
     }
     Err("未找到可读的官网额度，请等待用量卡片显示，或手动粘贴".into())
 }
-pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
+pub async fn handle(main: &Webview, a: &V) -> Result<V> {
+    let app = main.app_handle();
     let expected = text(a, "email");
     match text(a, "mode") {
         "close" => close(app)?,
-        "open" | "back" => open(app, text(a, "mode") == "back")?,
+        "open" => {
+            let main = main.clone();
+            let args = a.clone();
+            tauri::async_runtime::spawn_blocking(move || open(&main, &args))
+                .await
+                .map_err(err)??;
+        }
+        "hide" => {
+            if let Some(site) = app.get_webview(SITE) {
+                site.hide().map_err(err)?;
+            }
+        }
+        "back" => app
+            .get_webview(SITE)
+            .ok_or("请先打开官网用量页")?
+            .navigate(Url::parse(URL).map_err(err)?)
+            .map_err(err)?,
         "read" => {
-            let site = app.get_webview_window(SITE).ok_or("请先打开官网用量页")?;
+            let site = app.get_webview(SITE).ok_or("请先打开官网用量页")?;
             let before = site.url().map_err(err)?;
             if !usage(&before) {
                 return Err("请先登录并回到官网用量页".into());
@@ -167,8 +162,7 @@ pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
         }
         #[cfg(feature = "smoke")]
         "fixture" => {
-            let main = app.get_webview_window("main").ok_or("no main window")?;
-            return read(&main,"document.getElementById('fixture-usage'),new URL('https://chatgpt.com/settings/usage')",expected).await;
+            return read(main,"document.getElementById('fixture-usage'),new URL('https://chatgpt.com/settings/usage')",expected).await;
         }
         _ => return Err("无效的网页操作".into()),
     }

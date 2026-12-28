@@ -381,8 +381,12 @@ impl Task<'_> {
         };
         notify(self.app, self.mid);
         let meter = self.progress.child(child.id);
+        // Already dispatched readers finish their isolated assignments. Only
+        // the parent receives user corrections at the next model boundary.
+        let isolated = super::steering::Channel::default();
         let task = Task {
             progress: &meter.progress,
+            steering: &isolated,
             ..*self
         };
         let system = agent_protocol::instructions("child", false);
@@ -416,7 +420,8 @@ impl Task<'_> {
                     &mut child.calls,
                     false,
                 )
-                .await?;
+                .await?
+                .ok_or("子任务模型请求已失效")?;
             boundary(self.stop, &mut pause).await?;
             let (title, action) = match read_only_step(&raw)? {
                 Step::Finish(message) => {

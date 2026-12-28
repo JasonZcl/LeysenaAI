@@ -4,6 +4,7 @@ const original = "请从这个页面导出内容 " + url;
 const corrections = [
   "你把它交给我平时用的那个窗口就行，接下来的步骤我自己来。",
   "还是刚才那个地址，让我自己处理就好。",
+  "现在指定使用已登录的 Chrome 打开原地址。",
 ];
 function reply(res, content) {
   res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -72,13 +73,17 @@ export function mockExternalBrowser(data, res) {
     .slice(boundary + 1)
     .filter((m) => m.role === "assistant").length;
   const second = messages[boundary].content === corrections[1];
-  const operations = second
-    ? ["open_external", "snapshot"]
-    : ["open", "open_external"];
+  const chrome = messages[boundary].content === corrections[2];
+  const operations = chrome
+    ? ["open_chrome"]
+    : second
+      ? ["open_external", "snapshot"]
+      : ["open", "open_external"];
   if (rounds < operations.length)
     return reply(res, JSON.stringify(action(operations[rounds])));
   if (
     !second &&
+    !chrome &&
     !messages.some(
       (m) => m.role === "user" && m.content.includes("刚才的操作未执行"),
     )
@@ -102,7 +107,9 @@ export function mockExternalBrowser(data, res) {
     res,
     JSON.stringify({
       action: "finish",
-      message: "已交给系统默认浏览器，后续由用户操作",
+      message: chrome
+        ? "已交给 Chrome，后续由用户操作"
+        : "已交给系统默认浏览器，后续由用户操作",
     }),
   );
 }

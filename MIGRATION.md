@@ -95,6 +95,6 @@
 ### 原迁移复测方法
 
 1. 在安装好项目依赖的环境运行 `npm run check` 和 `npm run test:unit`。后者覆盖 30 组离线测试，包含 88 条办公指令及 30 条定时任务删除语句。
-2. 按 [README](README.md) 生成合成工作区，再运行带 `--include-ignored` 的 Rust 发布测试。本次 macOS 52 项通过，含规模测试。
+2. 原迁移复测使用 `--include-ignored`，当时 macOS 有 52 项通过，包含规模测试。现版本另有依赖本机模拟服务的测试。请用 `npm run test:migration` 单独验证迁移。脚本自动生成并回收合成工作区，保留样本的方法见 [验证说明](README.md#验证)。模型协议回放用 `npm run test:providers`，结果见 [兼容性复测](MODEL_COMPATIBILITY.md)。
 3. 用独立的桌面自测版连接本机模拟接口。该版本包含自动操作和退出入口，发布版会重新构建并移除测试入口。
 4. Windows 构建与复测数据见 [性能记录](PERFORMANCE.md)。双平台构建由仓库中的手动工作流定义，本次没有上传代码或触发远程构建。

@@ -5,6 +5,7 @@ import {
   preference,
   readAppearance,
   readExpandedFolders,
+  readFollowupMode,
   savePreference,
 } from "../src/preferences.ts";
 
@@ -42,6 +43,17 @@ test("missing preferences use safe startup defaults", (t) => {
   assert.equal(readAppearance(), "system");
   assert.deepEqual(readExpandedFolders(), []);
   assert.equal(values.size, 0);
+});
+
+test("steering is opt-in and corrupt preferences can only restore ordinary queueing", (t) => {
+  const values = memoryStorage(t);
+  assert.equal(readFollowupMode(), "queue");
+  savePreference("projectFollowup", "steer");
+  assert.equal(readFollowupMode(), "steer");
+  for (const raw of ["interrupt", "", "true", "STEER", "queue"]) {
+    values.set("projectFollowup", raw);
+    assert.equal(readFollowupMode(), "queue");
+  }
 });
 
 test("preferences preserve saved values and independent keys", (t) => {

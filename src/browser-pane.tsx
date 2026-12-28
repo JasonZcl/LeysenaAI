@@ -14,10 +14,14 @@ import { listen } from "@tauri-apps/api/event";
 import {
   ArrowLeft,
   ArrowRight,
+  CircleUserRound,
+  Download,
   ExternalLink,
+  FolderOpen,
   Globe,
   Maximize2,
   Minimize2,
+  Monitor,
   PanelRightClose,
   Plus,
   RotateCw,
@@ -26,15 +30,21 @@ import {
 import { api } from "./core";
 import {
   addTab,
+  browserBounds as bounds,
   externalTarget,
+  manualTabsFull,
   maxTabs,
   updateTab,
+  syncTaskTabs,
+  type TaskInventory,
+  type TaskTab,
+  type WebPreview,
   type Request,
   type State,
   type Tab,
 } from "./browser-tabs";
 import { Modal, useActiveLayer } from "./dialogs";
-import { browserAddress, webUrl } from "./web-url";
+import { browserAddress, stitchProject, webUrl } from "./web-url";
 import "./browser-pane.css";
 
 type OpenLink = (url: string) => void;
@@ -73,9 +83,9 @@ let serial = 0;
 function useTabs() {
   const [state, set] = useState<State>(empty);
   const current = state.tabs.find((t) => t.id === state.active);
-  function open(url: string) {
+  function open(url: string, preview?: WebPreview) {
     const id = ++serial;
-    set((prev) => addTab(prev, url, id));
+    set((prev) => addTab(prev, url, id, preview));
   }
   function openPopups(source: number, urls: Set<string>) {
     const requests = Array.from(urls, (url) => ({ url, id: ++serial }));
@@ -90,6 +100,10 @@ function useTabs() {
   function update(id: number, patch: Partial<Tab>, expected?: Request) {
     set((prev) => updateTab(prev, id, patch, expected));
   }
+  const sync = useCallback((tasks: TaskTab[], select?: string) => {
+    const items = tasks.map((task) => ({ id: ++serial, task }));
+    set((prev) => syncTaskTabs(prev, items, select));
+  }, []);
   function remove(id: number) {
     set((prev) => {
       const index = prev.tabs.findIndex((t) => t.id === id);
@@ -109,6 +123,7 @@ function useTabs() {
     limitReached: state.limitReached,
     open,
     openPopups,
+    sync,
     remove,
     update,
     reset: () => set(empty),
@@ -124,7 +139,17 @@ type Workspace = {
   input: RefObject<HTMLInputElement | null>;
 };
 
-export function useBrowserPane() {
+export function showWebPreview(detail: WebPreview) {
+  window.dispatchEvent(new CustomEvent("show-web-preview", { detail }));
+}
+
+export function showTaskTab(mid: number, tabId: number) {
+  window.dispatchEvent(
+    new CustomEvent("show-task-tab", { detail: { mid, tabId } }),
+  );
+}
+
+export function useBrowserPane(chat: string) {
   const main = useTabs(),
     dialog = useTabs();
   const request = main.current,
@@ -134,6 +159,78 @@ export function useBrowserPane() {
   const [focus, setFocus] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const layer = useActiveLayer();
+  // Listen above the pane itself: the first native open must mount the pane.
+  // Subscribe before reading inventory and reject out-of-order loads.
+  const [dock, setDock] = useState<TaskInventory>({ version: -1, tabs: [] });
+  const seen = useRef({ chat: "", selected: 0 });
+  useEffect(() => {
+    let live = true;
+    const accept = (value: TaskInventory) => {
+      if (live)
+        setDock((prev) => (value.version > prev.version ? value : prev));
+    };
+    const subscription = listen<TaskInventory>("agent-browser", (e) =>
+      accept(e.payload),
+    );
+    void subscription
+      .then(() => api<TaskInventory>("agentBrowserTabs"))
+      .then(accept)
+      .catch(() => {});
+    return () => {
+      live = false;
+      void subscription.then((stop) => stop()).catch(() => {});
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const tasks = dock.tabs.filter((t) => t.chat === chat);
+    const latest = tasks.reduce<TaskTab | undefined>(
+      (a, b) => (!a || b.selected > a.selected ? b : a),
+      undefined,
+    );
+    const changedChat = chat !== seen.current.chat;
+    const activate =
+      latest && (changedChat || latest.selected > seen.current.selected);
+    seen.current = {
+      chat,
+      selected: Math.max(
+        changedChat ? 0 : seen.current.selected,
+        latest?.selected ?? 0,
+      ),
+    };
+    main.sync(tasks, activate ? latest?.key : undefined);
+    if (activate) {
+      collapse(false);
+      expand(false);
+    }
+  }, [chat, dock, main.sync]);
+  useEffect(() => {
+    const show = (event: Event) => {
+      const { mid, tabId } = (event as CustomEvent).detail;
+      const tab = main.tabs.find(
+        (t) => t.task && t.task.mid === mid && t.task.tabId === tabId,
+      );
+      if (tab) {
+        main.select(tab.id);
+        collapse(false);
+        expand(false);
+      }
+    };
+    const preview = (event: Event) => {
+      const data = (event as CustomEvent<WebPreview>).detail;
+      main.open(
+        `preview:${data.mid}/${data.gallery ? "index" : "page"}/${data.path}`,
+        data,
+      );
+      collapse(false);
+      expand(false);
+    };
+    window.addEventListener("show-task-tab", show);
+    window.addEventListener("show-web-preview", preview);
+    return () => {
+      window.removeEventListener("show-task-tab", show);
+      window.removeEventListener("show-web-preview", preview);
+    };
+  }, [main.tabs]);
   // A command menu can still own the active layer when focusAddress runs.
   useLayoutEffect(() => {
     if (!focus || layer !== document.body || !input.current) return;
@@ -170,10 +267,16 @@ export function useBrowserPane() {
     newTab() {
       main.open("");
       collapse(false);
-      setFocus(main.tabs.length < maxTabs);
+      setFocus(!manualTabsFull(main.tabs));
     },
     focusAddress() {
-      if (!request) main.open("");
+      if (
+        !request ||
+        request.task ||
+        request.request.preview ||
+        request.request.localFile
+      )
+        main.open("");
       collapse(false);
       setFocus(true);
     },
@@ -207,31 +310,42 @@ function queueCommand(modal: boolean, mode: string, params: object = {}) {
   return next;
 }
 
-function bounds(element: HTMLElement) {
-  const { x, y, width, height } = element.getBoundingClientRect();
-  return [x, y, width, height, window.innerHeight].map((value) =>
-    Math.max(0, Math.round(value * window.devicePixelRatio)),
-  );
+function previewName(preview: WebPreview) {
+  if (preview.mid !== 0) return preview.path;
+  return preview.canvas ? "Stitch · 全景画布" : "Stitch · 页面总览";
 }
 
 function tabLabels(tabs: Tab[]) {
+  const titles = tabs.map((tab) => tab.task?.title || tab.title);
   const urls = tabs.map(({ address }) => {
     const valid = webUrl(address);
     return valid ? new URL(valid) : undefined;
   });
-  return urls.map((url) => {
+  return urls.map((url, index) => {
+    if (tabs[index].request.localFile)
+      return <span>{tabs[index].address}</span>;
+    const preview = tabs[index].request.preview;
+    if (preview)
+      return (
+        <span>
+          {preview.mid === 0
+            ? previewName(preview)
+            : preview.gallery
+              ? "页面总览"
+              : preview.path.split("/").pop()}
+        </span>
+      );
     if (!url) return "新标签页";
+    const title = titles[index];
+    if (title && titles.indexOf(title) === titles.lastIndexOf(title))
+      return <span dir="auto">{title}</span>;
     const others = urls.filter((u) => u !== url && u?.host === url.host);
     if (!others.length) return <span>{url.host}</span>;
     // Preserve room for the part that distinguishes two local previews.
-    const samePath = others.filter((u) => u?.pathname === url.pathname);
-    let detail = url.pathname;
-    if (samePath.length) {
-      const param = [...url.searchParams].find(([key, value]) =>
-        samePath.some((u) => u?.searchParams.get(key) !== value),
-      );
-      detail = param ? " · " + (param[1] || param[0]) : url.hash || detail;
-    }
+    // Never copy arbitrary query values or sign-in fragments into captions.
+    const detail = others.some((u) => u?.pathname === url.pathname)
+      ? " · " + (index + 1)
+      : url.pathname;
     return (
       <>
         <span>{url.host}</span>
@@ -254,20 +368,52 @@ function BrowserPane({
   const layer = useActiveLayer();
   const modal = !workspace;
   const { hidden, full, expand } = workspace ?? {};
-  const { id, request, address, loading, error } = group.current!;
+  const { id, request, address, loading, error, task } = group.current!;
+  const offline = request.preview || request.localFile;
+  const desktopLayout = group.current!.desktop ?? task?.desktop;
+  const [panelWidth, setPanelWidth] = useState<number>();
+  const displayAddress = offline
+    ? "离线预览 / " + (request.preview ? previewName(request.preview) : address)
+    : address;
   const labels = useMemo(() => tabLabels(group.tabs), [group.tabs]);
   const command = (mode: string, params?: object) =>
-    queueCommand(modal, mode, { tabId: id, ...params });
+    queueCommand(modal, mode, { tabId: id, agentKey: task?.key, ...params });
   const navigate = (next: Request) =>
     group.update(id, {
       request: next,
       address: next.url,
+      title: undefined,
       landing: undefined,
       loading: true,
       navigationFailed: false,
       error: "",
     });
   const [draft, edit] = useState<string>();
+  const typedUrl = draft === undefined ? undefined : browserAddress(draft);
+  const chrome = navigator.platform.startsWith("Win") && !offline;
+  const stitch =
+    chrome && !modal
+      ? stitchProject(draft === undefined ? address : typedUrl || "")
+      : undefined;
+  const [openingChrome, setOpeningChrome] = useState(false);
+  const handoff = (useChrome: boolean) => {
+    if (useChrome && openingChrome) return;
+    if (useChrome) setOpeningChrome(true);
+    const target = (useChrome && typedUrl) || externalTarget(group.current!);
+    const options = useChrome ? { chrome: true } : {};
+    void (
+      target
+        ? api("openExternalLink", { url: target, ...options })
+        : command("external", { url: address, ...options })
+    )
+      .then(() => {
+        if (useChrome) resetDraft();
+      })
+      .catch(fail)
+      .finally(() => {
+        if (useChrome) setOpeningChrome(false);
+      });
+  };
   const [invalid, setInvalid] = useState(false);
   const [ready, setReady] = useState(false);
   const opened = useRef(new Map<number, Request>());
@@ -290,7 +436,12 @@ function BrowserPane({
     let timer: number | undefined;
     let deadline = 0;
     popup.current = (source, url) => {
-      if (source !== id || urls.size >= maxTabs || urls.has(url) || !webUrl(url))
+      if (
+        source !== id ||
+        urls.size >= maxTabs ||
+        urls.has(url) ||
+        !webUrl(url)
+      )
         return;
       // Native callbacks can arrive several frames apart. Wait for a quiet
       // period, but never let a stream of requests postpone the switch forever.
@@ -298,10 +449,13 @@ function BrowserPane({
       if (!urls.size) deadline = now + 250;
       urls.add(url);
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        if (!element.closest("[hidden], [inert]")) group.openPopups(id, urls);
-        urls.clear();
-      }, Math.max(0, Math.min(80, deadline - now)));
+      timer = window.setTimeout(
+        () => {
+          if (!element.closest("[hidden], [inert]")) group.openPopups(id, urls);
+          urls.clear();
+        },
+        Math.max(0, Math.min(80, deadline - now)),
+      );
     };
     return () => {
       window.clearTimeout(timer);
@@ -317,10 +471,18 @@ function BrowserPane({
       loading: boolean;
     };
     const events = [
+      listen<{ modal: boolean; tabId: number; title: string }>(
+        "browser-title",
+        ({ payload: v }) => {
+          if (live && v.modal === modal)
+            group.update(v.tabId, { title: v.title });
+        },
+      ),
       listen<EventData>("browser-navigation", ({ payload: v }) => {
         if (live && v.modal === modal)
           group.update(v.tabId, {
             address: v.url,
+            ...(v.loading ? { title: undefined } : {}),
             loading: v.loading,
             navigationFailed: false,
             error: "",
@@ -356,7 +518,7 @@ function BrowserPane({
       ?.querySelector('.browserTab[data-active="true"]')
       ?.scrollIntoView({ block: "nearest", inline: "nearest" });
     return () => {
-      if (opened.current.has(id)) void command("hide").catch(() => {});
+      if (task || opened.current.has(id)) void command("hide").catch(() => {});
     };
   }, [id]);
   useEffect(() => {
@@ -373,7 +535,7 @@ function BrowserPane({
   }, [full, expand, layer]);
 
   useEffect(() => {
-    if (!loading) return;
+    if (!loading || request.localFile) return;
     const timer = window.setTimeout(
       () => failNavigation("网页加载时间较长，可以刷新或用系统浏览器打开。"),
       20000,
@@ -395,20 +557,48 @@ function BrowserPane({
       return;
     }
     let previous = bounds(element);
-    if (opened.current.get(id) !== request) {
+    if (!task && opened.current.get(id) !== request) {
       opened.current.set(id, request);
       resetDraft();
-      void command("open", { url: request.url, bounds: previous }).catch(
-        failNavigation,
-      );
+      if (request.localFile) {
+        const reset = (error = "") => {
+          opened.current.delete(id);
+          group.update(
+            id,
+            { request: { url: "" }, address: "", loading: false, error },
+            request,
+          );
+        };
+        void command("local", { bounds: previous })
+          .then((title) => {
+            if (typeof title === "string")
+              group.update(
+                id,
+                { address: title, loading: false, error: "" },
+                request,
+              );
+            else reset();
+          })
+          .catch((e) => reset(String(e)));
+      } else if (request.preview) {
+        void command("preview", { ...request.preview, bounds: previous })
+          .then(() => group.update(id, { loading: false, error: "" }, request))
+          .catch(failNavigation);
+      } else {
+        void command("open", {
+          url: request.url,
+          bounds: previous,
+          desktopLayout,
+        }).catch(failNavigation);
+      }
     } else {
-      void command("bounds", { bounds: previous }).catch(fail);
+      void command("bounds", { bounds: previous, desktopLayout }).catch(fail);
     }
     const resize = () => {
       const next = bounds(element);
       if (next.every((value, i) => value === previous[i])) return;
       previous = next;
-      void command("bounds", { bounds: next }).catch(fail);
+      void command("bounds", { bounds: next, desktopLayout }).catch(fail);
     };
     const observer = new ResizeObserver(resize);
     observer.observe(element);
@@ -417,7 +607,7 @@ function BrowserPane({
       window.removeEventListener("resize", resize);
       observer.disconnect();
     };
-  }, [id, request, layer, ready, hidden]);
+  }, [id, request, layer, ready, hidden, desktopLayout]);
 
   function button(
     name: string,
@@ -446,29 +636,104 @@ function BrowserPane({
       aria-busy={loading}
       data-full={full}
       data-tab-id={id}
+      data-offline={!!offline}
+      data-task-tab={task?.tabId}
+      data-task-running={task?.running}
+      style={
+        workspace && !full && panelWidth
+          ? { width: `clamp(360px, ${panelWidth}px, var(--browser-max))` }
+          : undefined
+      }
     >
+      {workspace && !full && (
+        <div
+          className="browserDivider"
+          role="separator"
+          aria-label="调整浏览器宽度"
+          aria-orientation="vertical"
+          title="拖动调整宽度，双击还原"
+          tabIndex={0}
+          onPointerDown={(event) => {
+            if (event.button !== 0) return;
+            event.currentTarget.setPointerCapture(event.pointerId);
+            event.preventDefault();
+          }}
+          onPointerMove={(event) => {
+            if (event.currentTarget.hasPointerCapture(event.pointerId))
+              setPanelWidth(Math.max(360, window.innerWidth - event.clientX));
+          }}
+          onDoubleClick={() => setPanelWidth(undefined)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") setPanelWidth(undefined);
+            else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+              event.preventDefault();
+              const current = event.currentTarget.parentElement!.clientWidth;
+              setPanelWidth(
+                Math.max(360, current + (event.key === "ArrowLeft" ? 32 : -32)),
+              );
+            }
+          }}
+        />
+      )}
       <div className="browserTabs" role="group" aria-label="浏览器标签页">
         <div className="browserTabStrip">
           {group.tabs.map((t, i) => (
-            <div className="browserTab" key={t.id} data-active={id === t.id}>
+            <div
+              className="browserTab"
+              key={t.id}
+              data-active={id === t.id}
+              data-task={!!t.task}
+            >
               <button
                 type="button"
                 aria-pressed={id === t.id}
-                aria-label={t.address || "新标签页"}
-                title={t.address || "新标签页"}
+                aria-label={
+                  t.request.preview
+                    ? "离线预览 " + previewName(t.request.preview)
+                    : t.address || "新标签页"
+                }
+                title={
+                  t.task
+                    ? (t.task.running ? "任务执行中" : "已保留的任务页") +
+                      " · " +
+                      t.address
+                    : t.request.preview
+                      ? previewName(t.request.preview)
+                      : t.address || "新标签页"
+                }
                 onClick={() => group.select(t.id)}
               >
+                {t.task && (
+                  <small className="taskTabBadge" data-running={t.task.running}>
+                    任务 {t.task.tabId}
+                  </small>
+                )}
+                {!t.task &&
+                  t.address &&
+                  (t.request.preview || t.request.localFile ? (
+                    <FolderOpen className="browserTabIcon" aria-hidden="true" />
+                  ) : (
+                    <Globe className="browserTabIcon" aria-hidden="true" />
+                  ))}
                 {labels[i]}
               </button>
-              {button("关闭标签页", <X />, () =>
-                group.tabs.length === 1 ? close() : group.remove(t.id),
-              )}
+              {button("关闭标签页", <X />, () => {
+                if (t.task) {
+                  void queueCommand(false, "close", {
+                    tabId: t.id,
+                    agentKey: t.task.key,
+                  }).catch(fail);
+                  return;
+                }
+                if (group.tabs.length === 1) close();
+                else group.remove(t.id);
+              })}
             </div>
           ))}
         </div>
         {button("新建标签页", <Plus />, () => {
           group.open("");
-          if (group.tabs.length >= maxTabs) return;
+          if (manualTabsFull(group.tabs)) return;
           requestAnimationFrame(() =>
             viewport.current
               ?.closest("section")
@@ -482,26 +747,27 @@ function BrowserPane({
           "后退",
           <ArrowLeft />,
           () => void command("back").catch(fail),
-          !address,
+          !address || !!offline,
         )}
         {button(
           "前进",
           <ArrowRight />,
           () => void command("forward").catch(fail),
-          !address,
+          !address || !!offline,
         )}
         {button(
           "刷新",
           <RotateCw />,
           () =>
-            error
-              ? navigate({ url: address })
+            offline || (error && !task)
+              ? navigate({ url: address, preview: request.preview })
               : void command("reload").catch(fail),
-          !address,
+          !address || !!request.localFile,
         )}
         <form
           onSubmit={(e) => {
             e.preventDefault();
+            if (task || offline) return;
             const url = browserAddress(draft ?? address);
             if (!url) return setInvalid(true);
             navigate({ url });
@@ -511,20 +777,24 @@ function BrowserPane({
           <input
             ref={workspace?.input}
             aria-label="网页地址"
+            readOnly={!!task || !!offline}
             placeholder="输入网址"
             aria-invalid={invalid}
             data-escape-editing={draft !== undefined || invalid || undefined}
             dir="ltr"
             autoComplete="off"
             spellCheck={false}
-            value={draft ?? address}
-            title={address}
+            value={draft ?? displayAddress}
+            title={task ? "任务页地址 · 点击 + 新建普通标签页" : displayAddress}
             onFocus={(e) => e.target.select()}
             onChange={(e) => {
               edit(e.target.value);
               setInvalid(false);
             }}
-            onBlur={resetDraft}
+            onBlur={(event) => {
+              if (!event.relatedTarget?.closest("[data-chrome-action]"))
+                resetDraft();
+            }}
             onKeyDown={(e) => {
               if (e.key === "Escape" && (draft !== undefined || invalid)) {
                 e.stopPropagation();
@@ -535,18 +805,41 @@ function BrowserPane({
             }}
           />
         </form>
+        {!offline && (
+          <button
+            type="button"
+            aria-label="桌面版布局"
+            title={desktopLayout ? "恢复网页原始比例" : "按桌面宽度显示网页"}
+            aria-pressed={!!desktopLayout}
+            disabled={!address}
+            onClick={() =>
+              group.update(id, { desktop: !desktopLayout, error: "" }, request)
+            }
+          >
+            <Monitor />
+          </button>
+        )}
         {button(
           "用系统浏览器打开",
           <ExternalLink />,
-          () => {
-            const target = externalTarget(group.current!);
-            void (
-              target
-                ? api("openExternalLink", { url: target })
-                : command("external", { url: address })
-            ).catch(fail);
-          },
-          invalid || !webUrl(address),
+          () => handoff(false),
+          invalid || !!offline || !webUrl(address),
+        )}
+        {chrome && (
+          <button
+            type="button"
+            data-chrome-action
+            aria-label="用已登录的 Chrome 打开"
+            title="用已登录的 Chrome 打开"
+            disabled={
+              openingChrome ||
+              (draft !== undefined ? !typedUrl : !webUrl(address))
+            }
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => handoff(true)}
+          >
+            <CircleUserRound />
+          </button>
         )}
         {workspace &&
           button(
@@ -556,12 +849,30 @@ function BrowserPane({
           )}
         {workspace && button("收起浏览器", <PanelRightClose />, workspace.hide)}
       </div>
+      {stitch && (
+        <button
+          type="button"
+          data-chrome-action
+          className="browserStitch"
+          title={"全选导出 Stitch 项目 " + stitch}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            window.dispatchEvent(
+              new CustomEvent("request-stitch-export", { detail: stitch }),
+            );
+            workspace?.expand(false);
+            resetDraft();
+          }}
+        >
+          <Download /> 用 Chrome 导出全部页面
+        </button>
+      )}
       {(invalid || group.limitReached || error) && (
         <div className="browserError" role="alert">
           {invalid
             ? "请输入有效的网页地址"
             : group.limitReached
-              ? `最多打开 ${maxTabs} 个标签页，请先关闭一个再试。`
+              ? `最多打开 ${maxTabs} 个普通标签页，请先关闭一个再试。`
               : error}
         </div>
       )}
@@ -571,6 +882,18 @@ function BrowserPane({
             <Globe aria-hidden="true" />
             <strong>在应用内浏览网页</strong>
             <span>在上方输入网址，或点击对话中的链接。</span>
+            {!modal && (
+              <button
+                type="button"
+                className="browserLocal"
+                onClick={() =>
+                  navigate({ url: "local-preview:" + id, localFile: true })
+                }
+              >
+                <FolderOpen />
+                打开本地 HTML 或 ZIP
+              </button>
+            )}
           </div>
         )}
       </div>

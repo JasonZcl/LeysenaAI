@@ -46,6 +46,9 @@ import {
 } from "./project-progress";
 import { confirm } from "./dialogs";
 import { PlainLinks } from "./web-links";
+import { showTaskTab, showWebPreview } from "./browser-pane";
+import { StitchExport, type StitchRequest } from "./stitch-export";
+import { stitchProject } from "./web-url";
 import {
   delegateChildren,
   delegateTasks,
@@ -57,6 +60,8 @@ import {
 import "./project-run.css";
 
 type Run = {
+  importProgress?: { id: string; status: string } | null;
+  stitchProject?: string;
   project: string;
   root: string;
   mode: string;
@@ -80,6 +85,7 @@ const states: Record<string, string> = {
   done: "已完成",
   error: "执行失败",
   denied: "已拒绝",
+  superseded: "要求已更新，未执行",
   undone: "已撤销",
   interrupted: "已中断",
 };
@@ -351,6 +357,7 @@ function FileOutput({ step, value }: { step: Step; value: unknown }) {
   }
   if (step.tool === "artifacts") {
     const labels: Record<string, string> = {
+      import: "已选择本地 ZIP",
       extract: "解压到新目录",
       index: "生成离线目录页",
       verify: "检查 HTML 页面",
@@ -480,15 +487,50 @@ type ProjectRunProps = {
   children?: ReactNode;
 };
 
-function WebFiles({ mid, steps }: { mid: number; steps: Step[] }) {
+function WebFiles({
+  mid,
+  steps,
+  refresh,
+  stitchProject,
+  importing,
+  setRecovering,
+}: {
+  mid: number;
+  steps: Step[];
+  refresh: () => Promise<void>;
+  stitchProject?: string;
+  importing: boolean;
+  setRecovering: (value: boolean) => void;
+}) {
   const [feedback, setFeedback] = useState("");
-  const [pending, setPending] = useState(false);
+  const [busy, setPending] = useState(false);
+  const pending = busy || importing;
+  const view = useRef<HTMLElement>(null);
   const [all, setAll] = useState(false);
   const files = new Map<string, string>();
   let checked = "";
+  const galleries = new Set<string>();
+  const local = new Set<string>();
+  const browserTask =
+    !!stitchProject ||
+    steps.some(
+      (s) =>
+        (s.tool === "browser" &&
+          s.input.op !== "open_external" &&
+          s.input.op !== "open_chrome") ||
+        (s.tool === "artifacts" && s.input.op === "import"),
+    );
   for (const step of steps) {
     const output = step.output as {
       path?: string;
+      fromStitch?: boolean;
+      fromChrome?: boolean;
+      localImport?: boolean;
+      gallery?: string;
+      bundle?: string;
+      source?: string;
+      loaded?: number;
+      pageCount?: number;
       browser?: { loaded?: number; total?: number };
     } | null;
     if (step.tool === "artifacts" && step.input.op === "verify") {
@@ -497,6 +539,38 @@ function WebFiles({ mid, steps }: { mid: number; steps: Step[] }) {
         checked = "静态页面已加载 " + browser.loaded + " / " + browser.total;
     }
     if (step.state !== "done") continue;
+    if (
+      step.tool === "artifacts" &&
+      step.input.op === "import" &&
+      output?.localImport &&
+      output.source &&
+      output.bundle &&
+      output.gallery
+    ) {
+      checked =
+        (output.fromChrome
+          ? "Chrome · Stitch"
+          : output.fromStitch
+            ? "Stitch"
+            : "本地导入") +
+        " · 静态页面已加载 " +
+        output.loaded +
+        " / " +
+        output.pageCount;
+      files.set(
+        output.source,
+        output.fromChrome
+          ? "Stitch 原始下载"
+          : output.fromStitch
+            ? "Stitch 页面文件"
+            : "导入的原包",
+      );
+      files.set(output.bundle, "网页源码包");
+      files.set(output.gallery, "单文件离线预览");
+      galleries.add(output.gallery);
+      for (const file of [output.source, output.gallery, output.bundle])
+        local.add(file);
+    }
     if (step.tool === "browser" && output?.path)
       files.set(
         output.path,
@@ -506,11 +580,11 @@ function WebFiles({ mid, steps }: { mid: number; steps: Step[] }) {
       step.tool === "artifacts" &&
       output?.path &&
       ["zip", "index"].includes(String(step.input.op))
-    )
-      files.set(
-        output.path,
-        step.input.op === "zip" ? "网页源码包" : "离线目录页",
-      );
+    ) {
+      const gallery = step.input.op === "index";
+      if (gallery) galleries.add(output.path);
+      files.set(output.path, gallery ? "单文件离线预览" : "网页源码包");
+    }
     if (
       step.tool === "write_file" &&
       typeof step.input?.path === "string" &&
@@ -519,18 +593,75 @@ function WebFiles({ mid, steps }: { mid: number; steps: Step[] }) {
       files.set(step.input.path, "HTML 页面");
   }
   if (
+    !browserTask &&
     !files.size &&
     !checked &&
     !steps.some((s) => s.tool === "artifacts" && s.state === "done")
   )
     return null;
+  async function importZip(stitch?: StitchRequest) {
+    if (pending) return;
+    setPending(true);
+    setRecovering(true);
+    setFeedback(
+      stitch?.useChrome
+        ? "正在使用已登录的 Chrome 全选导出。请保留 Stitch 项目标签页。"
+        : stitch
+          ? "正在从 Stitch 读取页面，完成后会在本机验证。"
+          : "选择网站导出的 ZIP 后，将在本机解压、验证并打包。",
+    );
+    try {
+      const result = await api<{
+        gallery: string;
+        pageCount: number;
+        loaded: number;
+      } | null>(
+        stitch?.useChrome
+          ? "exportStitchChrome"
+          : stitch
+            ? "exportStitch"
+            : "importWebZip",
+        { mid, ...stitch },
+      );
+      if (!result) {
+        setFeedback("");
+        return;
+      }
+      await refresh();
+      setFeedback(
+        "已导入 " +
+          result.pageCount +
+          " 页，静态检查已加载 " +
+          result.loaded +
+          " 页。",
+      );
+      if (view.current?.isConnected && !view.current.closest("[inert]")) {
+        showWebPreview({
+          mid,
+          path: result.gallery,
+          gallery: true,
+          local: true,
+        });
+      }
+    } catch (error) {
+      setFeedback(String(error));
+    } finally {
+      setRecovering(false);
+      setPending(false);
+    }
+  }
   async function deliver(path?: string) {
     setFeedback("");
     setPending(true);
     try {
       const saved = await api<boolean | null>(
         path ? "saveWebFile" : "webTaskFolder",
-        { mid, path },
+        {
+          mid,
+          path,
+          gallery: !!path && galleries.has(path),
+          local: path ? local.has(path) : !!local.size,
+        },
       );
       if (saved) setFeedback("文件已保存");
     } catch (error) {
@@ -541,22 +672,65 @@ function WebFiles({ mid, steps }: { mid: number; steps: Step[] }) {
   }
   const rows = Array.from(files).reverse();
   return (
-    <section className="webFiles" aria-label="网页导出成果">
+    <section className="webFiles" aria-label="网页导出成果" ref={view}>
       <header>
         <strong>网页成果</strong>
         <small>{checked}</small>
-        <button disabled={pending} onClick={() => void deliver()}>
-          <FolderOpen />
-          打开目录
-        </button>
+        {files.size > 0 && (
+          <button disabled={pending} onClick={() => void deliver()}>
+            <FolderOpen />
+            打开目录
+          </button>
+        )}
+        {stitchProject && browserTask && (
+          <StitchExport
+            projectId={stitchProject}
+            pending={pending}
+            submit={importZip}
+          />
+        )}
+        {browserTask && (
+          <button
+            disabled={pending}
+            title="在本机解压并验证，不发送给模型"
+            onClick={() => void importZip()}
+          >
+            <FileArchive />
+            导入网站 ZIP
+          </button>
+        )}
       </header>
+      {!files.size && (
+        <p className="webImportNote">
+          还没有导出文件。已有网站导出的 ZIP
+          时，可以在本机生成预览和源码包，无需重新登录。
+        </p>
+      )}
       {rows.slice(0, all ? rows.length : 4).map(([path, label]) => (
         <div key={path}>
           {/\.zip$/i.test(path) ? <FileArchive /> : <FileCode2 />}
           <span title={path}>
-            <bdi>{path.split("/").pop()}</bdi>
+            <bdi>
+              {galleries.has(path) ? "页面总览.html" : path.split("/").pop()}
+            </bdi>
             <small>{label}</small>
           </span>
+          {/\.html?$/i.test(path) && (
+            <button
+              disabled={pending}
+              title="在右侧打开离线预览"
+              onClick={() =>
+                showWebPreview({
+                  mid,
+                  path,
+                  gallery: galleries.has(path),
+                  local: local.has(path),
+                })
+              }
+            >
+              预览
+            </button>
+          )}
           <button
             disabled={pending}
             title={"另存 " + path}
@@ -572,7 +746,7 @@ function WebFiles({ mid, steps }: { mid: number; steps: Step[] }) {
           {all ? "收起" : "查看全部 " + rows.length + " 个文件"}
         </button>
       )}
-      {feedback && <p role="status">{feedback}</p>}
+      {!importing && feedback && <p role="status">{feedback}</p>}
     </section>
   );
 }
@@ -585,6 +759,8 @@ export function ProjectRun({
   children,
 }: ProjectRunProps) {
   const [run, setRun] = useState<Run | null>();
+  const [recovering, setRecovering] = useState(false);
+  const watchImport = recovering || !!run?.importProgress;
   const [view, setView] = useState<RunView>(
     () => recentViews.get(mid) || { expanded: false, details: {} },
   );
@@ -614,7 +790,10 @@ export function ProjectRun({
         const next = await api<Run | ProgressUpdate | null>("agentStatus", {
           mid,
           summaryOnly,
-          knownCall: previous?.progress?.call,
+          knownCall:
+            previous?.steps.at(-1)?.input.op === "import"
+              ? undefined
+              : previous?.progress?.call,
           fromSeq: previous?.active ? previous.steps.at(-1)?.seq : undefined,
         });
         if (!alive) return;
@@ -662,9 +841,9 @@ export function ProjectRun({
     });
     reload.current = refresh.request;
     void refresh.request();
-    // Finished runs are immutable except for undo, which refreshes explicitly.
+    // Observe a finished message only while a recovery export is running.
     // Do not register an event listener and a timer for every old message.
-    if (state !== "running") {
+    if (state !== "running" && !watchImport) {
       return () => {
         alive = false;
         refresh.dispose();
@@ -685,7 +864,7 @@ export function ProjectRun({
         if (alive) setError(String(reason));
       });
     const timer = window.setInterval(() => {
-      if (active && refresh.idle()) void refresh.request();
+      if ((active || watchImport) && refresh.idle()) void refresh.request();
     }, 2000);
     return () => {
       alive = false;
@@ -694,9 +873,14 @@ export function ProjectRun({
       window.clearTimeout(eventTimer);
       window.clearInterval(timer);
     };
-  }, [mid, state, summaryOnly]);
+  }, [mid, state, summaryOnly, watchImport]);
 
-  async function act(step: Step, allow?: boolean) {
+  async function act(
+    step: Step,
+    allow?: boolean,
+    importZip = false,
+    stitch?: StitchRequest,
+  ) {
     if (lock.current) return;
     lock.current = true;
     setPending(step.id);
@@ -716,7 +900,14 @@ export function ProjectRun({
         )
           return;
         await api("agentUndo", { mid, step: step.id });
-      } else await api("agentApprove", { mid, step: step.id, allow });
+      } else
+        await api("agentApprove", {
+          mid,
+          step: step.id,
+          allow,
+          importZip,
+          ...stitch,
+        });
       await reload.current();
     } catch (reason) {
       setError(String(reason));
@@ -815,6 +1006,7 @@ export function ProjectRun({
     const names: Record<string, string> = {
       open: "打开网页",
       open_external: "打开网页",
+      open_chrome: "打开网页",
       login: "手动登录或验证",
       download: "下载文件",
       save_html: "保存静态网页",
@@ -832,7 +1024,7 @@ export function ProjectRun({
     const op = typeof step.input?.op === "string" ? step.input.op : "";
     const known = Object.prototype.hasOwnProperty.call(names, op);
     const name = known ? names[op] : "浏览器操作";
-    const external = op === "open_external";
+    const external = op === "open_external" || op === "open_chrome";
     const opening = external || op === "open";
     const origin =
       typeof step.input?.origin === "string" ? step.input.origin : "";
@@ -882,7 +1074,9 @@ export function ProjectRun({
         ? review.target
         : undefined;
     const openUrl =
-      review?.op === "open" || review?.op === "open_external"
+      review?.op === "open" ||
+      review?.op === "open_external" ||
+      review?.op === "open_chrome"
         ? review.url
         : undefined;
     const ready = Boolean(
@@ -902,11 +1096,16 @@ export function ProjectRun({
     );
     const data = (step.output ?? {}) as Record<string, unknown>;
     const hints: Record<string, string> = {
+      open_chrome:
+        "仅把此地址交给正在运行的 Google Chrome，用现有登录环境打开。普通打开不会向 AI 提供页面内容。",
       open_external:
         "将在电脑的系统默认浏览器中打开此地址，可使用该浏览器已有的登录环境。不会创建 LeysenaAI 内置窗口，AI 无法读取或控制该页面。",
-      open: "将在 LeysenaAI 内置浏览器的新窗口中访问此地址。网页可能发生重定向，读取页面内容需要另行批准。",
+      open:
+        review?.op === "open" && review.reuse
+          ? "将回到右侧已打开的任务标签页，保留当前页面和登录进度。"
+          : "将在右侧浏览器访问此地址。同一会话中已打开的任务页会优先复用。",
       login:
-        "请先在内置浏览器完成登录或验证，回到目标页面后再点继续。确认后会把当前可见页面的快照发送给本轮模型。请勿在聊天中发送密码或验证码。",
+        "请在右侧原标签页完成登录或验证，回到目标页面后再点继续。确认后会把当前可见页面的快照发送给本轮模型。请勿在聊天中发送密码或验证码。",
       download:
         "仅允许此元素触发一次下载，保存到本会话的独立目录。请核对站点和按钮，下载内容可由本轮模型读取。",
       save_html:
@@ -915,7 +1114,7 @@ export function ProjectRun({
         "批准后，当前页面的标题、可见文字和交互元素将发送给本轮模型。请先检查页面是否包含个人信息或其他敏感内容。",
       fill: "网页可能立即接收输入内容。请勿批准填写密码、验证码、密钥或其他敏感信息。",
       click:
-        "点击可能提交表单、发布内容或改变账号状态。请在浏览器窗口核对目标，网页操作不能通过文件撤销恢复。",
+        "点击可能提交表单、发布内容或改变账号状态。请在右侧核对目标，网页操作不能通过文件撤销恢复。",
       close: "仅关闭指定标签页，未保存的网页内容可能丢失。",
       tabs: "将本轮标签页的编号、站点和活动状态发送给模型，不含网页正文和完整网址。",
     };
@@ -929,10 +1128,19 @@ export function ProjectRun({
           <div className="projectBrowserHeading">
             <ShieldCheck aria-hidden="true" />
             <strong>
-              {external ? "系统默认浏览器" : "独立浏览器（LeysenaAI 内置）"} ·{" "}
-              {name}
+              {op === "open_chrome"
+                ? "Google Chrome"
+                : external
+                  ? "系统默认浏览器"
+                  : "内置浏览器"}{" "}
+              · {name}
               {!external && tabId ? " #" + tabId : ""}
             </strong>
+            {waitingForReview && tabId && !opening && (
+              <button type="button" onClick={() => showTaskTab(mid, tabId)}>
+                查看标签页
+              </button>
+            )}
           </div>
           {origin && (
             <div className="projectBrowserField">
@@ -954,6 +1162,12 @@ export function ProjectRun({
             <div className="projectBrowserField">
               <small>
                 网页元素 #{target.id} · <bdi>{target.role}</bdi>
+                {target.region && (
+                  <>
+                    {" "}
+                    · <bdi>{target.region}</bdi>
+                  </>
+                )}
               </small>
               <strong>
                 <bdi>{target.label}</bdi>
@@ -965,6 +1179,37 @@ export function ProjectRun({
               )}
             </div>
           )}
+          {ready &&
+            run?.mode === "web" &&
+            run.stitchProject &&
+            (op === "open" ||
+              op === "login" ||
+              op === "snapshot" ||
+              (op === "open_chrome" &&
+                typeof openUrl === "string" &&
+                stitchProject(openUrl) === run.stitchProject)) && (
+              <StitchExport
+                chromeOnly={op === "open_chrome"}
+                projectId={run.stitchProject}
+                pending={pending !== undefined}
+                submit={(request) => act(step, false, false, request)}
+              />
+            )}
+          {ready &&
+            run?.mode === "web" &&
+            (op === "login" || (op === "open" && run.stitchProject)) && (
+              <div className="webImportNote">
+                已有网站导出的
+                ZIP？选择后会改在本机生成预览和源码包，不发送给模型。
+                <button
+                  type="button"
+                  disabled={pending !== undefined}
+                  onClick={() => void act(step, false, true)}
+                >
+                  改用本地 ZIP
+                </button>
+              </div>
+            )}
           {ready && review?.op === "fill" && (
             <div className="projectBrowserField">
               <small>待填写内容</small>
@@ -1327,7 +1572,32 @@ export function ProjectRun({
         )}
       </section>
       {children}
-      {!active && run?.mode === "web" && <WebFiles mid={mid} steps={steps} />}
+      {run?.importProgress && (
+        <div className="webImportProgress">
+          <span role="status">{run.importProgress.status}</span>
+          <button
+            type="button"
+            onClick={() =>
+              void api("cancelWebImport", {
+                mid,
+                jobId: run.importProgress?.id,
+              }).catch((e) => setError(String(e)))
+            }
+          >
+            停止导出
+          </button>
+        </div>
+      )}
+      {!active && run?.mode === "web" && (
+        <WebFiles
+          mid={mid}
+          steps={steps}
+          stitchProject={run.stitchProject}
+          importing={!!run.importProgress}
+          setRecovering={setRecovering}
+          refresh={() => reload.current()}
+        />
+      )}
       {summary && (
         <ProjectFiles
           summary={summary}

@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="leysena-reader" content="canvas-v2">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; img-src data:; font-src data:; frame-src about:; style-src 'unsafe-inline'; script-src 'sha256-__SCRIPT_HASH__'">
+<title>全景画布</title>
+<style>__VIEWER_STYLE__</style>
+</head>
+<body>
+<section id="overview" data-board="true" data-canvas="2" aria-label="全景画布">
+  <div id="surface" tabindex="0" aria-label="拖动画布，滚轮缩放，单击聚焦，双击打开">
+    <main id="pages"></main>
+    <div id="captions"></div>
+    <p id="empty" hidden>没有对应的页面</p>
+  </div>
+  <div id="gridView" hidden aria-label="卡片浏览" tabindex="0"></div>
+  <header id="projectBar">
+    <button id="menu" class="icon" title="打开目录和搜索（F）" aria-label="页面目录" aria-controls="directory" aria-expanded="false"><i data-icon="menu"></i></button>
+    <div id="heading"><strong id="title">Stitch</strong><small id="summary"></small></div>
+    <button id="grid" class="icon" title="切换画布和卡片（G）" aria-label="卡片浏览" aria-pressed="false"><i data-icon="grid"></i></button>
+    <button id="find" class="icon" title="搜索页面（Ctrl + K）" aria-label="搜索"><i data-icon="search"></i></button>
+    <button id="play" class="action" title="交互预览（Enter）"><i data-icon="play"></i><span>交互预览</span></button>
+  </header>
+  <nav id="flows" class="glass" aria-label="业务流程"></nav>
+  <div id="tools" class="glass">
+    <button id="select" class="icon" title="选择（V）" aria-label="选择" aria-pressed="true"><i data-icon="cursor"></i></button>
+    <button id="pan" class="icon" title="抓手（H）" aria-label="抓手" aria-pressed="false"><i data-icon="hand"></i></button>
+    <b></b>
+    <button id="mapToggle" class="icon" title="导航地图（M）" aria-label="导航地图" aria-pressed="false"><i data-icon="map"></i></button>
+    <button id="help" class="icon" title="快捷键和布局说明（?）" aria-label="使用帮助"><i data-icon="help"></i></button>
+  </div>
+  <div id="hint">单击聚焦<span>·</span>双击打开<span>·</span>拖动平移</div>
+  <div id="boardTools" class="glass">
+    <button id="minus" class="icon" title="缩小（−）" aria-label="缩小"><i data-icon="minus"></i></button>
+    <button id="zoom" title="缩放至实际尺寸（1）">100%</button>
+    <button id="plus" class="icon" title="放大（+）" aria-label="放大"><i data-icon="plus"></i></button>
+    <b></b>
+    <button id="fit" class="icon" aria-label="适应窗口" title="适应窗口（0）"><i data-icon="fit"></i></button>
+  </div>
+  <div id="map" class="glass" hidden><canvas width="360" height="248" aria-label="定位画布"></canvas></div>
+  <div id="shade" hidden></div>
+  <aside id="directory" hidden>
+    <div class="row"><strong>页面目录</strong><span id="count"></span><button class="icon" id="closeMenu" aria-label="关闭目录"><i data-icon="close"></i></button></div>
+    <label class="search"><i data-icon="search"></i><input type="search" id="search" placeholder="查找页面或流程" aria-label="查找页面或流程" autocomplete="off"></label>
+    <div class="tabs" id="filters"><button id="allTypes">全部</button><button id="screens">页面</button><button id="references">参考图</button><button id="guide">设计规范</button></div>
+    <div id="results"></div>
+    <div class="foot" id="layoutLabel"></div>
+  </aside>
+  <div id="tips" class="glass" hidden>
+    <div class="row"><strong>画布操作</strong><button class="icon" aria-label="关闭说明" id="closeHelp"><i data-icon="close"></i></button></div>
+    <dl><dt>平移与缩放</dt><dd>拖动 / 滚轮 / 双指</dd><dt>聚焦页面</dt><dd>单击</dd><dt>打开预览</dt><dd>双击 / Enter</dd><dt>上一页 / 下一页</dt><dd>← / →</dd><dt>适应画布 / 实际尺寸</dt><dd>0 / 1</dd><dt>选择 / 抓手 / 地图</dt><dd>V / H / M</dd><dt>画布 / 卡片</dt><dd>G</dd><dt>搜索 / 返回</dt><dd>Ctrl K / Esc</dd></dl>
+    <p id="about"></p>
+    <button id="licenses" hidden>字体与样式许可</button>
+  </div>
+</section>
+<section id="detail" hidden aria-label="页面预览">
+  <header id="top">
+    <button id="back" title="返回画布（Esc）"><i data-icon="left"></i><span>画布</span></button>
+    <b></b><strong id="name"></strong>
+    <div class="stepper"><button class="icon" id="prev" aria-label="上一页"><i data-icon="left"></i></button><span id="position"></span><button class="icon" id="next" aria-label="下一页"><i data-icon="right"></i></button></div>
+  </header>
+  <nav id="modes" class="tabs" aria-label="预览模式">
+    <button id="live">交互预览</button><button id="image">原图</button><button id="compare">对照</button><button id="html">静态</button><button id="source">源码</button>
+  </nav>
+  <div id="stage"></div>
+  <div id="notes" hidden></div>
+  <footer id="info">
+    <button class="icon" id="previousLink" title="返回上一跳" aria-label="返回上一跳"><i data-icon="undo"></i></button>
+    <span id="status"></span>
+    <button id="routes" hidden>跳转</button>
+    <button id="size">实际大小</button>
+  </footer>
+  <div id="destinations" class="glass" hidden></div>
+</section>
+<div id="notice" role="status" hidden></div>
+<script type="application/json" id="data">__VIEWER_DATA__</script>
+<script>__VIEWER_SCRIPT__</script>
+</body>
+</html>

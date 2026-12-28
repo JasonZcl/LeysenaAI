@@ -1,5 +1,6 @@
-//! Each project run owns its isolated browser windows. Planning never opens a
+//! Each project run owns its isolated browser handles. Planning never opens a
 //! page or runs JavaScript. The executor must obtain approval for every Plan.
+pub(crate) mod dock;
 mod export;
 use crate::{
     store::{self, text, Result},
@@ -9,28 +10,24 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value as V};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{atomic::Ordering, Arc, Mutex},
     time::Duration,
 };
-use tauri::{
-    webview::{NewWindowResponse, PageLoadEvent, PermissionResponse},
-    AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-};
+use tauri::{webview::WebviewBuilder, AppHandle, Manager, Webview};
 use tokio_util::sync::CancellationToken;
 
 const PREFIX: &str = "agent-browser-";
 const TAB_LIMIT: usize = 8;
 const UNKNOWN_TAB: &str = "浏览器标签页不存在或已关闭，请通过 tabs 查看当前标签页";
 const STALE: &str = "网页或目标元素已变化，请重新读取页面后再操作";
-const CLOSED: &str = "浏览器窗口已关闭，请重新打开网页";
+const CLOSED: &str = "任务标签页已关闭，请重新打开网页";
+const STILL_SIGNING_IN: &str = "原标签页仍停留在登录或验证页。请勿重复要求登录或重新打开网站。如果浏览器不受支持，可从本轮网页成果中导入原生 ZIP。";
+const NEEDS_LOGIN: &str = "当前页面等待用户登录或验证。不要切换页面或自动填写，请使用一次 login 等待用户在右侧原标签页完成。";
 const BAD_URL: &str = "只允许普通 HTTPS 网站，或明确指定端口的本机开发预览地址";
-const EXTERNAL_ONLY: &str = "本轮已切换到系统默认浏览器，不能再读取或操作内置页面。";
+const EXTERNAL_ONLY: &str = "本轮已选定外部浏览器，不能改用其他浏览器或访问内置页面。";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Scope {
@@ -93,7 +90,7 @@ pub(crate) fn checked_url(raw: &str) -> Result<Url> {
 pub(crate) fn fields(object: &Map<String, V>) -> Result<&'static [&'static str]> {
     let string = |key: &str| object.get(key).and_then(V::as_str).unwrap_or("");
     match string("op") {
-        "open" | "open_external" => {
+        "open" | "open_external" | "open_chrome" => {
             checked_url(string("url"))?;
             Ok(&["op", "url"])
         }
@@ -150,12 +147,41 @@ struct Stamp {
     revision: u64,
 }
 
+#[derive(PartialEq)]
 pub(crate) enum BrowserProxy {
     System,
     #[cfg(windows)]
     Direct,
     #[cfg(windows)]
     Custom(Url),
+}
+
+// Use a separate WebView2 identifier as well as a temporary directory.
+// A process-wide WebView2 data-directory override must not merge accounts.
+#[cfg(windows)]
+pub(crate) struct PrivateProfile {
+    dir: tempfile::TempDir,
+    id: [u8; 16],
+}
+
+#[cfg(windows)]
+impl PrivateProfile {
+    pub(crate) fn new(prefix: &str) -> Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir()
+            .map_err(|_| "无法创建隔离浏览器目录")?;
+        Ok(Self {
+            dir,
+            id: *uuid::Uuid::new_v4().as_bytes(),
+        })
+    }
+
+    pub(crate) fn apply(&self, builder: WebviewBuilder<tauri::Wry>) -> WebviewBuilder<tauri::Wry> {
+        builder
+            .data_directory(self.dir.path().to_owned())
+            .profile_identifier(self.id)
+    }
 }
 
 // Both interactive and agent webviews must respect the saved connection
@@ -189,102 +215,132 @@ pub(crate) fn browser_proxy(app: &AppHandle) -> Result<BrowserProxy> {
     }
 }
 
+pub(crate) fn with_proxy(
+    builder: WebviewBuilder<tauri::Wry>,
+    proxy: &BrowserProxy,
+) -> WebviewBuilder<tauri::Wry> {
+    match proxy {
+        BrowserProxy::System => builder,
+        #[cfg(windows)]
+        BrowserProxy::Direct => builder
+            .additional_browser_args("--no-proxy-server --disable-features=msWebOOUI,msPdfOOUI"),
+        #[cfg(windows)]
+        BrowserProxy::Custom(url) => builder.proxy_url(url.clone()),
+    }
+}
+
 struct Tab {
-    window: WebviewWindow,
-    scope: Scope,
-    revision: Arc<AtomicU64>,
+    view: Webview,
+    shared: Arc<dock::Shared>,
+    borrowed: bool,
+    requested: Url,
+    landing: Option<Url>,
     snapshot: Option<Snapshot>,
-    downloads: export::Gate,
-    // WebView2 must not reuse the main window's user data directory.
-    #[cfg(windows)]
-    _profile: tempfile::TempDir,
+}
+
+fn same_destination(url: &Url, requested: &Url, landing: Option<&Url>, live: &Url) -> bool {
+    url == live || (url == requested && (landing == Some(live) || login_url(live)))
+}
+
+// Only used to suppress redundant login prompts, never to grant permission.
+fn login_site(url: &Url) -> String {
+    match url.host_str() {
+        Some("stitch.google.com" | "stitch.withgoogle.com") => "https://stitch.google.com".into(),
+        _ => url.origin().ascii_serialization(),
+    }
+}
+
+fn another_login(url: &Url, requested: &Url, live: &Url) -> bool {
+    login_url(live)
+        && (login_site(url) == login_site(requested)
+            || (login_url(url) && url.origin() == live.origin()))
+}
+
+fn design_site(url: &Url) -> bool {
+    url.scheme() == "https"
+        && matches!(
+            url.host_str(),
+            Some(
+                "stitch.google.com"
+                    | "stitch.withgoogle.com"
+                    | "www.figma.com"
+                    | "figma.com"
+                    | "www.canva.com"
+            )
+        )
+}
+
+// Tab captions are untrusted display text, never part of the tool result.
+// WebView2 sometimes reports the complete URL as a temporary page title.
+pub(crate) fn tab_title(title: &str) -> String {
+    let title: String = title
+        .chars()
+        .take(100)
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    if title.contains("://") || title.contains('@') || title.contains('?') && title.contains('=') {
+        return String::new();
+    }
+    title.trim().to_owned()
+}
+
+fn login_url(url: &Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some("accounts.google.com" | "login.microsoftonline.com" | "appleid.apple.com")
+    ) || url.path_segments().is_some_and(|parts| {
+        parts.into_iter().any(|part| {
+            matches!(
+                part.to_ascii_lowercase().as_str(),
+                "signin" | "sign-in" | "login" | "log-in"
+            )
+        })
+    })
 }
 
 impl Tab {
-    fn create(
-        app: &AppHandle,
-        id: u32,
-        url: Url,
-        loaded: Arc<tokio::sync::Notify>,
-    ) -> Result<Self> {
-        let allowed = scope(&url).ok_or(BAD_URL)?;
-        let navigation_scope = allowed.clone();
-        let revision = Arc::new(AtomicU64::new(0));
-        let navigation_revision = revision.clone();
-        let downloads = export::Gate::default();
-        let gate = downloads.clone();
-        let label = format!("{PREFIX}{}", uuid::Uuid::new_v4().simple());
-        let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
-            .title(format!(
-                "LeysenaAI 内置浏览器 · 标签页 {id} · 网页操作需在主窗口确认"
-            ))
-            .inner_size(1150., 810.)
-            .min_inner_size(480., 360.)
-            .incognito(true)
-            .disable_drag_drop_handler()
-            .on_navigation(move |next| {
-                if scope(next).as_ref() != Some(&navigation_scope) {
-                    return false;
-                }
-                navigation_revision.fetch_add(1, Ordering::SeqCst);
-                true
-            })
-            .on_page_load(move |_, page| {
-                if matches!(page.event(), PageLoadEvent::Finished) && scope(page.url()).is_some() {
-                    loaded.notify_one();
-                }
-            })
-            .on_new_window(|_, _| NewWindowResponse::Deny)
-            .on_permission_request(|_, _| PermissionResponse::Deny)
-            .on_download(move |_, event| gate.event(event));
-        #[cfg(windows)]
-        let profile = tempfile::Builder::new()
-            .prefix("leysena-browser-")
-            .tempdir()
-            .map_err(|_| "无法创建隔离浏览器目录")?;
-        #[cfg(windows)]
-        let builder = builder.data_directory(profile.path().to_path_buf());
-        let builder = match browser_proxy(app)? {
-            BrowserProxy::System => builder,
-            #[cfg(windows)]
-            BrowserProxy::Direct => builder.additional_browser_args(
-                "--no-proxy-server --disable-features=msWebOOUI,msPdfOOUI",
-            ),
-            #[cfg(windows)]
-            BrowserProxy::Custom(url) => builder.proxy_url(url),
-        };
-        let window = builder.build().map_err(|_| "无法启动独立浏览器窗口")?;
-        Ok(Self {
-            window,
-            scope: allowed,
-            revision,
+    fn new(view: Webview, shared: Arc<dock::Shared>, requested: Url, borrowed: bool) -> Self {
+        Self {
+            view,
+            shared,
+            borrowed,
+            requested,
+            landing: None,
             snapshot: None,
-            downloads,
-            #[cfg(windows)]
-            _profile: profile,
-        })
+        }
+    }
+
+    fn matches(&self, url: &Url) -> bool {
+        self.live()
+            && self.view.url().is_ok_and(|live| {
+                same_destination(url, &self.requested, self.landing.as_ref(), &live)
+            })
     }
 
     fn live(&self) -> bool {
-        self.window
-            .app_handle()
-            .get_webview_window(self.window.label())
-            .is_some()
+        dock::registered(&self.view)
+            && self
+                .view
+                .app_handle()
+                .get_webview(self.view.label())
+                .is_some()
     }
 
     fn stamp(&self) -> Result<Stamp> {
         if !self.live() {
             return Err(CLOSED.into());
         }
-        let revision = self.revision.load(Ordering::SeqCst);
-        let url = self.window.url().map_err(|_| CLOSED)?;
-        if scope(&url).as_ref() != Some(&self.scope)
-            || revision != self.revision.load(Ordering::SeqCst)
+        let revision = self.shared.revision.load(Ordering::SeqCst);
+        let url = self.view.url().map_err(|_| CLOSED)?;
+        if scope(&url).as_ref() != Some(&self.shared.scope)
+            || revision != self.shared.revision.load(Ordering::SeqCst)
         {
             return Err("网页尚未就绪或正在跳转，请等待页面加载完成".into());
         }
         Ok(Stamp {
-            window: self.window.label().to_owned(),
+            window: self.view.label().to_owned(),
             url,
             revision,
         })
@@ -304,6 +360,10 @@ struct Target {
     // executes. Never return query strings or object URLs to the model.
     #[serde(default, skip_serializing)]
     href: String,
+    #[serde(default, skip_serializing)]
+    frame: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    region: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -318,6 +378,10 @@ struct Page {
     title: String,
     text: String,
     elements: Vec<Target>,
+    #[serde(default)]
+    frames: u32,
+    #[serde(default)]
+    blocked: u32,
     truncated: bool,
     viewport: Viewport,
 }
@@ -355,6 +419,8 @@ impl Snapshot {
                 || element.id > 5000
                 || !safe_label(&element.role, 32)
                 || !safe_label(&element.label, 160)
+                || (!element.region.is_empty() && !safe_label(&element.region, 80))
+                || element.frame.len() > 8192
             {
                 return Err("网页元素信息无效，请重新读取".into());
             }
@@ -381,6 +447,7 @@ impl Snapshot {
             "origin":stamp.url.origin().ascii_serialization(),
             "title":page.title, "text":page.text, "elements":page.elements,
             "truncated":page.truncated, "viewport":page.viewport,
+            "visibleFrames":page.frames, "inaccessibleFrames":page.blocked,
         });
         Ok((
             Self {
@@ -408,9 +475,25 @@ impl Snapshot {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handoff {
+    System,
+    Chrome,
+}
+
+impl Handoff {
+    fn op(self) -> &'static str {
+        match self {
+            Self::System => "open_external",
+            Self::Chrome => "open_chrome",
+        }
+    }
+}
+
 enum Work {
     Open { id: u32, url: Url },
-    OpenExternal { url: Url },
+    Reuse { id: u32, url: Url },
+    OpenExternal { url: Url, target: Handoff },
     Tabs,
     Switch { id: u32, stamp: Stamp },
     Close(u32),
@@ -437,6 +520,8 @@ impl Plan {
 
 #[derive(Default)]
 pub(crate) struct Browser {
+    owner: Option<(dock::Owner, i64)>,
+    login_requests: HashSet<String>,
     export_root: Option<PathBuf>,
     tabs: BTreeMap<u32, Tab>,
     active: Option<u32>,
@@ -446,7 +531,7 @@ pub(crate) struct Browser {
     // This transition follows an approved structured open_external action,
     // including an OS dispatch failure. Failure cannot authorize a fallback.
     // User text, action titles and URL spelling never select the environment.
-    external_only: bool,
+    external_only: Option<Handoff>,
 }
 
 impl Browser {
@@ -454,6 +539,46 @@ impl Browser {
         let mut browser = Self::default();
         browser.export_root = Some(root.to_owned());
         browser
+    }
+
+    pub(crate) fn bind(&mut self, task: &crate::agent::Task<'_>, config: &crate::agent::Config) {
+        self.owner = Some((
+            dock::Owner {
+                chat: task.chat.to_owned(),
+                project: config.project.clone(),
+                root: config.root.clone(),
+                profile: task.profile_id.to_owned(),
+            },
+            task.mid,
+        ));
+    }
+
+    // Release all model-owned handles. A later turn must re-approve its own
+    // open and obtain a fresh snapshot, even if it uses this same view.
+    pub(crate) fn finish(&mut self, app: &AppHandle) {
+        if !self.tabs.is_empty() && self.external_only.is_none() {
+            if let Some((_, mid)) = self.owner.as_ref() {
+                dock::park(app, *mid);
+                self.tabs.clear();
+                self.active = None;
+            }
+        }
+    }
+
+    // Bring back the exact page for a manual sign-in, even if the user has
+    // collapsed the pane or selected a regular tab in the meantime.
+    pub(crate) fn before_review(&mut self, plan: &Plan) -> Result<()> {
+        if let Work::Page { id, request, .. } = &plan.work {
+            if request["op"] == "login" {
+                let tab = self.tabs.get(id).ok_or(CLOSED)?;
+                let site = login_site(&tab.requested);
+                if !self.login_requests.insert(site) {
+                    return Err(STILL_SIGNING_IN.into());
+                }
+                dock::select(&tab.view)?;
+            }
+        }
+        Ok(())
     }
 
     fn next_id(&self) -> Result<u32> {
@@ -488,11 +613,32 @@ impl Browser {
                 work: Work::Tabs,
             });
         }
-        if matches!(op, "open" | "open_external") {
+        if matches!(op, "open" | "open_external" | "open_chrome") {
             let url = checked_url(text(action, "url"))?;
             let mut review = json!({"tool":"browser","op":op,"url":url.as_str(),"origin":url.origin().ascii_serialization()});
-            let work = if op == "open_external" {
-                Work::OpenExternal { url }
+            let work = if op != "open" {
+                Work::OpenExternal {
+                    url,
+                    target: if op == "open_chrome" {
+                        Handoff::Chrome
+                    } else {
+                        Handoff::System
+                    },
+                }
+            } else if let Some((&id, _)) = self.tabs.iter().find(|(_, t)| t.matches(&url)) {
+                review["tabId"] = json!(id);
+                review["reuse"] = json!(true);
+                Work::Reuse { id, url }
+            } else if self.tabs.values().any(|tab| {
+                tab.live()
+                    && tab
+                        .view
+                        .url()
+                        .is_ok_and(|live| another_login(&url, &tab.requested, &live))
+            }) {
+                return Err(
+                    "该网站已有登录页，请切回原任务标签完成登录。不要再次打开首页或登录页。".into(),
+                );
             } else {
                 let id = self.next_id()?;
                 review["tabId"] = json!(id);
@@ -517,6 +663,18 @@ impl Browser {
             });
         }
         let stamp = tab.stamp()?;
+        // Never ask for permission to copy an identity-provider page into
+        // chat. Only an explicit login handoff can wait through that redirect.
+        if matches!(op, "snapshot" | "save_html") && login_url(&stamp.url) {
+            return Err(
+                if self.login_requests.contains(&login_site(&tab.requested)) {
+                    STILL_SIGNING_IN
+                } else {
+                    NEEDS_LOGIN
+                }
+                .into(),
+            );
+        }
         let mut review = json!({"tool":"browser","op":op,"tabId":id,"origin":stamp.url.origin().ascii_serialization()});
         if op == "switch" {
             return Ok(Plan {
@@ -541,6 +699,7 @@ impl Browser {
                 }
                 request["target"] = json!(target);
                 request["href"] = json!(target.href);
+                request["frame"] = json!(target.frame);
                 request["page"] = json!(snapshot.page);
                 review["target"] = json!(target);
                 if op == "fill" {
@@ -571,26 +730,39 @@ impl Browser {
     }
 
     fn check_environment(&self, op: &str) -> Result<()> {
-        if self.external_only && !matches!(op, "open_external" | "close") {
+        if self
+            .external_only
+            .is_some_and(|required| op != "close" && required.op() != op)
+        {
             return Err(EXTERNAL_ONLY.into());
         }
         Ok(())
     }
 
     fn check_plan_environment(&self, plan: &Plan) -> Result<()> {
-        if self.external_only && !matches!(&plan.work, Work::OpenExternal { .. } | Work::Close(_)) {
-            return Err(EXTERNAL_ONLY.into());
+        if let Some(required) = self.external_only {
+            match &plan.work {
+                Work::OpenExternal { target, .. } if *target == required => (),
+                Work::Close(_) => (),
+                _ => return Err(EXTERNAL_ONLY.into()),
+            }
         }
         Ok(())
     }
 
-    fn dispatch_external(&mut self, url: &Url, open: impl FnOnce(&Url) -> Result<V>) -> Result<()> {
-        self.external_only = true;
+    fn dispatch_external(
+        &mut self,
+        url: &Url,
+        target: Handoff,
+        open: impl FnOnce(&Url) -> Result<V>,
+    ) -> Result<()> {
+        self.check_environment(target.op())?;
+        self.external_only = Some(target);
         open(url)?;
         Ok(())
     }
 
-    // The user can also close a window directly. Never silently re-target a
+    // The user can also close a tab directly. Never silently re-target a
     // pending browser operation to a different page after a native close.
     fn remove_closed(&mut self) {
         self.tabs.retain(|_, tab| tab.live());
@@ -630,29 +802,50 @@ impl Browser {
             Work::Tabs => Ok(self.list_tabs()),
             Work::Close(id) => {
                 let tab = self.tabs.get(&id).ok_or(UNKNOWN_TAB)?;
-                tab.window.destroy().map_err(|_| "无法关闭浏览器窗口")?;
+                dock::close(&tab.view)?;
                 self.tabs.remove(&id);
                 if self.active == Some(id) {
                     self.active = self.tabs.keys().next_back().copied();
+                    if let Some(next) = self.active.and_then(|id| self.tabs.get(&id)) {
+                        let _ = dock::select(&next.view);
+                    }
                 }
                 Ok(
                     json!({"ok":true,"browser":"embedded","requested":"close","tabId":id,"activeTabId":self.active}),
                 )
             }
-            Work::OpenExternal { url } => {
+            Work::OpenExternal { url, target } => {
                 // Hand the approved URL to the OS. Never create a WebView or
                 // treat successful dispatch as evidence that the page loaded.
-                self.dispatch_external(&url, crate::browser_pane::external)?;
+                let chrome = target == Handoff::Chrome;
+                if chrome {
+                    self.dispatch_external(&url, target, crate::browser_pane::chrome)?;
+                } else {
+                    self.dispatch_external(&url, target, crate::browser_pane::external)?;
+                }
                 Ok(json!({
                     "ok":true,
-                    "requested":"open_external",
-                    "browser":"system_default",
+                    "requested":target.op(),
+                    "browser":if chrome {"chrome"}else{"system_default"},
                     "origin":url.origin().ascii_serialization(),
                     "needs_snapshot":false,
                     "can_read_page":false,
                     "can_control_page":false,
-                    "message":"已向系统默认浏览器发出打开请求。无法读取或操作该页面，也无法确认加载和登录状态。"
+                    "message":if chrome {"已向当前运行的 Chrome 发出打开请求，未读取网页或验证登录状态。"}else{"已向系统默认浏览器发出打开请求。无法读取或操作该页面，也无法确认加载和登录状态。"}
                 }))
+            }
+            Work::Reuse { id, url } => {
+                let tab = self.tabs.get_mut(&id).ok_or(UNKNOWN_TAB)?;
+                if !tab.matches(&url) {
+                    return Err(STALE.into());
+                }
+                dock::select(&tab.view)?;
+                tab.snapshot = None;
+                self.active = Some(id);
+                Ok(
+                    json!({"ok":true,"browser":"embedded","requested":"open","tabId":id,
+                    "origin":url.origin().ascii_serialization(),"reused":true,"needs_snapshot":true}),
+                )
             }
             Work::Open { id, url } => {
                 if self.next_id()? != id {
@@ -660,21 +853,26 @@ impl Browser {
                 }
                 let origin = url.origin().ascii_serialization();
                 let loaded = Arc::new(tokio::sync::Notify::new());
-                let tab = Tab::create(app, id, url, loaded.clone())?;
+                let (owner, mid) = self.owner.as_ref().ok_or("浏览器未绑定会话")?;
+                let (tab, reused) = dock::open(app, owner, *mid, id, url, loaded.clone())?;
                 self.tabs.insert(id, tab);
                 self.issued = id;
                 self.active = Some(id);
                 // A fast model can request a snapshot while WebKit still shows
                 // the initial blank document. Wait before planning that step,
                 // without reading the page or relaxing its approval stamp.
-                tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => return Err("已停止项目任务".into()),
-                    _ = loaded.notified() => (),
-                    _ = tokio::time::sleep(Duration::from_secs(3)) => (),
+                if !reused {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => return Err("已停止项目任务".into()),
+                        _ = loaded.notified() => (),
+                        _ = tokio::time::sleep(Duration::from_secs(6)) => (),
+                    }
                 }
+                let tab = self.tabs.get_mut(&id).ok_or(UNKNOWN_TAB)?;
+                tab.landing = tab.stamp().ok().map(|s| s.url);
                 Ok(
-                    json!({"ok":true,"browser":"embedded","requested":"open","tabId":id,"origin":origin,"needs_snapshot":true}),
+                    json!({"ok":true,"browser":"embedded","requested":"open","tabId":id,"origin":origin,"reused":reused,"needs_snapshot":true}),
                 )
             }
             Work::Switch { id, stamp } => {
@@ -682,8 +880,7 @@ impl Browser {
                 if tab.stamp()? != stamp {
                     return Err(STALE.into());
                 }
-                let _ = tab.window.unminimize();
-                tab.window.set_focus().map_err(|_| "无法切换浏览器标签页")?;
+                dock::select(&tab.view)?;
                 self.active = Some(id);
                 let needs_snapshot = tab.snapshot.as_ref().is_none_or(|s| s.stamp != stamp);
                 Ok(
@@ -713,20 +910,38 @@ impl Browser {
                     return Err(STALE.into());
                 }
                 let op = text(&request, "op");
+                if matches!(op, "snapshot" | "login" | "save_html") && login_url(&stamp.url) {
+                    return Err(
+                        if self.login_requests.contains(&login_site(&tab.requested)) {
+                            STILL_SIGNING_IN
+                        } else {
+                            NEEDS_LOGIN
+                        }
+                        .into(),
+                    );
+                }
                 let pending = if op == "download" {
                     Some(
-                        tab.downloads
+                        tab.shared
+                            .downloads
                             .arm(stamp.url.clone(), text(&request, "href"))?,
                     )
                 } else {
                     None
                 };
-                let value = evaluate(&tab.window, &request, stop).await?;
+                let value = evaluate_ready(tab, &stamp, &request, stop).await?;
                 if matches!(op, "snapshot" | "login") {
                     if tab.stamp()? != stamp {
                         return Err(STALE.into());
                     }
                     let (snapshot, mut output) = Snapshot::parse(stamp, value)?;
+                    if output["elements"].as_array().is_some_and(Vec::is_empty) {
+                        if output["inaccessibleFrames"].as_u64().unwrap_or_default() > 0 {
+                            output["notice"] = json!("页面内容位于不可访问的嵌入区域。不要重开页面或重复读取。请在此标签页手动核对，已有原生 ZIP 时可直接导入。");
+                        } else if text(&output, "text").trim().is_empty() {
+                            output["notice"] = json!("等待加载后仍未发现可见内容或控件。请勿循环打开项目或首页，不能把空白页当成导出成果。");
+                        }
+                    }
                     tab.snapshot = Some(snapshot);
                     output["tabId"] = json!(id);
                     output["requested"] = json!(op);
@@ -744,7 +959,7 @@ impl Browser {
                                 stop,
                                 || tab.live(),
                                 || {
-                                    let _ = tab.window.destroy();
+                                    let _ = dock::close(&tab.view);
                                 },
                             )
                             .await?
@@ -769,24 +984,62 @@ impl Browser {
 impl Drop for Browser {
     fn drop(&mut self) {
         for tab in self.tabs.values() {
-            if tab.live() {
-                let _ = tab.window.destroy();
+            if tab.borrowed {
+                dock::release(&tab.view);
+            } else if tab.live() {
+                let _ = dock::close(&tab.view);
             }
         }
     }
 }
 
 pub(crate) fn close_all(app: &AppHandle) {
-    for (label, window) in app.webview_windows() {
+    for (label, view) in app.webviews() {
         if label.starts_with(PREFIX) {
-            let _ = window.destroy();
+            let _ = dock::close(&view);
         }
     }
 }
 
+// Wait for a client-rendered editor without burning a new model turn or
+// reissuing a click. Each observation is bound to the originally approved URL.
+async fn evaluate_ready(
+    tab: &Tab,
+    stamp: &Stamp,
+    request: &V,
+    stop: &CancellationToken,
+) -> Result<V> {
+    let read = matches!(text(request, "op"), "snapshot" | "login");
+    let until = tokio::time::Instant::now()
+        + Duration::from_secs(if design_site(&stamp.url) { 5 } else { 2 });
+    loop {
+        let result = evaluate(&tab.view, request, stop).await;
+        let retry = match &result {
+            Ok(value) => {
+                value["pendingFrames"] == true
+                    || (value["elements"].as_array().is_some_and(Vec::is_empty)
+                        && text(value, "text").trim().is_empty())
+            }
+            Err(e) => e == LOADING,
+        };
+        if !read || !retry || tokio::time::Instant::now() >= until {
+            return result;
+        }
+        tokio::select! {
+            _=stop.cancelled()=>return Err("已停止项目任务".into()),
+            _=tokio::time::sleep(Duration::from_millis(240))=>()
+        }
+        if tab.stamp()? != *stamp {
+            return Err(STALE.into());
+        }
+    }
+}
+
+const LOADING: &str = "网页正在加载，请稍后重新读取";
+
 // Only the bundled, fixed script is executable. All dynamic values are JSON
 // data constructed by the host, never raw snippets supplied by the model.
-async fn evaluate(window: &WebviewWindow, request: &V, stop: &CancellationToken) -> Result<V> {
+async fn evaluate(window: &Webview, request: &V, stop: &CancellationToken) -> Result<V> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sender = Mutex::new(Some(tx));
     let script = format!("({})({request})", include_str!("browser-page.js"));
@@ -823,13 +1076,14 @@ async fn evaluate(window: &WebviewWindow, request: &V, stop: &CancellationToken)
     if value["ok"] != true {
         return Err(match text(&value, "error") {
             "page_changed" | "stale_target" => STALE,
-            "page_loading" => "网页正在加载，请稍后重新读取",
+            "page_loading" => LOADING,
             "invalid_input" | "unsupported_input" => "该输入框不支持自动填写，请手动操作",
             "input_too_long" => "输入内容超过网页允许的长度",
             "not_standalone" => {
                 "请先打开独立的设计预览页，编辑器、登录表单或嵌入式画布无法直接另存为 HTML"
             }
-            "login_pending" => "当前页面仍在等待登录，请在独立浏览器中完成登录后继续",
+            "login_pending" if request["op"] == "snapshot" => NEEDS_LOGIN,
+            "login_pending" => STILL_SIGNING_IN,
             "too_large" => "预览页面结构超出静态导出范围，请使用网站的原生下载功能",
             _ => "无法完成网页操作，请核对当前页面",
         }
@@ -923,12 +1177,46 @@ mod tests {
     }
 
     #[test]
+    fn explicit_chrome_handoff_preserves_the_chosen_browser_and_redacts_the_url() {
+        let mut b = Browser::default();
+        let link = "https://example.org/private?token=private#fragment";
+        let plan = b
+            .plan(&json!({"tool":"browser","op":"open_chrome","url":link}))
+            .unwrap();
+        assert_eq!(plan.review["url"], link);
+        assert_eq!(
+            plan.receipt(),
+            json!({"tool":"browser","op":"open_chrome","origin":"https://example.org"})
+        );
+        let old = b
+            .plan(&json!({"tool":"browser","op":"open_external","url":link}))
+            .unwrap();
+        let Work::OpenExternal {
+            url,
+            target: Handoff::Chrome,
+        } = &plan.work
+        else {
+            panic!("wrong browser")
+        };
+        assert!(b
+            .dispatch_external(url, Handoff::Chrome, |_| Err("offline".into()))
+            .is_err());
+        assert!(b.check_plan_environment(&plan).is_ok());
+        assert!(b.check_plan_environment(&old).is_err());
+        assert!(b.check_environment("open").is_err());
+        assert!(b.check_environment("snapshot").is_err());
+        assert!(b.check_environment("open_external").is_err());
+        assert!(b.check_environment("open_chrome").is_ok());
+        assert!(b.tabs.is_empty());
+    }
+
+    #[test]
     fn failed_system_dispatch_cannot_fall_back_to_embedded() {
         let mut browser = Browser::default();
         let url = Url::parse("https://example.org/").unwrap();
         assert_eq!(
             browser
-                .dispatch_external(&url, |_| Err("系统打开失败".into()))
+                .dispatch_external(&url, Handoff::System, |_| Err("系统打开失败".into()))
                 .unwrap_err(),
             "系统打开失败"
         );
@@ -954,8 +1242,9 @@ mod tests {
         let external = browser
             .plan(&json!({"tool":"browser","op":"open_external","url":"https://example.org/"}))
             .unwrap();
-        browser.external_only = true;
+        browser.external_only = Some(Handoff::System);
         for op in [
+            "open_chrome",
             "open",
             "snapshot",
             "tabs",
@@ -1016,7 +1305,9 @@ mod tests {
             plan.receipt(),
             json!({"tool":"browser","op":"open_external","origin":"https://example.org"})
         );
-        assert!(matches!(&plan.work, Work::OpenExternal { url } if url.as_str() == raw));
+        assert!(
+            matches!(&plan.work, Work::OpenExternal { url,target:Handoff::System } if url.as_str() == raw)
+        );
         assert!(browser.tabs.is_empty());
         assert_eq!(browser.active, None);
         assert!(browser
@@ -1030,24 +1321,26 @@ mod tests {
     #[test]
     fn external_open_rejects_unsafe_urls_and_unrelated_arguments() {
         let browser = Browser::default();
-        for url in [
-            "file:///private/example",
-            "javascript:alert(1)",
-            "data:text/html,test",
-            "tauri://localhost",
-            "http://localhost:1420",
-            "https://user:password@example.org/",
-            "https://example.org\n",
-        ] {
-            let request = json!({"tool":"browser","op":"open_external","url":url});
-            assert!(browser.plan(&request).is_err(), "{url}");
-        }
-        for extra in ["tabId", "script", "selector", "command", "text"] {
-            let mut request = json!({
-                "tool":"browser", "op":"open_external", "url":"https://example.org/"
-            });
-            request[extra] = json!(1);
-            assert!(browser.plan(&request).is_err(), "{extra}");
+        for op in ["open_external", "open_chrome"] {
+            for url in [
+                "file:///private/example",
+                "javascript:alert(1)",
+                "data:text/html,test",
+                "tauri://localhost",
+                "http://localhost:1420",
+                "https://user:password@example.org/",
+                "https://example.org\n",
+            ] {
+                let request = json!({"tool":"browser","op":op,"url":url});
+                assert!(browser.plan(&request).is_err(), "{url}");
+            }
+            for extra in ["tabId", "script", "selector", "command", "text"] {
+                let mut request = json!({
+                    "tool":"browser", "op":op, "url":"https://example.org/"
+                });
+                request[extra] = json!(1);
+                assert!(browser.plan(&request).is_err(), "{extra}");
+            }
         }
     }
 
@@ -1140,6 +1433,72 @@ mod tests {
         assert_eq!(snapshot.target(&stamp(), 1, false).unwrap().href, href);
         assert_eq!(output["elements"][0]["download"], true);
         assert!(!output.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn duplicate_open_preserves_landing_and_login_without_retargeting_a_new_page() {
+        let original = checked_url("https://stitch.google.com/projects/1234").unwrap();
+        let redirect = checked_url("https://stitch.google.com/projects/1234?mode=design").unwrap();
+        let sign_in = checked_url("https://accounts.google.com/v3/signin").unwrap();
+        let other = checked_url("https://stitch.google.com/projects/4545").unwrap();
+        assert!(same_destination(
+            &original,
+            &original,
+            Some(&redirect),
+            &redirect
+        ));
+        assert!(same_destination(
+            &original,
+            &original,
+            Some(&redirect),
+            &sign_in
+        ));
+        assert!(!same_destination(
+            &original,
+            &original,
+            Some(&redirect),
+            &other
+        ));
+        assert!(!same_destination(&original, &original, None, &other));
+        assert!(!same_destination(
+            &other,
+            &original,
+            Some(&redirect),
+            &sign_in
+        ));
+        assert!(same_destination(&other, &original, Some(&redirect), &other));
+        assert!(design_site(&original));
+        let home = checked_url("https://stitch.withgoogle.com/").unwrap();
+        assert!(another_login(&home, &original, &sign_in));
+        assert!(!another_login(&home, &original, &redirect));
+        assert!(!another_login(
+            &checked_url("https://example.org/").unwrap(),
+            &original,
+            &sign_in
+        ));
+        assert!(!design_site(
+            &checked_url("https://stitch.google.com.example.org/p").unwrap()
+        ));
+    }
+
+    #[test]
+    fn nested_frame_urls_are_for_host_revalidation_only() {
+        let mut data = fixture();
+        data["elements"][0]["frame"] = json!("/f1:100|https://example.org/export?private=secret");
+        data["elements"][0]["region"] = json!("Export");
+        data["frames"] = json!(1);
+        data["blocked"] = json!(1);
+        let (snapshot, output) = Snapshot::parse(stamp(), data.clone()).unwrap();
+        assert!(snapshot
+            .target(&stamp(), 1, false)
+            .unwrap()
+            .frame
+            .contains("private=secret"));
+        assert_eq!(output["elements"][0]["region"], "Export");
+        assert_eq!(output["visibleFrames"], 1);
+        assert!(!output.to_string().contains("private=secret"));
+        data["elements"][0]["region"] = json!("Export\nInjected");
+        assert!(Snapshot::parse(stamp(), data).is_err());
     }
 
     #[test]

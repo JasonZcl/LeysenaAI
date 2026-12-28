@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; img-src data:; frame-src about:; style-src 'unsafe-inline'; script-src 'sha256-__SCRIPT_HASH__'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>页面总览</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f5fa;--card:#fff;--fg:#202535;--muted:#616b82;--line:#dae0ee;--ink:#5544c6;--soft:#eeeafe}
+@media(prefers-color-scheme:dark){:root{--bg:#171820;--card:#21232e;--fg:#eeeefa;--muted:#aaafc3;--line:#393b48;--ink:#c0b3ff;--soft:#363054}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif}
+[hidden]{display:none!important}
+header{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:14px 18px;background:var(--card);border-bottom:1px solid var(--line)}
+h1{font-size:16px;line-height:1.4;margin:0;font-weight:650}
+small,.sub{font-size:12px;color:var(--muted)}
+button,input{font:inherit;color:inherit;padding:6px 11px;background:var(--card);border:1px solid var(--line);border-radius:8px}
+button{cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+button:not(:disabled):hover,button[aria-pressed=true]{color:var(--ink);background:var(--soft);border-color:var(--ink)}
+button:focus-visible,input:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+#search{margin-left:auto;min-width:126px;width:min(100%,230px);flex:1;max-width:280px}
+#overview{display:flex;flex-direction:column;min-height:100dvh}
+#overview>header{padding:12px 16px;gap:9px 12px}
+#overview>header h1{font-size:15px}
+#views{padding:7px 12px;gap:4px}
+#views button{border-color:transparent;border-radius:17px;padding:5px 10px}
+#views button[aria-pressed=true]{background:var(--soft);color:var(--ink)}
+#views #layout{margin-left:auto;border:1px solid var(--line);border-radius:7px;display:inline-flex;align-items:center;gap:5px}
+#views svg{width:15px;height:15px;fill:currentColor}
+#surface{flex:1;position:relative}
+#pages{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(153px,100%),1fr));padding:16px;gap:14px}
+.card{display:flex;flex-direction:column;padding:7px;text-align:left;gap:5px;min-width:0;border-radius:12px}
+.card div{width:100%;aspect-ratio:4/5;overflow:hidden;display:grid;place-items:center;border-radius:7px;background:var(--bg);font-weight:600;font-size:28px;color:var(--muted);pointer-events:none}
+.card img{width:100%;height:100%;min-width:0;min-height:0;object-fit:cover;object-position:top center}
+.card div:has(img){grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
+.card b,.card small{display:block;text-align:left;padding:0 4px;width:100%;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.card b{margin-top:4px;font-weight:600;font-size:13px}
+.card small{padding-bottom:3px}
+#empty,footer{text-align:center;padding:18px;margin:0;color:var(--muted);font-size:12px}
+#detail{height:100dvh;display:flex;flex-direction:column}
+#top{gap:7px;flex:none}
+#name{flex:1 0 85px;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;min-width:0;font-size:14px}
+nav{display:flex;align-items:center;gap:6px;padding:8px 14px;flex-wrap:wrap;background:var(--card);border-bottom:1px solid var(--line)}
+nav button{font-size:12px}
+#status{margin-left:auto}
+#stage{flex:1;min-height:0;padding:12px;overflow:auto;overscroll-behavior:contain}
+#stage img{display:block;margin:auto;width:min(100%,520px);border-radius:8px;background:white}
+#stage img.wide{width:auto;max-width:none}
+iframe{display:block;width:100%;height:100%;border:0;border-radius:8px;background:white;color-scheme:light}
+pre{margin:0;padding:16px;font:13px/1.65 Consolas,monospace;overflow-wrap:anywhere;white-space:pre-wrap;tab-size:2;background:var(--card);border-radius:8px}
+#detail footer{padding:8px 12px}
+#overview[data-board=true]{height:100dvh}
+#overview[data-board=true] #surface{
+  --grid:color-mix(in srgb,var(--muted) 26%,transparent);
+  overflow:hidden;background-image:radial-gradient(var(--grid) 1px,transparent 1px);
+  background-size:16px 16px;cursor:grab;touch-action:none;user-select:none
+}
+#overview[data-board=true] #surface:active{cursor:grabbing}
+#overview[data-board=true] #pages{position:absolute;left:0;top:0;gap:22px;padding:0;transform-origin:0 0;width:max-content}
+#overview[data-board=true] .card{width:224px;padding:0;overflow:hidden;gap:0;border-radius:8px;box-shadow:0 2px 10px #0002}
+#overview[data-board=true] .card:hover{outline:3px solid var(--ink)}
+#overview[data-board=true] .card div{height:372px;aspect-ratio:auto;border-radius:0}
+#overview[data-board=true] .card img{object-fit:contain;object-position:center}
+#overview[data-board=true] .card b{padding:8px 10px;font-size:15px;margin:0}
+#overview[data-board=true] .card small,#overview[data-board=true] footer{display:none}
+#boardTools{position:absolute;bottom:14px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:4px;background:var(--card);padding:4px;border-radius:12px;border:1px solid var(--line);box-shadow:0 3px 12px #0002;white-space:nowrap;font-size:13px;cursor:auto}
+#boardTools button{min-width:32px;border:0;padding:5px 9px}
+#zoom{text-align:center;min-width:48px;font-variant-numeric:tabular-nums}
+#notes{margin:14px auto;max-width:800px;padding:0 12px}
+#notes h2{font-size:15px;overflow-wrap:anywhere}
+@media(max-width:520px){#overview>header{padding:10px 12px;gap:8px}#overview>header small{font-size:11px}#views{padding:6px 8px}#views button{padding:5px 8px}#search{font-size:12px;max-width:unset}}
+</style>
+</head>
+<body>
+<section id="overview">
+<header><h1>页面总览</h1><small id="count"></small><input id="search" type="search" placeholder="搜索页面或文件名" aria-label="搜索页面" autocomplete="off"></header>
+<nav id="views" aria-label="预览方式">
+<button id="screens">页面</button>
+<button id="references">参考图</button>
+<button id="guide">设计规范</button>
+<button id="layout" aria-label="全景画布" title="切换画布或卡片显示"><svg aria-hidden="true" viewBox="0 0 16 16"><rect x="1" y="1" width="6" height="6" rx="1"/><rect x="9" y="1" width="6" height="6" rx="1"/><rect x="1" y="9" width="6" height="6" rx="1"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg><span id="layoutLabel">画布</span></button>
+</nav>
+<div id="surface">
+<main id="pages"></main>
+<div id="notes" hidden></div>
+<p id="empty" hidden>没有匹配的页面</p>
+<div id="boardTools" hidden>
+<button id="minus" aria-label="缩小画布">−</button>
+<span id="zoom"></span>
+<button id="plus" aria-label="放大画布">＋</button>
+<button id="fit" title="适应窗口 · 可用滚轮缩放，拖动画布">适应窗口</button>
+</div></div>
+<footer>本地离线预览 · 打开页面可查看 HTML 和源码</footer>
+</section>
+<section id="detail" hidden>
+<header id="top"><button id="back">‹ 总览</button><strong id="name"></strong><small id="position"></small><button id="prev" aria-label="上一页">←</button><button id="next" aria-label="下一页">→</button></header>
+<nav><button id="image">原图</button><button id="html">HTML</button><button id="source">源码</button><button id="size">原始大小</button><small id="status"></small></nav>
+<div id="stage"></div>
+<footer>已禁用网页脚本和联网资源。完整代码与资源请查看源码包。</footer>
+</section>
+<script type="application/json" id="data">__VIEWER_DATA__</script>
+<script>__VIEWER_SCRIPT__</script>
+</body>
+</html>

@@ -4,6 +4,50 @@
   gap: 10px;
   margin: 16px 0 12px;
 }
+
+.chromeExport {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 9px;
+  border-bottom: 1px solid var(--line);
+  padding: 2px 0 9px;
+  line-height: 1.5;
+}
+.chromeExport > div {
+  flex: 1 1 175px;
+  min-width: 0;
+  display: grid;
+  gap: 1px;
+}
+.chromeExport strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+.chromeExport span {
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.chromeExport span[role="alert"] {
+  color: var(--danger, #d87047);
+}
+.chromeExport button {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.chromeExport button svg {
+  width: 15px;
+  height: 15px;
+}
+.chromeExport[data-running="true"] strong {
+  color: var(--accent);
+}
 .codeModeChoices button {
   display: flex;
   flex-direction: column;
@@ -173,6 +217,12 @@
 }
 .projectBrowserHeading > strong {
   font-weight: 600;
+}
+.projectBrowserHeading > button {
+  margin-left: auto;
+  flex: none;
+  color: var(--accent);
+  font-size: 12px;
 }
 .projectBrowserField {
   display: grid;
@@ -692,6 +742,64 @@
 }
 .webFiles small {
   color: var(--muted);
+}
+.webImportNote {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.65;
+  margin: 2px 0 8px;
+}
+.webImportProgress {
+  margin-top: 12px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 13px;
+}
+.webImportProgress button {
+  flex: none;
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--danger);
+}
+.webImportNote button {
+  color: var(--accent);
+  margin-left: 5px;
+  padding: 3px 6px;
+  font-size: 12px;
+}
+.stitchExport {
+  display: grid;
+  gap: 7px;
+  flex-basis: 100%;
+  min-width: 0;
+  font-size: 13px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+.stitchExport small {
+  line-height: 1.6;
+  white-space: normal;
+  color: var(--muted);
+}
+.stitchExport > div {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.stitchExport button {
+  margin: 0;
+  font-size: 12px;
+}
+.stitchExport svg {
+  width: 15px;
+  height: 15px;
 }
 
 .projectDelegate [data-live-child],

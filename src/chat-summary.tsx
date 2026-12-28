@@ -304,6 +304,7 @@ function TaskRow({ run, paused }: { run: ProjectTask; paused: boolean }) {
       </div>
       {run.currentStep && (
         <div className="chatSummaryStep" title={run.currentStep}>
+          {run.stepState === "superseded" && "已跳过 · "}
           {run.currentStep}
         </div>
       )}

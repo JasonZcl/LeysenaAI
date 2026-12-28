@@ -107,7 +107,7 @@ export function projectStatus(
     ? undefined
     : idle >= 30_000
       ? progress.receivedChars
-        ? `已连续 ${elapsedTime(idle)} 没有收到新内容。可以继续等待，或停止生成后补充要求。`
+        ? `已连续 ${elapsedTime(idle)} 没有收到新内容。可以继续等待、在输入框补充要求或停止生成。`
         : "模型暂未返回文字。可继续等待，或点击输入框右侧的“停止生成”结束本轮。"
       : progress.repeatedReads
         ? "连续检查得到相同结果，已提醒模型换个方法或总结现有发现。"

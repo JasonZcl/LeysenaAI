@@ -1,4 +1,8 @@
-import { checkInterruptedTask, checkProjectImages, checkWorkspace } from "./smoke-workspace";
+import {
+  checkInterruptedTask,
+  checkProjectImages,
+  checkWorkspace,
+} from "./smoke-workspace";
 import { checkAgentTabs } from "./smoke-agent-tabs";
 import { backgroundFrames } from "./smoke-frames";
 import { api, type Meta, type Msg, type Chat, readFile } from "./core";
@@ -43,11 +47,10 @@ export async function run() {
       if (i === 30) await report("waiting for " + msg);
       await sleep(50);
     }
-    throw Error(
-      msg +
-        " timeout " +
-        document.querySelector("[role=alert], .appFeedbackToast")?.textContent,
-    );
+    const detail = document.querySelector(
+      "[role=alert], .appFeedbackToast",
+    )?.textContent;
+    throw Error(msg + " timeout" + (detail ? " " + detail : ""));
   };
   const button = (txt: string) =>
     [...document.querySelectorAll("button")].find(
@@ -322,6 +325,191 @@ export async function run() {
       !button("使用 API 密钥连接");
     await wait(() => cleanChat() && !!button("模型连接"), "home");
     await report("home");
+    if (previewMode === "web-import" && navigator.platform.startsWith("Win")) {
+      const prompt = document.querySelector<HTMLTextAreaElement>("#prompt")!;
+      const url = "https://stitch.google.com/projects/64321";
+      set(prompt, url + "把这个项目全选导出 HTML");
+      await wait(
+        () => !!document.querySelector(".chromeExport button.primary"),
+        "stitch-no-provider-shortcut",
+      );
+      if (
+        document.querySelector(".chromeExport input") ||
+        document.querySelector(".browserPane")
+      )
+        throw Error("Chrome quick export asked for a key or created a browser");
+      document
+        .querySelector<HTMLButtonElement>(".chromeExport button.primary")!
+        .click();
+      await wait(
+        () =>
+          !!document
+            .querySelector('.chromeExport [role="alert"]')
+            ?.textContent?.includes("不会操作真实 Chrome"),
+        "stitch-automated-test-safety",
+      );
+      if (
+        (await api("quickStitchStatus")) !== null ||
+        document.querySelector(".browserPane") ||
+        !cleanChat()
+      )
+        throw Error(
+          "failed Chrome request retained a job or replaced the chat",
+        );
+      set(prompt, url + " https://stitch.google.com/projects/987");
+      await wait(
+        () => !document.querySelector(".chromeExport"),
+        "stitch-rejects-multiple-projects",
+      );
+      set(prompt, "");
+    }
+    if (previewMode === "stitch-canvas") {
+      const open = document.querySelector<HTMLButtonElement>(
+        'button[title="打开浏览器"]',
+      );
+      if (!open) throw Error("missing open browser");
+      open.click();
+      await wait(
+        () => !!document.querySelector(".browserLocal"),
+        "canvas-new-local-view",
+      );
+      document.querySelector<HTMLButtonElement>(".browserLocal")!.click();
+      const pane = () =>
+        document.querySelector<HTMLElement>(
+          '.browserPane[data-offline="true"]',
+        );
+      await wait(() => {
+        const error = document.querySelector(".browserPane .browserError");
+        if (error) throw Error("canvas: " + error.textContent);
+        return pane()?.getAttribute("aria-busy") === "false";
+      }, "canvas-in-app-loaded");
+      const tabId = Number(pane()!.dataset.tabId);
+      const until = performance.now() + 72000;
+      while (performance.now() < until) {
+        const state = await api<{
+          error?: string;
+          pages: number;
+          photos: number;
+          guides: number;
+          flows: number;
+          links: number;
+          compared: number;
+          checked: number;
+        } | null>("browserPane", { mode: "testCanvas", modal: false, tabId });
+        if (!state) {
+          await sleep(150);
+          continue;
+        }
+        if (
+          state.error ||
+          !state.pages ||
+          state.pages !== state.compared ||
+          !state.checked ||
+          !cleanChat() ||
+          document.querySelectorAll(".browserTab").length !== 1
+        )
+          throw Error("canvas validation failed " + JSON.stringify(state));
+        milestones.push(
+          "canvas-all-pages-checked",
+          "canvas-single-tab",
+          "canvas-unchanged-chat",
+        );
+        await api("testReport", { point: "ok", milestones, result: state });
+        return;
+      }
+      throw Error("canvas validation timeout");
+    }
+    if (previewMode === "stitch-live") {
+      // From an empty workspace, exercise the real composer, including the
+      // click, Chrome hand-off, download, and in-app preview. No archive
+      // input, seeded provider or fake server is available in this mode.
+      const projectId = await api<string>("testLiveStitchProject");
+      if (!/^\d{1,32}$/.test(projectId)) throw Error("invalid live project");
+      const prompt = document.querySelector<HTMLTextAreaElement>("#prompt")!;
+      const url = "https://stitch.google.com/projects/" + projectId;
+      set(prompt, url + "把这个地址的页面给我导出HTML");
+      const shortcut = () =>
+        document.querySelector<HTMLButtonElement>(
+          ".chromeExport button.primary",
+        );
+      await wait(() => !!shortcut(), "stitch-live-composer");
+      if (
+        document.querySelector(".chromeExport input, .browserPane") ||
+        !cleanChat()
+      )
+        throw Error("unexpected browser or credentials prompt");
+      shortcut()!.click();
+      const until = performance.now() + 415000;
+      const card = () => document.querySelector<HTMLElement>(".chromeExport");
+      const folderButton = () =>
+        Array.from(card()?.querySelectorAll("button") ?? []).find(
+          (b) => b.textContent?.trim() === "打开目录",
+        );
+      while (!folderButton() && performance.now() < until) {
+        const issue = card()?.querySelector('[role="alert"]')?.textContent;
+        if (issue) throw Error(issue);
+        if (
+          document.querySelector(
+            '.browserPane[data-offline="false"], .chromeExport input, article',
+          )
+        )
+          throw Error(
+            "unexpected online webview, credentials or chat during export",
+          );
+        await sleep(250);
+      }
+      const folder = folderButton()?.title;
+      const detail =
+        card()?.querySelector('[role="status"]')?.textContent || "";
+      const count = detail.match(/已导出\s*(\d+)\s*页/);
+      const verification = detail.match(/已加载\s*(\d+)\s*\/\s*(\d+)/);
+      if (
+        !folder?.startsWith("LeysenaAI-Stitch-") ||
+        !count ||
+        !verification ||
+        count[1] !== verification[2] ||
+        (await api("quickStitchStatus")) !== null
+      )
+        throw Error("incomplete export receipt");
+      milestones.push("stitch-live-chrome-download");
+      const previewReady = () => {
+        const viewer = document.querySelector(
+          '.browserPane[data-offline="true"][aria-busy="false"]',
+        );
+        const error = viewer?.querySelector(".browserError")?.textContent;
+        if (error) throw Error(error);
+        return (
+          viewer?.querySelector<HTMLInputElement>(
+            'input[aria-label="网页地址"]',
+          )?.value ===
+          (detail.includes("画布")
+            ? "离线预览 / Stitch · 全景画布"
+            : "离线预览 / Stitch · 页面总览")
+        );
+      };
+      await wait(previewReady, "stitch-live-offline-preview");
+      button("预览")!.click();
+      await sleep(400);
+      if (
+        !previewReady() ||
+        document.querySelectorAll(".browserTab").length !== 1 ||
+        document.querySelector("article, .chromeExport input") ||
+        !prompt.value.startsWith(url)
+      )
+        throw Error("preview tab was not reused or draft was sent");
+      milestones.push("stitch-live-single-tab");
+      const result = {
+        pageCount: Number(count[1]),
+        loaded: Number(verification[1]),
+        offline: true,
+        ok: detail.includes("静态检查通过"),
+        mapped: detail.includes("已还原画布布局"),
+        links: Number(detail.match(/已修复\s*(\d+)\s*处跳转/)?.[1] ?? 0),
+        folder,
+      };
+      await api("testReport", { point: "ok", milestones, result });
+      return;
+    }
     if (previewMode === "sidebar-pages") {
       const entries = () =>
         [...document.querySelectorAll<HTMLButtonElement>(".entry .grow")].map(
@@ -366,14 +554,26 @@ export async function run() {
       await report("ok");
       return;
     }
-    if (previewMode === "chat-scroll") {
+    if (previewMode === "provider-routing") {
+      const { checkProviderRouting } = await import("./smoke-providers");
+      await checkProviderRouting({ wait, set, confirmButton });
+      await report("ok");
+      return;
+    }
+    if (previewMode === "chat-scroll" || previewMode === "model-decisions") {
       const profile = await api<string>("saveProfile", {
         name: "Local",
         url: "http://127.0.0.1:42971/v1",
         protocol: "chat",
         model: "offline-test",
       });
-      await checkLongChat(profile);
+      if (previewMode === "model-decisions") {
+        const { checkModelDecisions } = await import("./smoke-decisions");
+        await checkModelDecisions(profile, { wait, button, send, escape });
+        await report("ok");
+      } else {
+        await checkLongChat(profile);
+      }
       return;
     }
     if (previewMode === "read-progress") {
@@ -384,8 +584,19 @@ export async function run() {
     }
     if (previewMode === "followups") {
       const { checkFollowups } = await import("./smoke-followups");
-      await checkFollowups({wait, button, set});
+      await checkFollowups({ wait, button, set });
       await report("ok");
+      return;
+    }
+    if (
+      previewMode === "project-steer" ||
+      previewMode === "project-steer-pane"
+    ) {
+      const { checkSteering } = await import("./smoke-steering");
+      const preview = previewMode === "project-steer-pane";
+      await checkSteering({ wait, button, set, closeSettings, preview });
+      previewReady = preview;
+      await report(preview ? previewMode : "ok");
       return;
     }
     if (previewMode === "chat-retry" || previewMode === "chat-recovery") {
@@ -597,15 +808,27 @@ export async function run() {
       await report("ok");
       return;
     }
+    if (previewMode === "chrome-export") {
+      // Interactive only. The tester supplies the project in the composer and
+      // clicks the real export button. No seeded files or automatic actions.
+      previewReady = true;
+      await report("chrome-export-preview");
+      return;
+    }
     if (previewMode === "external-browser") {
       const { checkExternalBrowser } = await import("./smoke-external-browser");
       await checkExternalBrowser({ wait, button, set });
       await report("ok");
       return;
     }
-    if (previewMode === "web-export") {
+    if (previewMode === "web-export" || previewMode === "web-import") {
       const { checkWebExport } = await import("./smoke-web-export");
-      await checkWebExport({ wait, button, set });
+      await checkWebExport({
+        wait,
+        button,
+        set,
+        local: previewMode === "web-import",
+      });
       await report("ok");
       return;
     }
@@ -1043,8 +1266,9 @@ export async function run() {
     const connectedChat = () =>
       cleanChat() &&
       !!document.querySelector(
-        '.model select option[value]:not([value="manage"])',
-      );
+        '.model select option:checked:not([value="manage"])',
+      ) &&
+      !!document.querySelector('button[aria-label="模型与生成设置"]:enabled');
     await wait(connectedChat, "chatgpt-connected");
     checkComposerTargets();
     milestones.push("composer-connected-targets");
@@ -1410,7 +1634,9 @@ export async function run() {
     )
       throw Error("quick options must retain refresh without a reset arrow");
     const resetSlider = effortField()!;
-    const resetLevels: string[] = JSON.parse(resetSlider.dataset.values || "[]");
+    const resetLevels: string[] = JSON.parse(
+      resetSlider.dataset.values || "[]",
+    );
     const defaultIndex = resetLevels.indexOf("");
     if (defaultIndex < 0) throw Error("slider has no default effort option");
     set(resetSlider, String(defaultIndex));
@@ -1516,12 +1742,26 @@ export async function run() {
     pick("账号模型", "kimi-alt");
     await sleep(100);
     centerButton("保存并使用")!.click();
-    await wait(connectedChat, "acp-connection-saved");
+    // Closing the account dialog and refreshing the active profile can
+    // render separately. Wait for the saved ACP model and its own catalog,
+    // not just an enabled trigger from the previous connection.
+    await wait(
+      () =>
+        connectedChat() &&
+        generationButton().dataset.model === "kimi-alt" &&
+        generationButton().dataset.catalogReady === "true",
+      "acp-connection-saved",
+    );
     const kimi = (await api<Meta>("overview")).profiles.find(
       (p) => p.access === "kimi",
     )!;
     if (kimi.model !== "kimi-alt" || kimi.protocol !== "acp")
       throw Error("ACP selection");
+    if (
+      document.querySelector<HTMLSelectElement>(".model select")?.value !==
+      kimi.id
+    )
+      throw Error("ACP connection not active in composer");
     await openOptions();
     await selectOption("思考强度", "high");
     await selectOption("生成速度", "priority");
@@ -1637,6 +1877,12 @@ export async function run() {
       router.remember
     )
       throw Error("router profile");
+    await wait(
+      () =>
+        document.querySelector<HTMLSelectElement>(".model select")?.value ===
+          router.id && generationButton()?.dataset.model === router.model,
+      "router-profile-active",
+    );
     await openOptions();
     if (!effortField() || speedField())
       throw Error("OpenRouter capability filtering");
@@ -1918,7 +2164,9 @@ export async function run() {
     );
     milestones.push("api-manual-model-isolated");
     const connectionSelect = () =>
-      document.querySelector<HTMLSelectElement>('select[aria-label="选择连接"]')!;
+      document.querySelector<HTMLSelectElement>(
+        'select[aria-label="选择连接"]',
+      )!;
     changeSelect(connectionSelect(), sparseGateway);
     await wait(
       () => generationButton().dataset.model === gatewayModel,
@@ -1941,17 +2189,28 @@ export async function run() {
     await send("验证兼容档位");
     await wait(
       () =>
-        !!document.querySelector(".bot .md")?.textContent?.includes("收到兼容档位 max") &&
+        !!document
+          .querySelector(".bot .md")
+          ?.textContent?.includes("收到兼容档位 max") &&
         !generationButton().disabled,
       "id-only-responses-fast-max",
     );
-    const sparseChat = (await api<Chat[]>("chats")).find((row) => row.profile === sparseGateway);
-    if (sparseChat?.reasoningEffort !== "max" || sparseChat.serviceTier !== "fast" || sparseChat.gatewayOptions !== 1)
+    const sparseChat = (await api<Chat[]>("chats")).find(
+      (row) => row.profile === sparseGateway,
+    );
+    if (
+      sparseChat?.reasoningEffort !== "max" ||
+      sparseChat.serviceTier !== "fast" ||
+      sparseChat.gatewayOptions !== 1
+    )
       throw Error("ID-only gateway selection was not saved");
     document.querySelector<HTMLButtonElement>("button.new")!.click();
     await wait(() => !document.querySelector(".bot .md"), "id-only-closed");
     changeSelect(connectionSelect(), p.id);
-    await wait(() => generationButton().dataset.model === "offline-test", "id-only-returned");
+    await wait(
+      () => generationButton().dataset.model === "offline-test",
+      "id-only-returned",
+    );
     await send("本地验证");
     await wait(
       () =>
@@ -2032,8 +2291,12 @@ export async function run() {
         ),
       ].find((item) => item.title === c.title);
       if (!original) throw Error("running chat missing from sidebar");
-      await wait(() => !!original.querySelector('[data-activity="paused"]') &&
-        !!original.getAttribute("aria-label")?.includes("已暂停"), "sidebar-chat-paused");
+      await wait(
+        () =>
+          !!original.querySelector('[data-activity="paused"]') &&
+          !!original.getAttribute("aria-label")?.includes("已暂停"),
+        "sidebar-chat-paused",
+      );
       original.click();
       await wait(
         () =>
@@ -2099,7 +2362,8 @@ export async function run() {
         () =>
           label === "工作台"
             ? !!document.querySelector(".composeTools")
-            : document.querySelector("main > .top > strong")?.textContent === label,
+            : document.querySelector("main > .top > strong")?.textContent ===
+              label,
         "navigation-" + label,
       );
       if (label === "资料库") {
@@ -2424,7 +2688,10 @@ export async function run() {
     )
       throw Error("empty artifact folder was not persisted");
     button("工作台")!.click();
-    await wait(() => !!document.querySelector(".composeTools"), "leave-library");
+    await wait(
+      () => !!document.querySelector(".composeTools"),
+      "leave-library",
+    );
     button("资料库")!.click();
     await wait(() => !!button("生成成果"), "library-reopen");
     button("生成成果")!.click();
@@ -2613,6 +2880,42 @@ export async function run() {
         await wait(() => !!button("粘贴额度"), "account-provider-scoped");
         if (document.querySelector('[aria-label="余额路径"]'))
           throw Error("membership should not show API balance fields");
+        // The smoke-only account page is about:blank. No external login or
+        // account access, and no second top-level window.
+        const usageDock = async (count: number) => {
+          const native = await api<{ windows: number; usage: number }>(
+            "testNativeBrowserDock",
+          );
+          if (native.windows !== 1)
+            throw Error("Account reader opened a separate window");
+          return native.usage === count;
+        };
+        button("打开官网")!.click();
+        await wait(
+          async () =>
+            !!document.querySelector(".usageDialog .usageViewport") &&
+            !!document.querySelector(".usageDialog .primary:enabled") &&
+            (await usageDock(1)),
+          "usage-docked",
+        );
+        document
+          .querySelector<HTMLButtonElement>(".usageDialog .primary")!
+          .click();
+        await wait(
+          () =>
+            !!document
+              .querySelector(".usageDialog [role=status]")
+              ?.textContent?.includes("请先登录"),
+          "usage-blocks-wrong-url",
+        );
+        document
+          .querySelector<HTMLButtonElement>('.usageDialog [aria-label="关闭"]')!
+          .click();
+        await wait(
+          async () =>
+            !document.querySelector(".usageDialog") && (await usageDock(0)),
+          "usage-site-release",
+        );
         button("粘贴额度")!.click();
         await wait(
           () => !!document.querySelector('[aria-label="官网额度文字"]'),
@@ -2802,9 +3105,11 @@ export async function run() {
     const snapshot = await api<Snapshot>("source", req);
     const { registerReview, prepare } = await import("./tools");
     const bindingQuestion = "把之前的定时任务绑定到这个会话里";
-    const planRequest = await prepare({ ...empty(), body: bindingQuestion }, p, [
+    const planRequest = await prepare(
+      { ...empty(), body: bindingQuestion },
       p,
-    ]);
+      [p],
+    );
     if (
       !planRequest?.payload.autoProject ||
       planRequest.payload.body !== bindingQuestion ||
@@ -2963,8 +3268,12 @@ export async function run() {
     // Re-selecting the active policy should never ask to authorize it again.
     await chooseApproval("fullAccess", "fullAccess");
     for (const body of [
-      bugReport, "帮我解决这些问题", "我觉得可以直接改",
-      "只检查，不要修改", "为什么会报错？", "先看差异",
+      bugReport,
+      "帮我解决这些问题",
+      "我觉得可以直接改",
+      "只检查，不要修改",
+      "为什么会报错？",
+      "先看差异",
     ])
       await prepareProject("fullAccess", body);
     milestones.push("agent-no-inferred-mode-before-model-decision");
@@ -3010,7 +3319,9 @@ export async function run() {
       startingFiles.review ||
       confirmation()
     )
-      throw Error("starting paths authorized an operation before model selection");
+      throw Error(
+        "starting paths authorized an operation before model selection",
+      );
     milestones.push("agent-starting-paths-no-source-or-action");
     const directFiles = await prepare(
       {
@@ -3056,7 +3367,8 @@ export async function run() {
     const fileResult = await finished(fileRun.mid);
     if (
       fileResult.fileMode !== "apply" ||
-      (await api<AgentStatus | null>("agentStatus", { mid: fileRun.mid })) != null
+      (await api<AgentStatus | null>("agentStatus", { mid: fileRun.mid })) !=
+        null
     )
       throw Error("selected file decision did not retain its file-only scope");
     for (let i = 0; i < 40 && (await readOnly()).files[0].text !== "after"; i++)
@@ -3081,7 +3393,9 @@ export async function run() {
     await wait(
       () =>
         connectionSelect()?.value === p.id &&
-        !!document.querySelector(".messages")?.textContent?.includes("核对项目上下文"),
+        !!document
+          .querySelector(".messages")
+          ?.textContent?.includes("核对项目上下文"),
       "packaging-chat-open",
     );
     const stageAuto = async (body: string, name: string) => {
@@ -3115,10 +3429,13 @@ export async function run() {
         reply.body !== discussionAnswer ||
         reply.tool ||
         reply.projectMode ||
-        (await api<AgentStatus | null>("agentStatus", { mid: reply.id })) != null ||
+        (await api<AgentStatus | null>("agentStatus", { mid: reply.id })) !=
+          null ||
         (await readOnly()).files[0].text !== "before"
       )
-        throw Error("project discussion started tools or lost its direct reply");
+        throw Error(
+          "project discussion started tools or lost its direct reply",
+        );
       return !!document
         .querySelector(".messages")
         ?.textContent?.includes(discussionAnswer);
@@ -3148,10 +3465,14 @@ export async function run() {
           throw Error(name + " bypassed the project agent");
         if (reply.state !== "done" || !reply.body.includes(answer))
           throw Error(name + ": " + (reply.notice || reply.body).slice(0, 160));
-        return !!document.querySelector(".messages")?.textContent?.includes(answer);
+        return !!document
+          .querySelector(".messages")
+          ?.textContent?.includes(answer);
       }, name + "-project-reply");
       const reply = (await api<Msg[]>("messages", { id: project.id })).at(-1)!;
-      const { steps } = await api<AgentStatus>("agentStatus", { mid: reply.id });
+      const { steps } = await api<AgentStatus>("agentStatus", {
+        mid: reply.id,
+      });
       if (
         steps.length !== 1 ||
         steps[0].tool !== "run_command" ||
@@ -3169,7 +3490,9 @@ export async function run() {
     });
     await wait(
       async () =>
-        !!(await api<AgentStatus | null>("agentStatus", { mid: unattended.mid })),
+        !!(await api<AgentStatus | null>("agentStatus", {
+          mid: unattended.mid,
+        })),
       "project-auto-selected-agent",
     );
     const unattendedResult = await completeAgent(
@@ -3402,60 +3725,63 @@ export async function run() {
         "close",
       ];
       let reviewed = 0;
-      const browserStatus = await completeAgent(browserRun.mid, async (step) => {
-        const op = operations[reviewed];
-        if (
-          !op ||
-          step.tool !== "browser" ||
-          step.seq !== reviewed + 1 ||
-          !("op" in step.input) ||
-          step.input.op !== op
-        )
-          throw Error("unexpected browser approval at step " + step.seq);
-        const selector = `[data-agent-step="${step.id}"][data-state="waiting"]`;
-        const panel = () =>
-          host.querySelector<HTMLElement>(
-            `${selector} .projectBrowserPanel[data-browser-op="${op}"]`,
+      const browserStatus = await completeAgent(
+        browserRun.mid,
+        async (step) => {
+          const op = operations[reviewed];
+          if (
+            !op ||
+            step.tool !== "browser" ||
+            step.seq !== reviewed + 1 ||
+            !("op" in step.input) ||
+            step.input.op !== op
+          )
+            throw Error("unexpected browser approval at step " + step.seq);
+          const selector = `[data-agent-step="${step.id}"][data-state="waiting"]`;
+          const panel = () =>
+            host.querySelector<HTMLElement>(
+              `${selector} .projectBrowserPanel[data-browser-op="${op}"]`,
+            );
+          const decision = () =>
+            control(
+              `${selector} .projectRunActions button${
+                op === "reload" ? ":not(.primary)" : ".primary"
+              }:enabled`,
+            );
+          await wait(
+            () => !!panel() && !!decision(),
+            `browser-approval-${step.seq}-${op}`,
           );
-        const decision = () =>
-          control(
-            `${selector} .projectRunActions button${
-              op === "reload" ? ":not(.primary)" : ".primary"
-            }:enabled`,
-          );
-        await wait(
-          () => !!panel() && !!decision(),
-          `browser-approval-${step.seq}-${op}`,
-        );
-        const card = panel()!;
-        const detail = card.textContent || "";
-        const displayedValue = card.querySelector("pre")?.textContent;
-        if (
-          !detail.includes("独立浏览器") ||
-          (op !== "close" &&
-            card.querySelector(".projectBrowserField bdi")?.textContent !==
-              browserOrigin) ||
-          (op === "open" && displayedValue !== browserUrl) ||
-          (op === "snapshot" && !detail.includes("发送给本轮模型")) ||
-          (op === "fill" &&
-            (!detail.includes("测试关键词") ||
-              !detail.includes("#1") ||
-              displayedValue !== "Leysena 浏览验证")) ||
-          (op === "click" &&
-            (!detail.includes("验证输入") || !detail.includes("#2"))) ||
-          (op === "scroll" && !detail.includes("向下"))
-        )
-          throw Error("browser review details mismatch: " + op);
-        const choice = decision()!;
-        if (
-          op === "reload"
-            ? choice.textContent?.trim() !== "拒绝"
-            : !choice.textContent?.trim().startsWith("允许本次")
-        )
-          throw Error("browser approval button mismatch: " + op);
-        reviewed++;
-        choice.click();
-      });
+          const card = panel()!;
+          const detail = card.textContent || "";
+          const displayedValue = card.querySelector("pre")?.textContent;
+          if (
+            !detail.includes("内置浏览器") ||
+            (op !== "close" &&
+              card.querySelector(".projectBrowserField bdi")?.textContent !==
+                browserOrigin) ||
+            (op === "open" && displayedValue !== browserUrl) ||
+            (op === "snapshot" && !detail.includes("发送给本轮模型")) ||
+            (op === "fill" &&
+              (!detail.includes("测试关键词") ||
+                !detail.includes("#1") ||
+                displayedValue !== "Leysena 浏览验证")) ||
+            (op === "click" &&
+              (!detail.includes("验证输入") || !detail.includes("#2"))) ||
+            (op === "scroll" && !detail.includes("向下"))
+          )
+            throw Error("browser review details mismatch: " + op);
+          const choice = decision()!;
+          if (
+            op === "reload"
+              ? choice.textContent?.trim() !== "拒绝"
+              : !choice.textContent?.trim().startsWith("允许本次")
+          )
+            throw Error("browser approval button mismatch: " + op);
+          reviewed++;
+          choice.click();
+        },
+      );
       const [browserMessage] = await api<Msg[]>("result", {
         mid: browserRun.mid,
       });
@@ -3472,7 +3798,8 @@ export async function run() {
         browserStatus.steps.some(
           (step, index) =>
             step.tool !== "browser" ||
-            step.state !== (operations[index] === "reload" ? "denied" : "done") ||
+            step.state !==
+              (operations[index] === "reload" ? "denied" : "done") ||
             step.canUndo ||
             step.changes.length !== 0,
         ) ||
@@ -3501,7 +3828,9 @@ export async function run() {
           "text" in receipt ||
           "elements" in receipt
         )
-          throw Error("browser snapshot receipt is missing or contains raw content");
+          throw Error(
+            "browser snapshot receipt is missing or contains raw content",
+          );
       }
       milestones.push("browser-real-webview-approval-and-interaction");
       milestones.push("browser-rejection-and-redacted-history");
@@ -3922,7 +4251,10 @@ export async function run() {
     await api("savePref", { id: "approval", value: "ask" });
     milestones.push("agent-command-denial-enforced");
     const { matchingSources } = await import("./tools");
-    if (matchingSources(["src/lib.rs", "src/main.rs"], "修改 lib.rs").join() !== "src/lib.rs")
+    if (
+      matchingSources(["src/lib.rs", "src/main.rs"], "修改 lib.rs").join() !==
+      "src/lib.rs"
+    )
       throw Error("manual source name matching");
     for (const body of ["帮我做个6页PPT", "将结果保存为 Excel"]) {
       const turn = await prepare({ ...empty(), body }, p, [p]);

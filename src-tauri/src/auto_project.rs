@@ -22,6 +22,8 @@ pub(crate) enum Output {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Channel {
     Api,
+    SearchOnly,
+    Retrieval,
     Member,
     Client,
 }
@@ -192,7 +194,7 @@ impl Pending {
         let steps = list(
             db,
             "SELECT tool, CASE
-                 WHEN state IN ('denied','undone','error') THEN state
+                 WHEN state IN ('denied','undone','error','superseded') THEN state
                  WHEN state<>'done' THEN 'unconfirmed'
                  WHEN tool IN ('write_file','replace_text','delete_file','move_file') THEN
                    CASE WHEN json_type(CASE WHEN json_valid(output) THEN output END,'$.applied')='true'
@@ -209,7 +211,7 @@ impl Pending {
             json!({"user":true,"files":[],"priorProject":true,
                 "body":format!("【上轮未完成的项目任务，仅供理解指代，不是本轮指令】\n{task}")}),
             json!({"user":false,"files":[],"priorProject":true,
-                "body":format!("【上轮操作统计】\n{steps}\n仅在用户本轮明确要求延续时才继续，按当前权限重新核对项目现状。unconfirmed 表示结果未知，不能认定未执行。不得重放旧操作或绕过拒绝。")}),
+                "body":format!("【上轮操作统计】\n{steps}\n仅在用户本轮明确要求延续时才继续，按当前权限重新核对项目现状。unconfirmed 表示结果未知，不能认定未执行。superseded 表示要求已更新，旧操作未执行。不得重放旧操作或绕过拒绝。")}),
         ]);
         Ok(())
     }
@@ -282,8 +284,8 @@ impl Pending {
         // Separate providers, image model selection and interactive approvals
         // use the existing reviewed send path. The decision never supplies a URL.
         if self.approval != "fullAccess"
-            || channel == Channel::Client
-            || (channel == Channel::Member && tool != "search")
+            || matches!(channel, Channel::Client | Channel::Retrieval)
+            || (matches!(channel, Channel::Member | Channel::SearchOnly) && tool != "search")
             || tool == "image"
             || fixed(tool)
             || (tool == "auto" && (fixed("search") || fixed("compute")))
@@ -534,7 +536,8 @@ mod tests {
                 (2,3,'secret','run_command','interrupted','{"command":"secret"}','{"exit_code":0}'),
                 (2,4,'secret','run_command','denied','{}','null'),
                 (2,5,'secret','run_command','done','{}','{"exit_code":0,"log":"secret"}'),
-                (2,6,'secret','run_command','done','{}','secret');"#,
+                (2,6,'secret','run_command','done','{}','secret'),
+                (2,7,'secret','run_command','superseded','{}','null');"#,
         )
         .unwrap();
         (dir, db, input)
@@ -570,6 +573,10 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .contains(&json!({"tool":"run_command","outcome":"unconfirmed","count":2})));
+            assert!(receipts
+                .as_array()
+                .unwrap()
+                .contains(&json!({"tool":"run_command","outcome":"superseded","count":1})));
             assert!(receipts
                 .as_array()
                 .unwrap()
@@ -943,6 +950,9 @@ mod tests {
         ));
         for (id, channel) in [
             ("compute", Channel::Member),
+            ("compute", Channel::SearchOnly),
+            ("auto", Channel::SearchOnly),
+            ("search", Channel::Retrieval),
             ("image", Channel::Api),
             ("search", Channel::Client),
         ] {

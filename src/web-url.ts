@@ -1,5 +1,18 @@
 import type { Parent, RootContent } from "mdast";
 
+// Suggest an explicit local action for a single unambiguous project. This
+// never navigates or sends the draft on its own. Only the numeric ID leaves
+// the composer, so URL parameters cannot be forwarded to Chrome.
+export function stitchProject(body: string): string | undefined {
+  if (!body.toLowerCase().includes("stitch.")) return;
+  const matches = body.matchAll(
+    /(?<![a-z0-9_\/@=.\\])https:\/\/stitch\.(?:google|withgoogle)\.com\/projects\/(\d{1,32})\/?(?![a-z0-9_%@/\\-]|\.[./\\a-z0-9])/gi,
+  );
+  const projects = new Set<string>();
+  for (const match of matches) projects.add(match[1]);
+  if (projects.size === 1) return projects.values().next().value;
+}
+
 export function webUrl(raw: string): string | undefined {
   if (!/^https?:\/\/[^/?#]/i.test(raw) || /[\s\\\x00-\x1f\x7f]/.test(raw))
     return;

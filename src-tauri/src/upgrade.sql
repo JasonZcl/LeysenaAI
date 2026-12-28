@@ -73,8 +73,33 @@ CREATE TABLE IF NOT EXISTS chat_outbox(
 );
 CREATE INDEX IF NOT EXISTS chat_outbox_order ON chat_outbox(chat,after_mid,id);
 CREATE INDEX IF NOT EXISTS chat_outbox_held ON chat_outbox(chat) WHERE reason<>'';
+-- Reordering must not change draft identities or rewrite large attachments.
+-- Drafts from older releases keep their insertion order and are held below.
+CREATE TABLE IF NOT EXISTS outbox_order(
+ item INTEGER PRIMARY KEY REFERENCES chat_outbox(id) ON DELETE CASCADE,
+ position INTEGER NOT NULL,
+ target TEXT NOT NULL CHECK(target IN ('next','either','current')),
+ editing TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS outbox_current ON outbox_order(item) WHERE target='current';
+CREATE VIEW IF NOT EXISTS ordered_outbox AS
+ SELECT q.*,coalesce(o.position,q.id) AS position,coalesce(o.target,'next') AS target,
+        coalesce(o.editing,'') AS editing
+ FROM chat_outbox q LEFT JOIN outbox_order o ON o.item=q.id;
+-- Settle an editor and its queue in the same commit as the previous
+-- response. No stale text can go out while its replacement is being typed.
+CREATE TRIGGER IF NOT EXISTS hold_edited_queue AFTER UPDATE OF state ON messages
+WHEN OLD.state='running' AND NEW.state<>'running' AND EXISTS(
+ SELECT 1 FROM chat_outbox q JOIN outbox_order o ON o.item=q.id
+ WHERE q.chat=NEW.chat AND q.after_mid=NEW.id AND q.reason='' AND o.editing<>''
+)
+BEGIN
+ UPDATE chat_outbox SET reason='本轮结束时仍在编辑待发消息'
+ WHERE chat=NEW.chat AND after_mid=NEW.id AND reason='';
+END;
 -- No network or tool requests are replayed automatically across a restart.
 UPDATE chat_outbox SET reason='应用已重启' WHERE reason='';
+UPDATE outbox_order SET editing='' WHERE editing<>'';
 -- Repair only the old six-level Responses gateway fallback. A provider's own
 -- list must survive upgrades, even when it contains the same six IDs.
 -- Keep malformed legacy values intact. CASE short-circuits JSON parsing even

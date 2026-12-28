@@ -16,6 +16,22 @@ fn executable(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
         .find(|file| file.is_file())
 }
 
+fn node_launch(prefix: &Path, dirs: &[PathBuf], script: PathBuf) -> Option<Launch> {
+    if !script.is_file() {
+        return None;
+    }
+    let local = prefix.join("node.exe");
+    Some(Launch {
+        executable: if local.is_file() {
+            local
+        } else {
+            executable(dirs, "node")?
+        },
+        script: Some(script),
+        package: None,
+    })
+}
+
 fn resolve(program: &str, dirs: &[PathBuf], arch: &str) -> Option<Launch> {
     if let Some(executable) = executable(dirs, program) {
         return Some(Launch {
@@ -25,7 +41,24 @@ fn resolve(program: &str, dirs: &[PathBuf], arch: &str) -> Option<Launch> {
         });
     }
     if program != "codex" {
-        return None;
+        // Published npm entry points only. Never interpret a shim or accept
+        // a script path from a profile. Qwen used cli.js before cli-entry.js.
+        let entries: &[&str] = match program {
+            "qwen" => &[
+                "@qwen-code/qwen-code/cli-entry.js",
+                "@qwen-code/qwen-code/cli.js",
+            ],
+            "kimi" => &["@moonshot-ai/kimi-code/dist/main.mjs"],
+            _ => return None,
+        };
+        return dirs
+            .iter()
+            .filter(|dir| dir.is_absolute())
+            .find_map(|prefix| {
+                entries.iter().find_map(|entry| {
+                    node_launch(prefix, dirs, prefix.join("node_modules").join(entry))
+                })
+            });
     }
     let platform = match arch {
         "x86_64" => Some(("codex-win32-x64", "x86_64-pc-windows-msvc")),
@@ -63,17 +96,8 @@ fn resolve(program: &str, dirs: &[PathBuf], arch: &str) -> Option<Launch> {
         }
         // Keep a forward-compatible fallback for an official launcher whose
         // package layout differs. Arguments remain separate; no shell is used.
-        let script = package.join("bin/codex.js");
-        if script.is_file() {
-            let node =
-                executable(&[prefix.to_owned()], "node").or_else(|| executable(dirs, "node"));
-            if let Some(node) = node {
-                return Some(Launch {
-                    executable: node,
-                    script: Some(script),
-                    package: None,
-                });
-            }
+        if let Some(launch) = node_launch(prefix, dirs, package.join("bin/codex.js")) {
+            return Some(launch);
         }
     }
     None
@@ -104,6 +128,10 @@ pub(super) fn installed(program: &str) -> Command {
     let Some(launch) = resolve(program, &dirs, std::env::consts::ARCH) else {
         return Command::new(format!("{program}.exe"));
     };
+    command_for(launch)
+}
+
+fn command_for(launch: Launch) -> Command {
     let mut command = Command::new(launch.executable);
     if let Some(script) = launch.script {
         command.arg(script);
@@ -152,6 +180,78 @@ mod tests {
         assert!(selected.script.is_none());
         assert!(selected.package.is_none());
         assert!(resolve("codex", &[PathBuf::from(".")], "x86_64").is_none());
+    }
+
+    #[test]
+    fn windows_qwen_and_kimi_resolve_only_known_npm_entries_with_a_runtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = temp.path().join("npm prefix");
+        let runtime = temp.path().join("runtime");
+        let dirs = [prefix.clone(), runtime.clone()];
+        let node = file(&runtime, "node.exe");
+        for name in ["qwen", "kimi"] {
+            file(&prefix, &format!("{name}.cmd"));
+            file(&prefix, &format!("{name}.ps1"));
+            file(&prefix, &format!("node_modules/{name}/cli.js"));
+            assert!(resolve(name, &dirs, "x86_64").is_none());
+        }
+        let legacy = file(&prefix, "node_modules/@qwen-code/qwen-code/cli.js");
+        assert!(resolve("qwen", &dirs[..1], "aarch64").is_none());
+        assert_eq!(
+            resolve("qwen", &dirs, "aarch64").unwrap().script,
+            Some(legacy)
+        );
+        let qwen = file(&prefix, "node_modules/@qwen-code/qwen-code/cli-entry.js");
+        let kimi = file(&prefix, "node_modules/@moonshot-ai/kimi-code/dist/main.mjs");
+        for (program, script) in [("qwen", qwen), ("kimi", kimi)] {
+            let launch = resolve(program, &dirs, "x86_64").unwrap();
+            assert_eq!(launch.executable, node);
+            assert_eq!(launch.script, Some(script));
+            assert!(launch.package.is_none());
+            let native = file(&runtime, &format!("{program}.exe"));
+            assert_eq!(
+                resolve(program, &dirs, "x86_64").unwrap().executable,
+                native
+            );
+        }
+        assert!(resolve("vibe-acp", &dirs, "x86_64").is_none());
+    }
+
+    #[tokio::test]
+    async fn windows_npm_clients_receive_exact_acp_arguments_in_paths_with_spaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = temp.path().join("模拟路径 & spaces");
+        let paths: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect();
+        let runtime = executable(&paths, "node").expect("Node.js is required for CLI fixtures");
+        for (source, entry) in [
+            ("qwen", "node_modules/@qwen-code/qwen-code/cli-entry.js"),
+            ("kimi", "node_modules/@moonshot-ai/kimi-code/dist/main.mjs"),
+        ] {
+            let script = file(&prefix, entry);
+            fs::write(
+                &script,
+                "console.log(JSON.stringify(process.argv.slice(2)))",
+            )
+            .unwrap();
+            let (_, args) = crate::acp::command(source).unwrap();
+            // Keep the script pinned to the fixture even on machines with
+            // a real CLI installed alongside node.exe.
+            let launch = node_launch(&prefix, &paths, script.clone()).unwrap();
+            assert_eq!(launch.executable, runtime);
+            assert_eq!(launch.script, Some(script));
+            let output = command_for(launch)
+                .creation_flags(0x08000000)
+                .current_dir(temp.path())
+                .args(args)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                serde_json::from_slice::<Vec<String>>(&output.stdout).unwrap(),
+                args
+            );
+        }
     }
 
     #[test]
