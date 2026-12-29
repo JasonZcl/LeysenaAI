@@ -1,3 +1,4 @@
+import { uiText, language } from "./language.ts";
 import { api, formats } from "./core";
 import { excelBytes, csvBytes, unwrap } from "./sheets";
 async function pdfBytes(body: string): Promise<Uint8Array> {
@@ -9,8 +10,8 @@ async function pdfBytes(body: string): Promise<Uint8Array> {
       worker.onmessage = (e) =>
         e.data.error ? fail(Error(e.data.error)) : ok(e.data.bytes);
       worker.onerror = (e) =>
-        fail(Error(e.message || "PDF 导出失败，请使用系统打印"));
-      worker.postMessage(body);
+        fail(Error(e.message || uiText("PDF 导出失败，请使用系统打印")));
+      worker.postMessage({ body, locale: language() });
     });
   } finally {
     worker.terminate();
@@ -98,7 +99,7 @@ export function base64(bytes: Uint8Array) {
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result).split(",")[1]);
-    reader.onerror = () => reject(Error("文件编码失败"));
+    reader.onerror = () => reject(Error(uiText("文件编码失败")));
     reader.readAsDataURL(new Blob([Uint8Array.from(bytes)]));
   });
 }
@@ -119,7 +120,7 @@ export async function originals(
       await api("saveOriginal", { mid, body, workflow, encoded });
       refresh();
     } catch (e) {
-      info("办公原件生成失败，已保留正文 · " + String(e));
+      info(uiText("办公原件生成失败，已保留正文 · ") + String(e));
     } finally {
       archiving.delete(mid);
     }

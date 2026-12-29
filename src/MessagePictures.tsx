@@ -1,3 +1,4 @@
+import { uiText } from "./language";
 import React, { useEffect, useState } from "react";
 import { Image as ImageIcon, RefreshCw } from "lucide-react";
 import { api, type Attachment, type Picture } from "./core";
@@ -36,10 +37,15 @@ export const MessagePictures = React.memo(function MessagePictures({
   }, [mid, count, attempt]);
 
   return (
-    <div className="messagePictures" role="group" aria-label="消息图片" aria-busy={!pictures}>
+    <div
+      className="messagePictures"
+      role="group"
+      aria-label={uiText("消息图片")}
+      aria-busy={!pictures}
+    >
       {Array.from({ length: count }, (_, index) => {
         const picture = pictures?.[index];
-        const name = picture?.name || `图片 ${index + 1}`;
+        const name = picture?.name || uiText("图片 {0}", index + 1);
         if (!pictures) {
           return (
             <span className="messageThumb" key={index} aria-hidden="true">
@@ -53,14 +59,14 @@ export const MessagePictures = React.memo(function MessagePictures({
               key={index}
               type="button"
               className="messageThumb retryThumb"
-              title="图片加载失败，点击重试"
-              aria-label={`重新加载${name}`}
+              title={uiText("图片加载失败，点击重试")}
+              aria-label={uiText("重新加载{0}", name)}
               onClick={() => {
                 setPictures(undefined);
                 setAttempt((value) => value + 1);
               }}
             >
-              <RefreshCw /> 重试
+              <RefreshCw /> {uiText("重试")}
             </button>
           );
         }
@@ -70,7 +76,7 @@ export const MessagePictures = React.memo(function MessagePictures({
             type="button"
             className="messageThumb"
             title={name}
-            aria-label={`查看大图：${name}`}
+            aria-label={uiText("查看大图：{0}", name)}
             onClick={() => onPreview({ pictures: [picture], files: [] })}
           >
             <img

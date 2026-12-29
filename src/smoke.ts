@@ -326,6 +326,12 @@ export async function run() {
       !button("使用 API 密钥连接");
     await wait(() => cleanChat() && !!button("模型连接"), "home");
     await report("home");
+    if (previewMode === "pilot") {
+      const { checkPilot } = await import("./smoke-pilot");
+      await checkPilot({ wait, set, changeSelect });
+      await report("ok");
+      return;
+    }
     if (previewMode === "web-import" && navigator.platform.startsWith("Win")) {
       const prompt = document.querySelector<HTMLTextAreaElement>("#prompt")!;
       const url = "https://stitch.google.com/projects/64321";
@@ -981,7 +987,7 @@ export async function run() {
     milestones.push("settings-version-matches-desktop");
     if (
       document.querySelectorAll(".appSettingsNav button[data-settings-section]")
-        .length !== 8
+        .length !== 10
     )
       throw Error("unified settings sections missing");
     if (previewMode === "app-settings") {
@@ -989,6 +995,67 @@ export async function run() {
       previewReady = true;
       return;
     }
+    const settingsButton = (selector: string) =>
+      document.querySelector<HTMLButtonElement>(".appSettings " + selector)!;
+    const fits = (selector: string) =>
+      [...document.querySelectorAll(selector)].every(
+        (element) => element.scrollWidth <= element.clientWidth + 2,
+      );
+    settingsButton('button[data-language="en"]').click();
+    await wait(
+      () =>
+        document.documentElement.lang === "en" &&
+        document.querySelector(".appSettingsHeading h3")?.textContent ===
+          "General" &&
+        !!document.querySelector('[role=dialog][aria-label="Settings"]'),
+      "english-settings",
+    );
+    await settingsPage("privacy");
+    await wait(
+      () => !!button("Review permissions"),
+      "privacy-permissions-english",
+    );
+    if (!fits(".appSettingsNav button, .appSettingsMain, .supportBox"))
+      throw Error("English settings overflow");
+    await settingsPage("support");
+    if (
+      document.querySelector<HTMLSelectElement>(".supportBox select")?.value !==
+      "off"
+    )
+      throw Error("Automatic network updates should start disabled");
+    settingsButton("[data-check-update]").click();
+    await wait(
+      () =>
+        !!document
+          .querySelector(".updateStatus")
+          ?.textContent?.includes("No public release"),
+      "no-public-version-smoke",
+    );
+    settingsButton("[data-diagnostic]").click();
+    await wait(
+      () => !!document.querySelector(".reportPreview"),
+      "redacted-report",
+    );
+    const reportText = document.querySelector(".reportPreview")!.textContent!;
+    const diagnostic = JSON.parse(reportText);
+    if (
+      diagnostic.schema !== "LeysenaAI.support.v1" ||
+      diagnostic.version !== nativeVersion ||
+      /(?:https?:|127\.0\.0\.1|localhost|[a-z]:\\\\|@|password|api[_-]?key)/i.test(
+        reportText,
+      )
+    )
+      throw Error("Unexpected diagnostic data");
+    if (!fits(".appSettingsMain, .supportBox"))
+      throw Error("Support page overflow");
+    await settingsPage("general");
+    settingsButton('button[data-language="zh-CN"]').click();
+    await wait(
+      () =>
+        document.querySelector(".appSettingsHeading h3")?.textContent ===
+        "通用",
+      "settings-language-reverts",
+    );
     for (const appearance of ["dark", "light", "system"]) {
       document
         .querySelector<HTMLButtonElement>(
@@ -1173,7 +1240,44 @@ export async function run() {
     await settingsPage("data");
     if (!button("导入旧版数据") || !button("补齐旧版成果"))
       throw Error("data operations missing");
+    for (const [action, warning] of [
+      ["backup", "未加密"],
+      ["restore", "独立工作区"],
+    ]) {
+      const selector = "[data-" + action + "]";
+      await wait(
+        () => !!settingsButton(selector) && !settingsButton(selector).disabled,
+        action + "-available",
+      );
+      settingsButton(selector).click();
+      await wait(
+        () => !!confirmation()?.textContent?.includes(warning),
+        action + "-disclosure",
+      );
+      confirmButton("cancel").click();
+      await wait(
+        () => !confirmation() && !settingsButton(selector).disabled,
+        action + "-safe-cancel",
+      );
+    }
     await settingsPage("models");
+    settingsButton(".healthDisclosure").click();
+    await wait(
+      () =>
+        document.querySelectorAll(".connectionHealth [data-feature]").length ===
+        22,
+      "feature-coverage",
+    );
+    if (
+      !document.querySelector(
+        '.connectionHealth [data-feature="search"][data-support="member"]',
+      ) ||
+      !document.querySelector(
+        '.connectionHealth [data-feature="voice"][data-support="openai"]',
+      )
+    )
+      throw Error("Incorrect ChatGPT entitlement advice");
+    settingsButton(".healthDisclosure").click();
     if (
       document
         .querySelector(".settings")

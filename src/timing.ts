@@ -1,4 +1,23 @@
 import type { Draft, Job } from "./core.ts";
+import { tr } from "./language.ts";
+const days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+// Parse the optional English clock in the scheduling form, leaving both
+// the original message and any quoted task instructions untouched.
+function englishTime(text: string) {
+  const match =
+    /(?<![:：])\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i.exec(text) ??
+    /\bat\s+(\d{1,2}):(\d{2})\b/i.exec(text);
+  if (!match) return;
+  const [, hour, minute, period] = match;
+  const invalid = period && (Number(hour) < 1 || Number(hour) > 12);
+  const adjusted = invalid
+    ? "24"
+    : period
+      ? String((Number(hour) % 12) + (period.toLowerCase() === "pm" ? 12 : 0))
+      : hour;
+  return [match[0], "", adjusted, ":", minute || "00"];
+}
 function number(raw: string) {
   if (!raw) return 0;
   if (/^\d+$/.test(raw)) return Number(raw);
@@ -22,27 +41,42 @@ export function scheduleDraft(
   const b = d.body.trim();
 
   const interval = b.match(
-    /每\s*(?:隔)?\s*(\d+|[一二三四五六七八九十两]+)\s*(分钟|小时)/,
+    /(?:每\s*(?:隔)?|\bevery\b)\s*(\d+|[一二三四五六七八九十两]+)\s*(分钟|小时|(?:min(?:ute)?s?|h(?:ou)?rs?|h)\b)/i,
   );
   const weekdays = b.match(
-    /每?个?工作日|每?\s*(?:周|星期)一\s*(?:到|至|[-~–—～])\s*(?:周|星期)?五/,
+    /每?个?工作日|每?\s*(?:周|星期)一\s*(?:到|至|[-~–—～])\s*(?:周|星期)?五|\b(?:every\s+)?weekdays?\b/i,
+  );
+  const enDay = b.match(
+    /\b(every|next|this|weekly\s+on)\s+(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b/i,
   );
   const week =
-    !weekdays && b.match(/(每|下|本)?(?:周|星期)([一二三四五六日天])/);
-  const daily = b.match(/每天|每日/);
+    !weekdays &&
+    (b.match(/(每|下|本)?(?:周|星期)([一二三四五六日天])/) ??
+      (enDay && [
+        enDay[0],
+        /^this$/i.test(enDay[1])
+          ? "本"
+          : /^next$/i.test(enDay[1])
+            ? "下"
+            : "每",
+        "一二三四五六日"[days.indexOf(enDay[2].slice(0, 3).toLowerCase())],
+      ]));
+  const daily = b.match(/每天|每日|\b(?:daily|every\s+day)\b/i);
   const date = b.match(/(\d{4})[-年/](\d{1,2})[-月/](\d{1,2})日?/);
-  const relative = b.match(/今天|今晚|今早|明天|明晚|明早|后天/);
+  const relative = b.match(
+    /今天|今晚|今早|明天|明晚|明早|后天|\b(?:the day after tomorrow|today|tomorrow)\b/i,
+  );
   const repeat = interval
     ? "interval"
     : weekdays
       ? "weekdays"
-      : /每\s*(?:周|星期)/.test(b)
+      : /每\s*(?:周|星期)/.test(b) || (week && week[1] === "每")
         ? "weekly"
         : daily
           ? "daily"
           : "once";
   const minutes = interval
-    ? number(interval[1]) * (interval[2] === "小时" ? 60 : 1)
+    ? number(interval[1]) * (/^(?:小时|h)/i.test(interval[2]) ? 60 : 1)
     : 5;
   let prompt = b.replace(
     /^(?:请|帮我|给我|请帮我)?(?:创建|新建|新增|添加|设置|安排)?(?:一个)?(?:定时任务|定时提醒)?[：:,，\s]*/,
@@ -50,9 +84,11 @@ export function scheduleDraft(
   );
   for (const part of [interval, weekdays, week, daily, date, relative])
     if (part) prompt = prompt.replace(part[0], "");
-  const clock = prompt.match(
-    /(凌晨|上午|下午|晚上|早上|中午|傍晚)?\s*(\d+|[零〇一二三四五六七八九十两]+)\s*(点|时|:|：)\s*(半|\d+|[零〇一二三四五六七八九十两]+)?分?/,
-  );
+  const clock =
+    englishTime(prompt) ??
+    prompt.match(
+      /(凌晨|上午|下午|晚上|早上|中午|傍晚)?\s*(\d+|[零〇一二三四五六七八九十两]+)\s*(点|时|:|：)\s*(半|\d+|[零〇一二三四五六七八九十两]+)?分?/,
+    );
   const t = new Date(now);
   let valid = !!clock && (repeat !== "weekly" || !!week);
   if (clock) {
@@ -82,7 +118,11 @@ export function scheduleDraft(
     } else if (relative)
       t.setDate(
         t.getDate() +
-          (relative[0] === "后天" ? 2 : relative[0].startsWith("明") ? 1 : 0),
+          (/后天|after tomorrow/i.test(relative[0])
+            ? 2
+            : /^(?:明|tomorrow)/i.test(relative[0])
+              ? 1
+              : 0),
       );
     t.setHours(hr, min, 0, 0);
     if (t.getHours() !== hr) valid = false;
@@ -104,7 +144,7 @@ export function scheduleDraft(
         /(?:定时任务|任务名称?|名称|命名为|名为|叫做?)\s*(?:为|是|[：:])?\s*[「『“"]([^」』”"\r\n]{1,80})[」』”"]/,
       )?.[1] ||
       prompt.slice(0, 32) ||
-      "定时任务",
+      tr("定时任务", "Scheduled task"),
     at: interval
       ? minutes >= 1 && minutes <= 525600
         ? +now + minutes * 60000

@@ -1,3 +1,4 @@
+import { uiText } from "./language";
 import type { StructuredPatchHunk } from "diff";
 import { codeHighlighter } from "./code-highlight";
 import "./code-highlight.css";
@@ -27,7 +28,7 @@ export function CodeReviewPatch({
       className="projectPatch reviewPatch"
       tabIndex={0}
       role="region"
-      aria-label={path + " 的差异"}
+      aria-label={path + uiText(" 的差异")}
       style={
         { "--gutter-digits": Math.max(2, digits) + "ch" } as React.CSSProperties
       }
@@ -43,7 +44,9 @@ export function CodeReviewPatch({
             <div className="reviewCodeHunk" key={index}>
               {skipped > 0 && (
                 <div className="reviewCodeNote">
-                  <span>⋯ 省略 {skipped} 行</span>
+                  <span>
+                    {uiText("⋯ 省略")} {skipped} {uiText("行")}
+                  </span>
                 </div>
               )}
               {hunk.lines.map((line, i) => {
@@ -51,7 +54,7 @@ export function CodeReviewPatch({
                 if (sign === "\\")
                   return (
                     <div key={i} className="reviewCodeNote">
-                      <span>文件末尾没有换行</span>
+                      <span>{uiText("文件末尾没有换行")}</span>
                     </div>
                   );
                 const source = line.slice(1).replace(/\r$/, "");

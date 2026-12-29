@@ -1,3 +1,6 @@
+import { feedback } from "./native-feedback";
+import { ConnectionHealth } from "./ConnectionHealth";
+import { uiText } from "./language";
 import {
   plannedSearchRestriction,
   toolVendor,
@@ -120,7 +123,7 @@ function MemberConnection({
         }),
       );
     } catch (e) {
-      fail(String(e));
+      fail(feedback(String(e)));
     } finally {
       wait(false);
     }
@@ -140,54 +143,56 @@ function MemberConnection({
       choose(profile.id);
       close();
     } catch (e) {
-      fail(String(e));
+      fail(feedback(String(e)));
     } finally {
       wait(false);
     }
   }
   const missing = status && !status.models.includes(model);
   return (
-    <section className="memberConnection" aria-label="ChatGPT 账号">
+    <section className="memberConnection" aria-label={uiText("ChatGPT 账号")}>
       <div className="memberIntro">
         <div className="memberIcon">
           <UserRound />
         </div>
-        <h3>{profile?.name || "登录 ChatGPT"}</h3>
+        <h3>{profile?.name || uiText("登录 ChatGPT")}</h3>
         <p>
           {profile
-            ? "此连接使用 ChatGPT 额度，无需 API 密钥。"
-            : "在浏览器中完成授权，即可使用 ChatGPT 账号额度。无需填写 API 密钥或模型 ID。"}
+            ? uiText("此连接使用 ChatGPT 额度，无需 API 密钥。")
+            : uiText(
+                "在浏览器中完成授权，即可使用 ChatGPT 账号额度。无需填写 API 密钥或模型 ID。",
+              )}
         </p>
         {!profile && (
           <button className="primary" onClick={signIn}>
             <LogIn />
-            使用 ChatGPT 登录
+            {uiText("使用 ChatGPT 登录")}
           </button>
         )}
       </div>
       {!profile ? (
         <div className="memberDetails">
-          <b>授权后可在聊天区选择模型</b>
+          <b>{uiText("授权后可在聊天区选择模型")}</b>
           <small>
-            登录由本机 Codex CLI 处理，账号独立保存。聊天区可切换账号支持的
-            Codex
-            模型、速度和思考强度。支持文字对话和单独搜索，绘图和实时语音需另配
-            API 服务。
+            {uiText(
+              "登录由本机 Codex CLI 处理，账号独立保存。聊天区可切换账号支持的 Codex 模型、速度和思考强度。支持文字对话和单独搜索，绘图和实时语音需另配 API 服务。",
+            )}
           </small>
         </div>
       ) : (
         <>
           <label>
-            会员模型
+            {uiText("会员模型")}
             {status ? (
               <select
-                aria-label="会员模型"
+                aria-label={uiText("会员模型")}
                 value={model}
                 onChange={(e) => select(e.target.value)}
               >
                 {missing && (
                   <option disabled value={model}>
-                    {model}（不可用）
+                    {model}
+                    {uiText("（不可用）")}
                   </option>
                 )}
                 {status.models.map((m) => (
@@ -200,8 +205,10 @@ function MemberConnection({
           </label>
           {status && (
             <small role="status" className="feedback">
-              {missing ? "账号已登录，请选择可用模型" : "会员连接正常"} ·{" "}
-              {status.email} · {status.models.length} 个可用模型
+              {missing
+                ? uiText("账号已登录，请选择可用模型")
+                : uiText("会员连接正常")}{" "}
+              · {status.email} · {status.models.length} {uiText("个可用模型")}
             </small>
           )}
           {error && (
@@ -209,17 +216,17 @@ function MemberConnection({
               {error}
             </small>
           )}
-          <small>测试只核对账号和可用模型，不发送对话消息。</small>
+          <small>{uiText("测试只核对账号和可用模型，不发送对话消息。")}</small>
           <div className="bar">
             <button
               className="outline"
               disabled={pending}
               onClick={() => void check()}
             >
-              {pending ? "处理中…" : "测试连接"}
+              {pending ? uiText("处理中…") : uiText("测试连接")}
             </button>
             <button disabled={pending} onClick={manage}>
-              余额与会员
+              {uiText("余额与会员")}
             </button>
             <div className="grow" />
             <button
@@ -228,13 +235,15 @@ function MemberConnection({
               onClick={() => void useMember()}
             >
               <Check />
-              {model === profile.model ? "使用此连接" : "保存并使用"}
+              {model === profile.model
+                ? uiText("使用此连接")
+                : uiText("保存并使用")}
             </button>
           </div>
           <div className="bar">
             <button disabled={pending} onClick={signIn}>
               <LogIn />
-              使用 ChatGPT 登录
+              {uiText("使用 ChatGPT 登录")}
             </button>
             <div className="grow" />
             <button
@@ -243,7 +252,7 @@ function MemberConnection({
               onClick={() => remove(profile)}
             >
               <Trash2 />
-              移除连接
+              {uiText("移除连接")}
             </button>
           </div>
         </>
@@ -251,6 +260,7 @@ function MemberConnection({
     </section>
   );
 }
+
 export function Settings({
   meta,
   refresh,
@@ -341,7 +351,9 @@ export function Settings({
       setTestResult({
         scope: testScope,
         state: "error",
-        message: "尚未填写 API 密钥。使用会员额度请切换到「账号登录」。",
+        message: uiText(
+          "尚未填写 API 密钥。使用会员额度请切换到「账号登录」。",
+        ),
       });
       return;
     }
@@ -355,14 +367,14 @@ export function Settings({
     setTestResult({ scope, state: "confirming", message: "" });
     try {
       const accepted = await confirm(
-        "向 " +
-          p.url +
-          " 的 " +
-          p.model +
-          " 发送一条 API 测试消息？可能产生费用。",
+        uiText(
+          "向 {0} 的 {1} 发送一条 API 测试消息？可能产生费用。",
+          p.url,
+          p.model,
+        ),
         {
-          title: local ? "测试本地连接" : "测试 API 连接",
-          confirmLabel: "发送测试",
+          title: local ? uiText("测试本地连接") : uiText("测试 API 连接"),
+          confirmLabel: uiText("发送测试"),
         },
       );
       if (!isCurrent()) return;
@@ -370,13 +382,21 @@ export function Settings({
         setTestResult(undefined);
         return;
       }
-      setTestResult({ scope, state: "loading", message: "正在等待服务返回…" });
+      setTestResult({
+        scope,
+        state: "loading",
+        message: uiText("正在等待服务返回…"),
+      });
       const reply = await api<string>("testModel", { ...p, key, clear });
       if (isCurrent())
         setTestResult({ scope, state: "success", message: reply });
     } catch (error) {
       if (isCurrent())
-        setTestResult({ scope, state: "error", message: String(error) });
+        setTestResult({
+          scope,
+          state: "error",
+          message: feedback(String(error)),
+        });
     } finally {
       if (testSequence.current === request) testActive.current = null;
     }
@@ -412,7 +432,7 @@ export function Settings({
       choose(id);
       refresh();
       close();
-      info("已保存并选用 " + p.model);
+      info(uiText("已保存并选用 ") + p.model);
     } finally {
       wait(false);
     }
@@ -421,11 +441,19 @@ export function Settings({
     if (
       !(await confirm(
         profile.member
-          ? "移除这个 ChatGPT 连接？需要注销独立账号时，请先在余额与会员中退出。"
+          ? uiText(
+              "移除这个 ChatGPT 连接？需要注销独立账号时，请先在余额与会员中退出。",
+            )
           : profile.access
-            ? "移除此连接及其在应用中保存的凭据？服务商端的授权仍需自行撤销。"
-            : "移除该连接和保存的密钥？",
-        { title: "移除模型连接", confirmLabel: "移除连接", tone: "danger" },
+            ? uiText(
+                "移除此连接及其在应用中保存的凭据？服务商端的授权仍需自行撤销。",
+              )
+            : uiText("移除该连接和保存的密钥？"),
+        {
+          title: uiText("移除模型连接"),
+          confirmLabel: uiText("移除连接"),
+          tone: "danger",
+        },
       ))
     )
       return;
@@ -438,7 +466,7 @@ export function Settings({
       <aside>
         <button className="outline full" disabled={busy} onClick={add}>
           <Plus />
-          添加连接
+          {uiText("添加连接")}
         </button>
         {meta.profiles.map((x) => (
           <button
@@ -457,15 +485,15 @@ export function Settings({
         ))}
         <div className="grow" />
         <button className="full" onClick={() => manage(p.id || undefined)}>
-          余额与会员
+          {uiText("余额与会员")}
         </button>
       </aside>
       <div className="modelConfig">
         <div className="providerFields">
           <label>
-            模型服务商
+            {uiText("模型服务商")}
             <select
-              aria-label="模型服务商"
+              aria-label={uiText("模型服务商")}
               disabled={!!p.id || busy}
               value={provider.id}
               onChange={(e) =>
@@ -481,11 +509,11 @@ export function Settings({
           </label>
           {!p.id && methods.length > 0 ? (
             <div>
-              连接方式
+              {uiText("连接方式")}
               <div
                 className="connectionModes"
                 role="group"
-                aria-label="连接方式"
+                aria-label={uiText("连接方式")}
               >
                 <button
                   aria-pressed={!!login}
@@ -493,7 +521,7 @@ export function Settings({
                   onClick={() => changeMethod(login || methods[0])}
                 >
                   <UserRound />
-                  账号登录
+                  {uiText("账号登录")}
                 </button>
                 <button
                   aria-pressed={!login}
@@ -501,34 +529,38 @@ export function Settings({
                   onClick={() => changeMethod()}
                 >
                   <KeyRound />
-                  API 密钥
+                  {uiText("API 密钥")}
                 </button>
               </div>
             </div>
           ) : (
             <div>
-              连接方式
+              {uiText("连接方式")}
               <div className="methodSummary">
                 {login ? <UserRound /> : local ? <Cpu /> : <KeyRound />}
                 {login
-                  ? loginNames[login] + " 账号"
+                  ? loginNames[login] + uiText(" 账号")
                   : local
-                    ? "本地服务 · 密钥可选"
+                    ? uiText("本地服务 · 密钥可选")
                     : provider.id === "custom"
-                      ? "自定义 API"
-                      : "API 密钥"}
+                      ? uiText("自定义 API")
+                      : uiText("API 密钥")}
               </div>
             </div>
           )}
         </div>
         {p.id && (
           <small className="connectionHint">
-            如需更换服务商或连接方式，请点击左侧「添加连接」。
+            {uiText("如需更换服务商或连接方式，请点击左侧「添加连接」。")}
           </small>
         )}
         {!p.id && login && methods.length > 1 && (
-          <div className="accountSources" role="group" aria-label="授权来源">
-            <span>授权来源</span>
+          <div
+            className="accountSources"
+            role="group"
+            aria-label={uiText("授权来源")}
+          >
+            <span>{uiText("授权来源")}</span>
             {methods.map((m) => (
               <button
                 key={m}
@@ -540,6 +572,12 @@ export function Settings({
             ))}
           </div>
         )}
+        <ConnectionHealth
+          key={JSON.stringify([p.id, provider.id, login])}
+          profile={p}
+          login={login}
+          hasKey={!!key.trim() && !clear}
+        />
         {login === "chatgpt" ? (
           <MemberConnection
             key={p.id || "new"}
@@ -562,7 +600,7 @@ export function Settings({
               choose(id);
               refresh();
               close();
-              info("已连接 " + loginNames[login]);
+              info(uiText("已连接 ") + loginNames[login]);
             }}
           />
         ) : (
@@ -574,7 +612,7 @@ export function Settings({
           >
             <div className="two">
               <label>
-                连接名称
+                {uiText("连接名称")}
                 <input
                   required
                   maxLength={120}
@@ -583,7 +621,7 @@ export function Settings({
                 />
               </label>
               <label>
-                协议
+                {uiText("协议")}
                 <select
                   value={p.protocol}
                   disabled={!!p.id}
@@ -600,7 +638,7 @@ export function Settings({
               </label>
             </div>
             <label>
-              API 基础地址
+              {uiText("API 基础地址")}
               <input
                 required
                 disabled={!!p.id}
@@ -625,19 +663,21 @@ export function Settings({
               />
             </label>
             <label>
-              模型 ID
+              {uiText("模型 ID")}
               <input
                 required
                 value={p.model}
-                placeholder="填写服务商提供的模型名称"
+                placeholder={uiText("填写服务商提供的模型名称")}
                 onChange={(e) => set({ ...p, model: e.target.value })}
               />
             </label>
-            <small>连接后，可在聊天区选择模型及其支持的思考强度、速度。</small>
+            <small>
+              {uiText("连接后，可在聊天区选择模型及其支持的思考强度、速度。")}
+            </small>
             {(p.reasoningEffort || p.serviceTier) && (
               <div className="bar">
                 <small>
-                  连接默认设置：
+                  {uiText("连接默认设置：")}
                   {[p.reasoningEffort, p.serviceTier]
                     .filter(Boolean)
                     .join(" · ")}
@@ -648,7 +688,7 @@ export function Settings({
                     set({ ...p, reasoningEffort: "", serviceTier: "" })
                   }
                 >
-                  恢复默认生成设置
+                  {uiText("恢复默认生成设置")}
                 </button>
               </div>
             )}
@@ -666,10 +706,12 @@ export function Settings({
                         set({ ...p, requestStreamUsage: +e.target.checked })
                       }
                     />
-                    请求返回流式用量
+                    {uiText("请求返回流式用量")}
                   </label>
                 )}
-                <small>请按模型支持的选项设置，部分网关不支持额外参数。</small>
+                <small>
+                  {uiText("请按模型支持的选项设置，部分网关不支持额外参数。")}
+                </small>
               </>
             )}
             <Catalog
@@ -679,7 +721,7 @@ export function Settings({
               onSelect={(model) => set({ ...p, model })}
             />
             <label>
-              API 密钥
+              {uiText("API 密钥")}
               <input
                 type="password"
                 autoComplete="off"
@@ -687,10 +729,10 @@ export function Settings({
                 disabled={clear}
                 placeholder={
                   p.id
-                    ? "留空沿用原密钥"
+                    ? uiText("留空沿用原密钥")
                     : local || provider.id === "custom"
-                      ? "无需认证时可留空"
-                      : "填写服务商提供的 API 密钥"
+                      ? uiText("无需认证时可留空")
+                      : uiText("填写服务商提供的 API 密钥")
                 }
                 onChange={(e) => secret(e.target.value)}
               />
@@ -705,7 +747,7 @@ export function Settings({
                     set({ ...p, remember: Number(e.target.checked) })
                   }
                 />
-                在系统凭据库记住密钥
+                {uiText("在系统凭据库记住密钥")}
               </label>
               {p.id && (
                 <label className="check">
@@ -714,7 +756,7 @@ export function Settings({
                     checked={clear}
                     onChange={(e) => erase(e.target.checked)}
                   />
-                  清除密钥
+                  {uiText("清除密钥")}
                 </label>
               )}
             </div>
@@ -726,19 +768,20 @@ export function Settings({
                   checked={!!p.envKey}
                   onChange={(e) => set({ ...p, envKey: +e.target.checked })}
                 />
-                无密钥时读取官方服务的环境变量
+                {uiText("无密钥时读取官方服务的环境变量")}
               </label>
             )}
             <button
               type="button"
+              data-test-connection
               disabled={busy || testing || !p.model}
               onClick={() => void testConnection()}
             >
               {shownTest?.state === "loading"
-                ? "正在测试…"
+                ? uiText("正在测试…")
                 : local
-                  ? "测试本地连接"
-                  : "测试 API 连接"}
+                  ? uiText("测试本地连接")
+                  : uiText("测试 API 连接")}
             </button>
             {shownTest && shownTest.state !== "confirming" && (
               <div
@@ -751,19 +794,19 @@ export function Settings({
               >
                 <strong>
                   {shownTest.state === "loading"
-                    ? "正在测试连接"
+                    ? uiText("正在测试连接")
                     : shownTest.state === "success"
-                      ? "连接成功 · 测试回复"
-                      : "连接测试未完成"}
+                      ? uiText("连接成功 · 测试回复")
+                      : uiText("连接测试未完成")}
                 </strong>
                 <p>{shownTest.message}</p>
               </div>
             )}
             <small>
               {p.id
-                ? "更换地址或协议请另建连接。"
-                : "仅将对话和本轮附件发送到选定的模型地址。"}{" "}
-              未勾选时，密钥仅本次运行有效。
+                ? uiText("更换地址或协议请另建连接。")
+                : uiText("仅将对话和本轮附件发送到选定的模型地址。")}{" "}
+              {uiText("未勾选时，密钥仅本次运行有效。")}
             </small>
             <div className="bar">
               {p.id && (
@@ -773,7 +816,7 @@ export function Settings({
                   onClick={() => void remove(p)}
                 >
                   <Trash2 />
-                  移除连接
+                  {uiText("移除连接")}
                 </button>
               )}
               <div className="grow" />
@@ -783,7 +826,7 @@ export function Settings({
                 type="submit"
               >
                 <Check />
-                保存并使用
+                {uiText("保存并使用")}
               </button>
             </div>
           </form>
@@ -794,7 +837,7 @@ export function Settings({
   return embedded ? (
     content
   ) : (
-    <Modal title="模型中心" close={close} wide>
+    <Modal title={uiText("模型中心")} close={close} wide>
       {content}
     </Modal>
   );
@@ -808,7 +851,8 @@ export function FolderEdit({
   return (
     <Modal
       title={
-        (f.id ? "编辑" : "新建") + (f.kind === "project" ? "项目" : "分组")
+        (f.id ? uiText("编辑") : uiText("新建")) +
+        (f.kind === "project" ? uiText("项目") : uiText("分组"))
       }
       close={close}
     >
@@ -821,7 +865,7 @@ export function FolderEdit({
         }}
       >
         <label>
-          名称
+          {uiText("名称")}
           <input
             autoFocus
             required
@@ -832,13 +876,13 @@ export function FolderEdit({
         </label>
         {f.kind === "project" && (
           <label>
-            项目指令
+            {uiText("项目指令")}
             <textarea
               rows={5}
               value={f.instructions}
               maxLength={4000}
               onChange={(e) => set({ ...f, instructions: e.target.value })}
-              placeholder="将随项目内每次请求一起发送"
+              placeholder={uiText("将随项目内每次请求一起发送")}
             />
           </label>
         )}
@@ -851,19 +895,19 @@ export function FolderEdit({
               type="button"
               className="danger"
               onClick={async () => {
-                if (await confirm("解除归类并保留全部会话？")) {
+                if (await confirm(uiText("解除归类并保留全部会话？"))) {
                   await api("ungroup", f);
                   refresh();
                   close();
                 }
               }}
             >
-              解散并保留会话
+              {uiText("解散并保留会话")}
             </button>
           )}
           <div className="grow" />
           <button type="submit" className="primary">
-            保存
+            {uiText("保存")}
           </button>
         </div>
       </form>
@@ -883,7 +927,7 @@ export function ChatEdit({
     [folder, move] = useState(chat.folder || ""),
     [secondary, group] = useState(chat.secondary || "");
   return (
-    <Modal title="管理会话" close={close}>
+    <Modal title={uiText("管理会话")} close={close}>
       <form
         onSubmit={async (e) => {
           e.preventDefault();
@@ -911,7 +955,7 @@ export function ChatEdit({
         }}
       >
         <label>
-          会话标题
+          {uiText("会话标题")}
           <input
             autoFocus
             required
@@ -922,7 +966,7 @@ export function ChatEdit({
         </label>
         {chat.profile && (
           <label>
-            此会话使用的模型 ID
+            {uiText("此会话使用的模型 ID")}
             <input
               value={fixed}
               placeholder={
@@ -933,9 +977,9 @@ export function ChatEdit({
           </label>
         )}
         <label>
-          所属项目或分组
+          {uiText("所属项目或分组")}
           <select value={folder} onChange={(e) => move(e.target.value)}>
-            <option value="">未分组</option>
+            <option value="">{uiText("未分组")}</option>
             {meta.folders.map((f) => (
               <option value={f.id} key={f.id}>
                 {f.name}
@@ -945,9 +989,9 @@ export function ChatEdit({
         </label>
         {meta.folders.find((f) => f.id === folder)?.kind === "project" && (
           <label>
-            同时加入分组
+            {uiText("同时加入分组")}
             <select value={secondary} onChange={(e) => group(e.target.value)}>
-              <option value="">不加入分组</option>
+              <option value="">{uiText("不加入分组")}</option>
               {meta.folders
                 .filter((f) => f.kind === "group")
                 .map((f) => (
@@ -964,9 +1008,9 @@ export function ChatEdit({
             className="danger"
             onClick={async () => {
               if (
-                await confirm("永久删除新版中的这段会话和关联成果？", {
-                  title: "删除会话",
-                  confirmLabel: "永久删除",
+                await confirm(uiText("永久删除新版中的这段会话和关联成果？"), {
+                  title: uiText("删除会话"),
+                  confirmLabel: uiText("永久删除"),
                   tone: "danger",
                 })
               ) {
@@ -977,7 +1021,7 @@ export function ChatEdit({
               }
             }}
           >
-            删除会话
+            {uiText("删除会话")}
           </button>
           <button
             type="button"
@@ -987,10 +1031,10 @@ export function ChatEdit({
               close();
             }}
           >
-            {chat.pinned ? "取消置顶" : "置顶会话"}
+            {chat.pinned ? uiText("取消置顶") : uiText("置顶会话")}
           </button>
           <div className="grow" />
-          <button className="primary">保存</button>
+          <button className="primary">{uiText("保存")}</button>
         </div>
       </form>
     </Modal>
@@ -1022,7 +1066,7 @@ export function Library({
       id: d.id,
     });
     if (!item) {
-      info("这份资料已不存在，请刷新后重试");
+      info(uiText("这份资料已不存在，请刷新后重试"));
       refresh();
       return;
     }
@@ -1030,7 +1074,11 @@ export function Library({
   }
   return (
     <div className="page libraryPage">
-      <div className="tabs libraryTabs" role="group" aria-label="资料分类">
+      <div
+        className="tabs libraryTabs"
+        role="group"
+        aria-label={uiText("资料分类")}
+      >
         {librarySections.map(([key, label]) => (
           <button
             key={key}
@@ -1039,7 +1087,7 @@ export function Library({
             aria-pressed={section === key}
             onClick={() => setSection(key)}
           >
-            {label}
+            {uiText(label)}
           </button>
         ))}
       </div>
@@ -1047,13 +1095,13 @@ export function Library({
         <Search />
         <input
           type="search"
-          aria-label="搜索资料和成果"
+          aria-label={uiText("搜索资料和成果")}
           placeholder={
             section === "all"
-              ? "搜索资料、成果、正文或会话"
+              ? uiText("搜索资料、成果、正文或会话")
               : section === "documents"
-                ? "搜索资料名称或正文"
-                : "搜索成果、正文、会话或模型"
+                ? uiText("搜索资料名称或正文")
+                : uiText("搜索成果、正文、会话或模型")
           }
           value={q}
           onChange={(e) => search(e.target.value)}
@@ -1061,7 +1109,7 @@ export function Library({
         <div className="grow" />
         <label className="primary button">
           <Plus />
-          {busy ? "正在提取…" : "导入资料"}
+          {busy ? uiText("正在提取…") : uiText("导入资料")}
           <input
             hidden
             type="file"
@@ -1074,7 +1122,7 @@ export function Library({
               wait(true);
               try {
                 await track(
-                  "批量导入 · " + files.length + " 份资料",
+                  uiText("批量导入 · ") + files.length + uiText(" 份资料"),
                   async (stopped) => {
                     let count = 0;
                     for (const f of files) {
@@ -1088,7 +1136,7 @@ export function Library({
                       search("");
                       setSection("documents");
                     }
-                    info("已导入 " + count + " 份资料");
+                    info(uiText("已导入 ") + count + uiText(" 份资料"));
                   },
                   true,
                 );
@@ -1119,7 +1167,7 @@ export function Library({
         />
       )}
       {doc && (
-        <Modal title="资料预览" close={() => select(null)} wide>
+        <Modal title={uiText("资料预览")} close={() => select(null)} wide>
           <input
             value={doc.name}
             onChange={(e) => select({ ...doc, name: e.target.value })}
@@ -1130,9 +1178,9 @@ export function Library({
               className="danger"
               onClick={async () => {
                 if (
-                  await confirm("从资料库删除这份资料？", {
-                    title: "删除资料",
-                    confirmLabel: "删除资料",
+                  await confirm(uiText("从资料库删除这份资料？"), {
+                    title: uiText("删除资料"),
+                    confirmLabel: uiText("删除资料"),
                     tone: "danger",
                   })
                 ) {
@@ -1142,7 +1190,7 @@ export function Library({
                 }
               }}
             >
-              删除
+              {uiText("删除")}
             </button>
             <button
               onClick={async () => {
@@ -1151,7 +1199,7 @@ export function Library({
                 select(null);
               }}
             >
-              保存名称
+              {uiText("保存名称")}
             </button>
             <div className="grow" />
             <button
@@ -1161,7 +1209,7 @@ export function Library({
               }}
             >
               <Paperclip />
-              引用到对话
+              {uiText("引用到对话")}
             </button>
           </div>
         </Modal>
@@ -1203,12 +1251,12 @@ function LibraryGrid({
         {rows.map((row) => {
           const artifact = row.entryType === "artifact";
           const source = !artifact
-            ? "导入资料"
+            ? uiText("导入资料")
             : row.tool === "snippet"
-              ? "代码片段"
+              ? uiText("代码片段")
               : row.tool === "analysisFile"
-                ? "分析文件"
-                : "生成成果";
+                ? uiText("分析文件")
+                : uiText("生成成果");
           return (
             <button
               key={`${row.entryType ?? "document"}:${row.id}`}
@@ -1222,13 +1270,13 @@ function LibraryGrid({
               <small className="librarySource">
                 {artifact && row.favorite ? <Bookmark /> : <FileText />}
                 {source}
-                {artifact && !!row.favorite && " · 已收藏"}
+                {artifact && !!row.favorite && uiText(" · 已收藏")}
               </small>
-              <b>{row.name || "未命名成果"}</b>
+              <b>{row.name || uiText("未命名成果")}</b>
               <span>{row.preview}</span>
               <small className="libraryDate">
                 {when(row.created)}
-                {!artifact && ` · ${row.length} 字`}
+                {!artifact && uiText(" · {0} 字", row.length)}
               </small>
             </button>
           );
@@ -1239,22 +1287,24 @@ function LibraryGrid({
           icon={<Folder />}
           title={
             q.trim()
-              ? "没有匹配的结果"
+              ? uiText("没有匹配的结果")
               : section === "all"
-                ? "资料库还是空的"
-                : "还没有导入资料"
+                ? uiText("资料库还是空的")
+                : uiText("还没有导入资料")
           }
           body={
             q.trim()
-              ? "试试其他关键词或切换分类。"
+              ? uiText("试试其他关键词或切换分类。")
               : section === "all"
-                ? "导入的资料、生成的文档和收藏的回复都会显示在这里。"
-                : "导入 Word、Excel、PPT、PDF、文本或 CSV，在对话中引用正文。"
+                ? uiText("导入的资料、生成的文档和收藏的回复都会显示在这里。")
+                : uiText(
+                    "导入 Word、Excel、PPT、PDF、文本或 CSV，在对话中引用正文。",
+                  )
           }
         />
       )}
       <ListFooter
-        label="资料"
+        label={uiText("资料")}
         hasRows={rows.length > 0}
         {...{ loading, error, more, load }}
       />
@@ -1313,14 +1363,16 @@ export function Tasks(props: TaskViewProps) {
         if (active) folders(items.map((item) => item.category));
       })
       .catch((error) => {
-        if (active) info("文件夹列表加载失败 · " + String(error));
+        if (active)
+          info(uiText("文件夹列表加载失败 · ") + feedback(String(error)));
       });
     void api<Chat[]>("choices")
       .then((items) => {
         if (active) options(items);
       })
       .catch((error) => {
-        if (active) info("会话筛选选项加载失败 · " + String(error));
+        if (active)
+          info(uiText("会话筛选选项加载失败 · ") + feedback(String(error)));
       });
     return () => {
       active = false;
@@ -1365,30 +1417,30 @@ export function Tasks(props: TaskViewProps) {
             <input
               value={q}
               onChange={(e) => search(e.target.value)}
-              placeholder="搜索任务、模型或文件名"
+              placeholder={uiText("搜索任务、模型或文件名")}
             />
           </>
         )}
         {!favoritesOnly && (
           <select
-            aria-label={artifacts ? "成果类型" : "任务类型"}
+            aria-label={artifacts ? uiText("成果类型") : uiText("任务类型")}
             value={kind}
             onChange={(e) => type(e.target.value)}
           >
-            <option value="">所有类型</option>
+            <option value="">{uiText("所有类型")}</option>
             {artifacts ? (
               <>
-                <option value="snippet">代码片段</option>
-                <option value="analysisFile">分析文件</option>
+                <option value="snippet">{uiText("代码片段")}</option>
+                <option value="analysisFile">{uiText("分析文件")}</option>
               </>
             ) : (
               <>
-                <option value="special">隐藏普通对话</option>
-                <option value="scheduled">定时任务</option>
-                <option value="files">含文件</option>
+                <option value="special">{uiText("隐藏普通对话")}</option>
+                <option value="scheduled">{uiText("定时任务")}</option>
+                <option value="files">{uiText("含文件")}</option>
               </>
             )}
-            <option value="docs">文档</option>
+            <option value="docs">{uiText("文档")}</option>
             {Object.entries(toolLabels)
               .filter(([k]) => k !== "voice")
               .map(([k, s]) => (
@@ -1406,17 +1458,23 @@ export function Tasks(props: TaskViewProps) {
                 pick([]);
               }}
             >
-              {batch ? "结束管理" : "批量管理"}
+              {batch ? uiText("结束管理") : uiText("批量管理")}
             </button>
             <button onClick={() => bin(!trash)}>
-              {trash ? (favoritesOnly ? "返回收藏" : "返回成果") : "回收站"}
+              {trash
+                ? favoritesOnly
+                  ? uiText("返回收藏")
+                  : uiText("返回成果")
+                : uiText("回收站")}
             </button>
-            <button onClick={() => manageFolders(true)}>管理文件夹</button>
+            <button onClick={() => manageFolders(true)}>
+              {uiText("管理文件夹")}
+            </button>
           </>
         ) : (
           <>
             <button className="primary" onClick={props.start}>
-              新建任务
+              {uiText("新建任务")}
             </button>
             <TaskCleanupButton refresh={refresh} info={info} />
           </>
@@ -1430,12 +1488,12 @@ export function Tasks(props: TaskViewProps) {
               filter("");
             }}
           >
-            重置筛选
+            {uiText("重置筛选")}
           </button>
         )}
         {!artifacts && (
           <select value={id} onChange={(e) => filter(e.target.value)}>
-            <option value="">全部状态</option>
+            <option value="">{uiText("全部状态")}</option>
             {Object.entries(labels).map(([v, n]) => (
               <option value={v} key={v}>
                 {n}
@@ -1447,20 +1505,20 @@ export function Tasks(props: TaskViewProps) {
       {!artifacts && <Activity />}
       {artifacts && (
         <details className="filters">
-          <summary>筛选 · 文件夹、项目、会话、模型和日期</summary>
+          <summary>{uiText("筛选 · 文件夹、项目、会话、模型和日期")}</summary>
           <div className="metrics">
             <select
               value={category}
               onChange={(e) => categorize(e.target.value)}
             >
-              <option value="">所有文件夹</option>
-              <option value={unfiledCategory}>未分类</option>
+              <option value="">{uiText("所有文件夹")}</option>
+              <option value={unfiledCategory}>{uiText("未分类")}</option>
               {categories.map((x) => (
                 <option key={x}>{x}</option>
               ))}
             </select>
             <select value={project} onChange={(e) => group(e.target.value)}>
-              <option value="">所有项目</option>
+              <option value="">{uiText("所有项目")}</option>
               {meta.folders.map((x) => (
                 <option key={x.id} value={x.id}>
                   {x.name}
@@ -1468,7 +1526,7 @@ export function Tasks(props: TaskViewProps) {
               ))}
             </select>
             <select value={chat} onChange={(e) => byChat(e.target.value)}>
-              <option value="">所有会话</option>
+              <option value="">{uiText("所有会话")}</option>
               {chats.map((x) => (
                 <option key={x.id} value={x.id}>
                   {x.title}
@@ -1476,19 +1534,19 @@ export function Tasks(props: TaskViewProps) {
               ))}
             </select>
             <input
-              placeholder="模型 ID"
+              placeholder={uiText("模型 ID")}
               value={model}
               onChange={(e) => byModel(e.target.value)}
             />
             <input
               type="date"
-              aria-label="起始日期"
+              aria-label={uiText("起始日期")}
               value={from}
               onChange={(e) => since(e.target.value)}
             />
             <input
               type="date"
-              aria-label="结束日期"
+              aria-label={uiText("结束日期")}
               value={to}
               onChange={(e) => until(e.target.value)}
             />
@@ -1531,14 +1589,14 @@ export function Tasks(props: TaskViewProps) {
             to ||
             model ||
             chat
-              ? "没有匹配的结果"
+              ? uiText("没有匹配的结果")
               : trash
-                ? "回收站为空"
+                ? uiText("回收站为空")
                 : favoritesOnly
-                  ? "还没有收藏"
+                  ? uiText("还没有收藏")
                   : artifacts
-                    ? "还没有成果"
-                    : "还没有任务"
+                    ? uiText("还没有成果")
+                    : uiText("还没有任务")
           }
           body={
             q.trim() ||
@@ -1550,14 +1608,14 @@ export function Tasks(props: TaskViewProps) {
             to ||
             model ||
             chat
-              ? "试试其他关键词或调整筛选条件。"
+              ? uiText("试试其他关键词或调整筛选条件。")
               : trash
-                ? "移入回收站的成果会显示在这里。"
+                ? uiText("移入回收站的成果会显示在这里。")
                 : favoritesOnly
-                  ? "收藏的回复和成果会显示在这里。"
+                  ? uiText("收藏的回复和成果会显示在这里。")
                   : artifacts
-                    ? "生成的文档和收藏的回复会显示在这里。"
-                    : "发起对话后，在这里查看进度、耗时和模型用量。"
+                    ? uiText("生成的文档和收藏的回复会显示在这里。")
+                    : uiText("发起对话后，在这里查看进度、耗时和模型用量。")
           }
         />
       )}
@@ -1589,24 +1647,24 @@ export function Tasks(props: TaskViewProps) {
               {(t.run && t.state !== "done" && t.notice) ||
                 t.preview ||
                 t.notice ||
-                "正在等待回复…"}
+                uiText("正在等待回复…")}
             </span>
             {t.fileNames && <small>{t.fileNames}</small>}
             <small>
               {when(t.created)} · {t.category ? t.category + " · " : ""}
-              {t.run ? "定时任务 · " : ""}
+              {t.run ? uiText("定时任务 · ") : ""}
               {t.tool
                 ? t.tool === "snippet"
-                  ? "代码片段"
+                  ? uiText("代码片段")
                   : t.tool === "analysisFile"
-                    ? "分析文件"
+                    ? uiText("分析文件")
                     : toolLabels[t.tool]
                 : t.workflow == null
-                  ? "对话"
-                  : workflows[t.workflow]}{" "}
+                  ? uiText("对话")
+                  : uiText(workflows[t.workflow] || "")}{" "}
               · {t.model}
               {t.elapsed != null
-                ? " · " + (t.elapsed / 1000).toFixed(1) + " 秒"
+                ? " · " + (t.elapsed / 1000).toFixed(1) + uiText(" 秒")
                 : ""}
               {t.input != null
                 ? " · " + (t.input + (t.output || 0)) + " tokens"
@@ -1615,7 +1673,7 @@ export function Tasks(props: TaskViewProps) {
           </button>
           <span className={"status " + t.state}>
             {t.state === "running" && meta.paused.includes(t.chat)
-              ? "已暂停"
+              ? uiText("已暂停")
               : labels[t.state]}
           </span>
           {!artifacts && (
@@ -1631,10 +1689,10 @@ export function Tasks(props: TaskViewProps) {
                   })
                 }
               >
-                {meta.paused.includes(t.chat) ? "继续" : "暂停"}
+                {meta.paused.includes(t.chat) ? uiText("继续") : uiText("暂停")}
               </button>
               <button onClick={() => api("stop", { id: t.chat, mid: t.id })}>
-                停止
+                {uiText("停止")}
               </button>
             </>
           )}
@@ -1653,7 +1711,9 @@ export function Tasks(props: TaskViewProps) {
                     if (
                       !j.enabled &&
                       !(await confirm(
-                        "启用计划后仅执行未来的任务，可能产生费用。继续？",
+                        uiText(
+                          "启用计划后仅执行未来的任务，可能产生费用。继续？",
+                        ),
                       ))
                     )
                       return;
@@ -1665,14 +1725,14 @@ export function Tasks(props: TaskViewProps) {
                     refresh();
                   }}
                 >
-                  {j.enabled ? "暂停计划" : "启用计划"}
+                  {j.enabled ? uiText("暂停计划") : uiText("启用计划")}
                 </button>
               ))}
           {!artifacts &&
             t.workflow != null &&
             t.chat &&
             (t.state === "done" || t.state === "partial") && (
-              <button onClick={() => show(t.id)}>查看成果</button>
+              <button onClick={() => show(t.id)}>{uiText("查看成果")}</button>
             )}
           {!artifacts &&
             t.tool !== "code" &&
@@ -1698,13 +1758,15 @@ export function Tasks(props: TaskViewProps) {
                   }
                   if (t.tool) {
                     open(t.chat);
-                    info("请在原会话重新选择工具并核对附件");
+                    info(uiText("请在原会话重新选择工具并核对附件"));
                     return;
                   }
                   if (
                     await confirm(
-                      "使用当前会话模型，按原模式重试请求（含附件）？自动模式下，AI 可在当前授权范围内使用工具。",
-                      { confirmLabel: "重试" },
+                      uiText(
+                        "使用当前会话模型，按原模式重试请求（含附件）？自动模式下，AI 可在当前授权范围内使用工具。",
+                      ),
+                      { confirmLabel: uiText("重试") },
                     )
                   ) {
                     await api("retry", { mid: t.id });
@@ -1712,12 +1774,12 @@ export function Tasks(props: TaskViewProps) {
                   }
                 }}
               >
-                重试
+                {uiText("重试")}
               </button>
             )}
           <button
             disabled={!t.chat}
-            title="打开会话"
+            title={uiText("打开会话")}
             onClick={() => open(t.chat)}
           >
             <ArrowUpRight />
@@ -1725,7 +1787,7 @@ export function Tasks(props: TaskViewProps) {
         </div>
       ))}
       <ListFooter
-        label={artifacts ? "成果" : "任务"}
+        label={artifacts ? uiText("成果") : uiText("任务")}
         hasRows={rows.length > 0}
         {...{ loading, error, more, load }}
       />
@@ -1778,7 +1840,7 @@ export function Result({
       .split("\n")[0]
       .replace(/^#+\s*/, "")
       .slice(0, 45) ||
-    "工作文档";
+    uiText("工作文档");
   if (msg.tool === "analysisFile" && msg.original) {
     const name = msg.original,
       suffix = name.split(".").pop()!.toLowerCase();
@@ -1786,7 +1848,7 @@ export function Result({
       <Modal title={title} close={close} wide>
         <div className="bar wrap">
           <label>
-            导入同格式新版本
+            {uiText("导入同格式新版本")}
             <input
               type="file"
               accept={"." + suffix}
@@ -1797,7 +1859,7 @@ export function Result({
                   f.name.split(".").pop()?.toLowerCase() !== suffix ||
                   f.size > 32 * 1024 * 1024
                 )
-                  throw Error("请选同格式且不超过 32 MB 的文件");
+                  throw Error(uiText("请选同格式且不超过 32 MB 的文件"));
                 await api("replaceFile", {
                   mid,
                   name,
@@ -1813,23 +1875,28 @@ export function Result({
             value=""
             onChange={async (e) => {
               const revision = +e.target.value;
-              if (revision && (await confirm("将此版本恢复为新的当前版本？"))) {
+              if (
+                revision &&
+                (await confirm(uiText("将此版本恢复为新的当前版本？")))
+              ) {
                 await api("restoreFile", { mid, revision });
                 refresh();
               }
             }}
           >
-            <option value="">版本 {fileVersions.length} · 恢复旧版</option>
+            <option value="">
+              {uiText("版本")} {fileVersions.length} {uiText("· 恢复旧版")}
+            </option>
             {fileVersions.slice(1).map((v) => (
               <option key={v.revision} value={v.revision}>
-                版本 {v.revision} · {when(v.created)}
+                {uiText("版本")} {v.revision} · {when(v.created)}
               </option>
             ))}
           </select>
           <button onClick={() => api("bookmark", { mid }).then(refresh)}>
-            {msg.favorite ? "取消收藏" : "收藏"}
+            {msg.favorite ? uiText("取消收藏") : uiText("收藏")}
           </button>
-          <button onClick={() => save()}>导出原件</button>
+          <button onClick={() => save()}>{uiText("导出原件")}</button>
         </div>
         <div className="preview">
           <ResultPreview
@@ -1848,7 +1915,7 @@ export function Result({
       try {
         await fn();
       } catch (e) {
-        info(String(e));
+        info(feedback(String(e)));
       } finally {
         wait(false);
       }
@@ -1857,11 +1924,11 @@ export function Result({
       <Modal title={title} close={close} wide>
         <div className="bar wrap">
           <small>
-            {msg.filename} · {body.length.toLocaleString()} 字符
+            {msg.filename} · {body.length.toLocaleString()} {uiText("字符")}
           </small>
           <div className="grow" />
           <button disabled={busy} onClick={() => open(msg.chat)}>
-            打开会话
+            {uiText("打开会话")}
           </button>
           <button
             disabled={busy}
@@ -1872,18 +1939,18 @@ export function Result({
               })
             }
           >
-            {msg.favorite ? "取消收藏" : "收藏片段"}
+            {msg.favorite ? uiText("取消收藏") : uiText("收藏片段")}
           </button>
           <button
             disabled={busy}
             onClick={() =>
               void perform(async () => {
                 await copy(body);
-                info("已复制代码");
+                info(uiText("已复制代码"));
               })
             }
           >
-            复制代码
+            {uiText("复制代码")}
           </button>
           <button
             disabled={busy}
@@ -1891,11 +1958,11 @@ export function Result({
             onClick={() =>
               void perform(async () => {
                 if (await (await import("./export")).save(body, "txt", title))
-                  info("已保存为纯文本");
+                  info(uiText("已保存为纯文本"));
               })
             }
           >
-            导出 TXT
+            {uiText("导出 TXT")}
           </button>
         </div>
         <div className="bar">
@@ -1907,7 +1974,7 @@ export function Result({
             >
               {versions.map((v, i) => (
                 <option key={v.revision} value={i}>
-                  版本 {v.revision} · {when(v.created)}
+                  {uiText("版本")} {v.revision} · {when(v.created)}
                 </option>
               ))}
             </select>
@@ -1921,7 +1988,7 @@ export function Result({
                 })
               }
             >
-              恢复此版本
+              {uiText("恢复此版本")}
             </button>
           )}
           <button
@@ -1930,7 +1997,7 @@ export function Result({
               editing(!edit);
             }}
           >
-            {edit ? "取消" : "编辑片段"}
+            {edit ? uiText("取消") : uiText("编辑片段")}
           </button>
           {edit && (
             <button
@@ -1943,7 +2010,7 @@ export function Result({
                 })
               }
             >
-              保存新版本
+              {uiText("保存新版本")}
             </button>
           )}
         </div>
@@ -1968,7 +2035,9 @@ export function Result({
         const encoded = await api<string>("original", { mid });
         if (openFile) {
           if (
-            await confirm("使用系统默认软件打开原件副本？请确认文件来源可信。")
+            await confirm(
+              uiText("使用系统默认软件打开原件副本？请确认文件来源可信。"),
+            )
           )
             await api("openDocument", {
               encoded,
@@ -1983,55 +2052,61 @@ export function Result({
             encoded,
           })
         )
-          info("原件已导出");
+          info(uiText("原件已导出"));
         return;
       }
       if (await (await import("./export")).save(body, ext, title, openFile))
-        info("文件已导出");
+        info(uiText("文件已导出"));
     } finally {
       wait(false);
     }
   }
   return (
-    <Modal title={msg.title || "查看成果"} close={close} wide>
+    <Modal title={msg.title || uiText("查看成果")} close={close} wide>
       <div className={expanded ? "extended" : ""}>
         <div className="bar noPrint wrap">
           <button onClick={() => expand(!expanded)}>
-            {expanded ? "收起" : "展开阅读"}
+            {expanded ? uiText("收起") : uiText("展开阅读")}
           </button>
-          {!edit && <button onClick={() => modify(!ai)}>AI 修改</button>}
+          {!edit && (
+            <button onClick={() => modify(!ai)}>{uiText("AI 修改")}</button>
+          )}
           {index > 0 && (
             <button
               onClick={async () => {
                 await api("revise", { mid, body });
                 refresh();
-                info("已恢复为新版本");
+                info(uiText("已恢复为新版本"));
               }}
             >
-              恢复此版本
+              {uiText("恢复此版本")}
             </button>
           )}
           {msg.original && (
-            <button onClick={() => format("original")}>查看原件</button>
+            <button onClick={() => format("original")}>
+              {uiText("查看原件")}
+            </button>
           )}
-          {expanded && <button onClick={close}>关闭</button>}
+          {expanded && <button onClick={close}>{uiText("关闭")}</button>}
         </div>
         {ai && (
           <div className="bar noPrint">
             <input
               value={request}
               onChange={(e) => ask(e.target.value)}
-              placeholder="输入修改要求，例如精简第二段并保留数字"
+              placeholder={uiText("输入修改要求，例如精简第二段并保留数字")}
             />
             <button
               disabled={!request.trim()}
               onClick={async () => {
                 const [c] = await api<Chat[]>("chat", { id: msg.chat });
                 if (!c?.profile)
-                  throw Error("先在原会话选择模型并完成一次对话");
+                  throw Error(uiText("先在原会话选择模型并完成一次对话"));
                 if (
                   await confirm(
-                    "将当前版本正文和修改要求发送到原会话模型？完成后会自动保存为新版本。",
+                    uiText(
+                      "将当前版本正文和修改要求发送到原会话模型？完成后会自动保存为新版本。",
+                    ),
                   )
                 ) {
                   await api("send", {
@@ -2047,7 +2122,7 @@ export function Result({
                 }
               }}
             >
-              发送修改
+              {uiText("发送修改")}
             </button>
           </div>
         )}
@@ -2071,7 +2146,7 @@ export function Result({
               open(msg.chat);
             }}
           >
-            回到会话
+            {uiText("回到会话")}
           </button>
           <div className="grow" />
           {!edit && (
@@ -2082,7 +2157,7 @@ export function Result({
               }}
             >
               <Pencil />
-              编辑正文
+              {uiText("编辑正文")}
             </button>
           )}
         </div>
@@ -2108,7 +2183,7 @@ export function Result({
         {edit ? (
           <div className="bar">
             <div className="grow" />
-            <button onClick={() => editing(false)}>取消</button>
+            <button onClick={() => editing(false)}>{uiText("取消")}</button>
             <button
               className="primary"
               onClick={async () => {
@@ -2117,7 +2192,7 @@ export function Result({
                 refresh();
               }}
             >
-              保存为新版本
+              {uiText("保存为新版本")}
             </button>
           </div>
         ) : (
@@ -2125,15 +2200,17 @@ export function Result({
             <button
               onClick={async () => {
                 await api("addDoc", { name: title + ".md", text: body });
-                info("已存入资料库");
+                info(uiText("已存入资料库"));
                 refresh();
               }}
             >
-              存入资料库
+              {uiText("存入资料库")}
             </button>
             <div className="grow" />
             <select value={ext} onChange={(e) => format(e.target.value)}>
-              {msg.original && <option value="original">原件</option>}
+              {msg.original && (
+                <option value="original">{uiText("原件")}</option>
+              )}
               {["md", "txt", "docx", "xlsx", "pptx", "csv", "pdf"].map((e) => (
                 <option key={e} value={e}>
                   {e.toUpperCase()}
@@ -2142,26 +2219,28 @@ export function Result({
             </select>
             {ext === "pdf" && (
               <button disabled={busy} onClick={() => window.print()}>
-                系统打印
+                {uiText("系统打印")}
               </button>
             )}
             <>
               <button
                 disabled={busy}
                 onClick={() =>
-                  void track("打开文档 · " + title, () => save(true))
+                  void track(uiText("打开文档 · ") + title, () => save(true))
                 }
               >
-                打开副本
+                {uiText("打开副本")}
               </button>
             </>
             <button
               className="primary"
               disabled={busy}
-              onClick={() => void track("导出 · " + title, () => save())}
+              onClick={() =>
+                void track(uiText("导出 · ") + title, () => save())
+              }
             >
               <Download />
-              导出
+              {uiText("导出")}
             </button>
           </div>
         )}
@@ -2182,19 +2261,21 @@ function localDate(at: number) {
   return `${day}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 function jobConfirmation(job: Job | undefined, meta: Meta) {
-  if (job?.quoteJob === 1) return "确认本次访问行情服务？";
-  if (job?.tool !== "search") return "使用当前计划重新执行一次？";
+  if (job?.quoteJob === 1) return uiText("确认本次访问行情服务？");
+  if (job?.tool !== "search") return uiText("使用当前计划重新执行一次？");
   const service = meta.profiles.find((p) => p.id === job.service);
   if (service && usesRetrieval(service)) {
     return (
-      "仅将以下检索词发给 " +
+      uiText("仅将以下检索词发给 ") +
       service.url +
-      "。主模型将收到完整任务要求、引用资料和检索结果，可能分别计费。\n\n" +
+      uiText(
+        "。主模型将收到完整任务要求、引用资料和检索结果，可能分别计费。\n\n",
+      ) +
       (job.searchQuery || job.prompt)
     );
   }
   return (
-    "确认本次按计划将任务要求和引用资料发送给搜索服务" +
+    uiText("确认本次按计划将任务要求和引用资料发送给搜索服务") +
     (service ? " " + service.url : "") +
     "？"
   );
@@ -2220,7 +2301,7 @@ export function Jobs({
   const add = () => {
     const eligible = meta.profiles.find((p) => p.protocol !== "acp");
     if (!eligible) {
-      info("请先添加支持定时任务的 API 或 ChatGPT 会员连接");
+      info(uiText("请先添加支持定时任务的 API 或 ChatGPT 会员连接"));
       return;
     }
     edit({
@@ -2238,12 +2319,17 @@ export function Jobs({
   const [query, search] = useState(""),
     [status, filter] = useState("");
   const [timing, clarify] = useState("");
+  const stateLabels: Record<string, string> = {
+    enabled: uiText("已启用"),
+    ended: uiText("已结束"),
+    paused: uiText("已暂停"),
+  };
   const state = (t: Job) =>
     t.enabled
-      ? "已启用"
+      ? "enabled"
       : !t.at || (t.repeat === "once" && t.at <= Date.now())
-        ? "已结束"
-        : "已暂停";
+        ? "ended"
+        : "paused";
   const keyword = query.trim().toLowerCase();
   const shown = meta.jobs.filter(
     (t) =>
@@ -2279,29 +2365,31 @@ export function Jobs({
   return (
     <div className="page">
       <div className="toolbar">
-        <small>应用运行时按本机时间执行，错过的计划仅补跑一次。</small>
+        <small>
+          {uiText("应用运行时按本机时间执行，错过的计划仅补跑一次。")}
+        </small>
         <div className="grow" />
         <button className="primary" onClick={add}>
           <Plus />
-          新建计划
+          {uiText("新建计划")}
         </button>
-        <button onClick={() => runs(true)}>运行记录</button>
+        <button onClick={() => runs(true)}>{uiText("运行记录")}</button>
         <button
           onClick={() => {
             manage(!batch);
             pick([]);
           }}
         >
-          {batch ? "完成" : "批量管理"}
+          {batch ? uiText("完成") : uiText("批量管理")}
         </button>
       </div>
       <div className="toolbar">
         <input
-          placeholder="搜索计划名称"
+          placeholder={uiText("搜索计划名称")}
           value={query}
           onChange={(e) => search(e.target.value)}
         />
-        {["", "已启用", "已暂停", "已结束"].map((s) => (
+        {["", "enabled", "paused", "ended"].map((s) => (
           <button
             key={s}
             aria-pressed={status === s}
@@ -2311,7 +2399,7 @@ export function Jobs({
               pick([]);
             }}
           >
-            {s || "全部"} (
+            {stateLabels[s] || uiText("全部")} (
             {meta.jobs.filter((t) => !s || state(t) === s).length})
           </button>
         ))}
@@ -2335,8 +2423,8 @@ export function Jobs({
       )}
       {!meta.jobs.length && (
         <Empty
-          title="安排一项定时任务"
-          body="指定模型和任务要求，运行结果会保存到新的会话。"
+          title={uiText("安排一项定时任务")}
+          body={uiText("指定模型和任务要求，运行结果会保存到新的会话。")}
           icon={<Play />}
         />
       )}
@@ -2360,18 +2448,20 @@ export function Jobs({
             <span>{t.prompt}</span>
             <small>
               {t.repeat === "interval"
-                ? "每 " + t.minutes + " 分钟"
+                ? uiText("每 ") + t.minutes + uiText(" 分钟")
                 : repeats[t.repeat]}{" "}
-              · {t.at ? when(t.at) : "无下次执行时间"} · {state(t)}{" "}
-              {t.locked ? " · 需确认模型" : ""}
+              · {t.at ? when(t.at) : uiText("无下次执行时间")} ·{" "}
+              {stateLabels[state(t)]} {t.locked ? uiText(" · 需确认模型") : ""}
             </small>
           </button>
           {t.last_chat && (
-            <button onClick={() => open(t.last_chat)}>上次结果</button>
+            <button onClick={() => open(t.last_chat)}>
+              {uiText("上次结果")}
+            </button>
           )}
           <button
             disabled={!!t.locked}
-            title="立即运行"
+            title={uiText("立即运行")}
             onClick={async () => {
               if (
                 (t.tool === "search" || t.quoteJob === 1) &&
@@ -2384,9 +2474,9 @@ export function Jobs({
           >
             <Play />
           </button>
-          {state(t) !== "已结束" && !t.locked && (
+          {state(t) !== "ended" && !t.locked && (
             <button
-              title={t.enabled ? "暂停" : "恢复"}
+              title={t.enabled ? uiText("暂停") : uiText("恢复")}
               onClick={async (event) => {
                 const button = event.currentTarget;
                 if (button.disabled) return;
@@ -2398,7 +2488,7 @@ export function Jobs({
                     expectedAt: t.at,
                   });
                 } catch (error) {
-                  info(String(error));
+                  info(feedback(String(error)));
                 } finally {
                   button.disabled = false;
                   refresh();
@@ -2408,23 +2498,23 @@ export function Jobs({
               {t.enabled ? <Pause /> : <Check />}
             </button>
           )}
-          <button title="编辑计划" onClick={() => edit(t)}>
+          <button title={uiText("编辑计划")} onClick={() => edit(t)}>
             <Pencil />
           </button>
           <button
-            title="删除计划"
+            title={uiText("删除计划")}
             onClick={async () => {
               if (
-                await confirm("删除计划并保留历史会话？", {
-                  title: "删除计划",
-                  confirmLabel: "删除计划",
+                await confirm(uiText("删除计划并保留历史会话？"), {
+                  title: uiText("删除计划"),
+                  confirmLabel: uiText("删除计划"),
                   tone: "danger",
                 })
               ) {
                 try {
                   await api("deleteJob", { id: t.id });
                 } catch (e) {
-                  info(String(e));
+                  info(feedback(String(e)));
                   return;
                 }
                 refresh();
@@ -2437,7 +2527,7 @@ export function Jobs({
       ))}
       {j && (
         <Modal
-          title={j.id ? "编辑计划" : "新建计划"}
+          title={j.id ? uiText("编辑计划") : uiText("新建计划")}
           close={() => {
             edit(null);
             from(false);
@@ -2468,7 +2558,7 @@ export function Jobs({
             }}
           >
             <label>
-              任务名称
+              {uiText("任务名称")}
               <input
                 required
                 value={j.name}
@@ -2476,7 +2566,7 @@ export function Jobs({
               />
             </label>
             <label>
-              任务要求
+              {uiText("任务要求")}
               <textarea
                 required
                 rows={4}
@@ -2486,7 +2576,7 @@ export function Jobs({
             </label>
             <div className="two">
               <label>
-                模型连接
+                {uiText("模型连接")}
                 <select
                   value={j.profile}
                   onChange={(e) =>
@@ -2502,7 +2592,7 @@ export function Jobs({
                   }
                 >
                   {!meta.profiles.some((p) => p.id === j.profile) && (
-                    <option value="">请选择有效连接</option>
+                    <option value="">{uiText("请选择有效连接")}</option>
                   )}
                   {meta.profiles.map((p) => (
                     <option
@@ -2511,13 +2601,13 @@ export function Jobs({
                       disabled={p.protocol === "acp"}
                     >
                       {p.name} · {p.model}
-                      {p.protocol === "acp" ? "（不支持定时任务）" : ""}
+                      {p.protocol === "acp" ? uiText("（不支持定时任务）") : ""}
                     </option>
                   ))}
                 </select>
               </label>
               <label>
-                生成类型
+                {uiText("生成类型")}
                 <select
                   value={j.workflow ?? ""}
                   onChange={(e) =>
@@ -2527,10 +2617,10 @@ export function Jobs({
                     })
                   }
                 >
-                  <option value="">对话</option>
+                  <option value="">{uiText("对话")}</option>
                   {workflows.map((w, i) => (
                     <option key={i} value={i}>
-                      {w}
+                      {uiText(w)}
                     </option>
                   ))}
                 </select>
@@ -2538,7 +2628,7 @@ export function Jobs({
             </div>
             <div className="two">
               <label>
-                首次执行
+                {uiText("首次执行")}
                 <input
                   required
                   type="datetime-local"
@@ -2549,7 +2639,7 @@ export function Jobs({
                 />
               </label>
               <label>
-                重复周期
+                {uiText("重复周期")}
                 <select
                   value={j.repeat}
                   onChange={(e) => edit({ ...j, repeat: e.target.value })}
@@ -2564,10 +2654,10 @@ export function Jobs({
             </div>
             {!j.at && (
               <label>
-                希望什么时候执行？
+                {uiText("希望什么时候执行？")}
                 <div className="bar">
                   <input
-                    placeholder="明晚八点、每周一上午九点或每隔五分钟"
+                    placeholder={uiText("明晚八点、每周一上午九点或每隔五分钟")}
                     value={timing}
                     onChange={(e) => clarify(e.target.value)}
                   />
@@ -2581,30 +2671,34 @@ export function Jobs({
                       );
                       if (!at)
                         return info(
-                          "请补充有效的未来时间，或直接选择首次执行日期",
+                          uiText(
+                            "请补充有效的未来时间，或直接选择首次执行日期",
+                          ),
                         );
                       edit({ ...j, at, repeat, minutes });
                       clarify("");
                     }}
                   >
-                    填入时间
+                    {uiText("填入时间")}
                   </button>
                 </div>
               </label>
             )}
             {!!j.locked && (
               <small role="alert">
-                旧计划未能核实执行地址，请核对模型和搜索服务后再启用。
+                {uiText(
+                  "旧计划未能核实执行地址，请核对模型和搜索服务后再启用。",
+                )}
               </small>
             )}
             <div className="two">
               <label>
-                关联项目
+                {uiText("关联项目")}
                 <select
                   value={j.project || ""}
                   onChange={(e) => edit({ ...j, project: e.target.value })}
                 >
-                  <option value="">无</option>
+                  <option value="">{uiText("无")}</option>
                   {meta.folders
                     .filter((f) => f.kind === "project")
                     .map((f) => (
@@ -2615,7 +2709,7 @@ export function Jobs({
                 </select>
               </label>
               <label>
-                固定模型 ID
+                {uiText("固定模型 ID")}
                 <input
                   value={j.fixedModel || ""}
                   placeholder={
@@ -2629,7 +2723,7 @@ export function Jobs({
             {j.tool === "search" && (
               <div className="two">
                 <label>
-                  搜索连接
+                  {uiText("搜索连接")}
                   <select
                     value={j.service || ""}
                     onChange={(e) =>
@@ -2642,14 +2736,14 @@ export function Jobs({
                     }
                   >
                     <option value="">
-                      保存时采用工具设置
+                      {uiText("保存时采用工具设置")}
                       {!j.service && searchProfile
                         ? " · " + searchProfile.name
                         : ""}
                     </option>
                     {j.service && !searchProfile && (
                       <option value={j.service} disabled>
-                        连接已移除，请重新选择
+                        {uiText("连接已移除，请重新选择")}
                       </option>
                     )}
                     {meta.profiles.map((p) => {
@@ -2668,10 +2762,14 @@ export function Jobs({
                   </select>
                 </label>
                 <label>
-                  搜索模型 ID
+                  {uiText("搜索模型 ID")}
                   <input
                     value={j.service_model || ""}
-                    placeholder={retrieval ? "使用检索接口" : "使用连接默认值"}
+                    placeholder={
+                      retrieval
+                        ? uiText("使用检索接口")
+                        : uiText("使用连接默认值")
+                    }
                     disabled={!!retrieval}
                     onChange={(e) =>
                       edit({ ...j, service_model: e.target.value })
@@ -2683,17 +2781,20 @@ export function Jobs({
             {searchError && <small role="alert">{searchError}</small>}
             {retrieval && (
               <label>
-                Kimi 检索词（{queryLength} / 240 字）
+                {uiText("Kimi 检索词（")}
+                {queryLength} {uiText("/ 240 字）")}
                 <input
                   value={j.searchQuery || ""}
-                  placeholder="留空使用任务要求"
+                  placeholder={uiText("留空使用任务要求")}
                   aria-invalid={invalidQuery}
                   onChange={(e) => edit({ ...j, searchQuery: e.target.value })}
                 />
                 <small role={invalidQuery ? "alert" : undefined}>
-                  {invalidQuery ? "请填写 1 至 240 字的检索词。" : ""}
-                  仅将检索词发给 {searchProfile?.url}
-                  ，主模型结合完整任务、引用资料和检索结果回答。两次调用可能分别计费。
+                  {invalidQuery ? uiText("请填写 1 至 240 字的检索词。") : ""}
+                  {uiText("仅将检索词发给")} {searchProfile?.url}
+                  {uiText(
+                    "，主模型结合完整任务、引用资料和检索结果回答。两次调用可能分别计费。",
+                  )}
                 </small>
               </label>
             )}
@@ -2705,18 +2806,22 @@ export function Jobs({
                   edit({ ...j, enabled: e.target.checked ? 1 : 0 })
                 }
               />
-              启用定时运行
+              {uiText("启用定时运行")}
             </label>
             <small>
               {j.enabled
-                ? "启用后将按计划向绑定模型发送任务，可能产生 API 费用。起始时间已过去的周期计划从下一次开始执行。"
-                : "保存后保持暂停，不会自动执行。已过去的时间可以保留，启用时会重新核对。"}
+                ? uiText(
+                    "启用后将按计划向绑定模型发送任务，可能产生 API 费用。起始时间已过去的周期计划从下一次开始执行。",
+                  )
+                : uiText(
+                    "保存后保持暂停，不会自动执行。已过去的时间可以保留，启用时会重新核对。",
+                  )}
             </small>
             <button
               className="primary"
               disabled={invalidQuery || !!searchError}
             >
-              {j.enabled ? "保存并启用" : "保存为暂停"}
+              {j.enabled ? uiText("保存并启用") : uiText("保存为暂停")}
             </button>
           </form>
         </Modal>

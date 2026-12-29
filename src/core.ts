@@ -1,3 +1,4 @@
+import { uiText, language } from "./language.ts";
 import { sheetText, readSheets } from "./sheets";
 import { invoke } from "@tauri-apps/api/core";
 import { connectionChange, connectionEvent } from "./connection-events";
@@ -168,23 +169,47 @@ export const empty = (): Draft => ({
   workflow: null,
 });
 export const labels: Record<string, string> = {
-  running: "进行中",
-  paused: "已暂停",
-  partial: "部分完成",
-  skipped: "已跳过",
-  done: "已完成",
-  stopped: "已停止",
-  failed: "失败",
+  get running() {
+    return uiText("进行中");
+  },
+  get paused() {
+    return uiText("已暂停");
+  },
+  get partial() {
+    return uiText("部分完成");
+  },
+  get skipped() {
+    return uiText("已跳过");
+  },
+  get done() {
+    return uiText("已完成");
+  },
+  get stopped() {
+    return uiText("已停止");
+  },
+  get failed() {
+    return uiText("失败");
+  },
 };
 export const repeats: Record<string, string> = {
-  once: "单次",
-  daily: "每天",
-  weekdays: "工作日",
-  weekly: "每周",
-  interval: "间隔",
+  get once() {
+    return uiText("单次");
+  },
+  get daily() {
+    return uiText("每天");
+  },
+  get weekdays() {
+    return uiText("工作日");
+  },
+  get weekly() {
+    return uiText("每周");
+  },
+  get interval() {
+    return uiText("间隔");
+  },
 };
 export const when = (t: number) =>
-  new Date(t).toLocaleString("zh-CN", {
+  new Date(t).toLocaleString(language(), {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -225,10 +250,12 @@ export const docsAccept = ".txt,.md,.docx,.xlsx,.pptx,.csv,.tsv,.pdf";
 export async function readFile(f: File): Promise<Attachment> {
   const ext = f.name.split(".").at(-1)?.toLowerCase();
   if (!ext || !docsAccept.split(",").includes("." + ext))
-    throw Error("请选择 Word、Excel、PPT、PDF、TXT、MD、TSV 或 CSV 文件");
+    throw Error(
+      uiText("请选择 Word、Excel、PPT、PDF、TXT、MD、TSV 或 CSV 文件"),
+    );
   const large = ["docx", "xlsx", "pptx", "pdf"].includes(ext);
   if (f.size > (large ? 32 * 1024 * 1024 : 96 * 1024))
-    throw Error(f.name + " 超过 " + (large ? "32 MB" : "96 KB"));
+    throw Error(f.name + uiText(" 超过 ") + (large ? "32 MB" : "96 KB"));
   const data = await f.arrayBuffer();
   let text = "";
   if (ext === "xlsx") {
@@ -245,22 +272,22 @@ export async function readFile(f: File): Promise<Attachment> {
       .map((page, i) => "【第 " + (i + 1) + " 页】\n" + page)
       .join("\n");
     if (!result.text.join("").trim())
-      throw Error("未找到 PDF 文字层，请先识别扫描件");
+      throw Error(uiText("未找到 PDF 文字层，请先识别扫描件"));
   } else text = new TextDecoder("utf-8", { fatal: true }).decode(data);
   if (!text.trim() || [...text].length > 96000)
-    throw Error(f.name + " 的正文为空或超过 96,000 字");
+    throw Error(f.name + uiText(" 的正文为空或超过 96,000 字"));
   return { name: f.name, text };
 }
 export async function picture(f: File): Promise<Picture> {
   if (!["image/png", "image/jpeg"].includes(f.type) || f.size > 3 * 1024 * 1024)
-    throw Error("请使用不超过 3 MB 的 PNG 或 JPEG 图片");
+    throw Error(uiText("请使用不超过 3 MB 的 PNG 或 JPEG 图片"));
   const data = await new Promise<string>((ok, fail) => {
     const reader = new FileReader();
     reader.onload = () => ok(String(reader.result).split(",")[1]);
-    reader.onerror = () => fail(Error("图片读取失败"));
+    reader.onerror = () => fail(Error(uiText("图片读取失败")));
     reader.readAsDataURL(f);
   });
-  return { name: f.name || "截图.png", mediaType: f.type, data };
+  return { name: f.name || uiText("截图.png"), mediaType: f.type, data };
 }
 export async function copy(body: string) {
   try {
@@ -272,7 +299,7 @@ export async function copy(body: string) {
     node.select();
     const ok = document.execCommand("copy");
     node.remove();
-    if (!ok) throw Error("无法访问剪贴板");
+    if (!ok) throw Error(uiText("无法访问剪贴板"));
   }
 }
 
@@ -282,14 +309,15 @@ export async function slideText(data: ArrayBuffer) {
   const slides = Object.keys(zip.files)
     .filter((k) => /^ppt\/slides\/slide\d+\.xml$/.test(k))
     .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-  if (slides.length > 500) throw Error("演示文稿超过 500 页，请拆分后读取");
+  if (slides.length > 500)
+    throw Error(uiText("演示文稿超过 500 页，请拆分后读取"));
   const pages: string[] = [];
   let total = 0;
   for (const k of slides) {
     const raw = await zip.file(k)!.async("string");
     total += raw.length;
     if (total > 40000000 || /<!DOCTYPE/i.test(raw))
-      throw Error("演示文稿内容过大或包含不支持的 XML 格式");
+      throw Error(uiText("演示文稿内容过大或包含不支持的 XML 格式"));
     const xml = new DOMParser().parseFromString(raw, "application/xml");
     const lines = Array.from(xml.getElementsByTagNameNS("*", "p"))
       .map((p) =>

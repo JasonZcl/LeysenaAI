@@ -1,3 +1,5 @@
+import { feedback } from "./native-feedback";
+import { uiText } from "./language";
 import { useSyncExternalStore } from "react";
 type RecordItem = {
   id: number;
@@ -26,23 +28,26 @@ export async function track<T>(
     id: ++seq,
     title,
     start: Date.now(),
-    state: "处理中",
+    state: uiText("处理中"),
   };
   if (cancellable)
     row.abort = () => {
       stopped = true;
-      row.state = "正在停止";
+      row.state = uiText("正在停止");
       changed();
     };
   records.unshift(row);
   changed();
   try {
     const r = await work(() => stopped);
-    row.state = stopped || r === false || r === null ? "已取消" : "已完成";
+    row.state =
+      stopped || r === false || r === null
+        ? uiText("已取消")
+        : uiText("已完成");
     return r;
   } catch (e) {
-    row.state = "失败";
-    row.error = String(e);
+    row.state = uiText("失败");
+    row.error = feedback(String(e));
     throw e;
   } finally {
     row.end = Date.now();
@@ -61,9 +66,10 @@ export function Activity() {
   return (
     <details className="filters">
       <summary>
-        后台文件操作 · {rows.filter((x) => !x.end).length} 项进行中
+        {uiText("后台文件操作 ·")} {rows.filter((x) => !x.end).length}{" "}
+        {uiText("项进行中")}
       </summary>
-      {!rows.length && <small>本次启动期间暂无文件操作。</small>}
+      {!rows.length && <small>{uiText("本次启动期间暂无文件操作。")}</small>}
       {rows.map((x) => (
         <div key={x.id} className="task">
           <div className="taskbody">
@@ -71,12 +77,12 @@ export function Activity() {
             <small>
               {new Date(x.start).toLocaleTimeString()} · {x.state}{" "}
               {x.end
-                ? " · " + ((x.end - x.start) / 1000).toFixed(1) + " 秒"
+                ? " · " + ((x.end - x.start) / 1000).toFixed(1) + uiText(" 秒")
                 : ""}{" "}
               {x.error}
             </small>
           </div>
-          {x.abort && <button onClick={x.abort}>停止</button>}
+          {x.abort && <button onClick={x.abort}>{uiText("停止")}</button>}
         </div>
       ))}
     </details>

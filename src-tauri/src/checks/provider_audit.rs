@@ -31,20 +31,17 @@ fn schedule_matrix() {
     }
     let mut results = Vec::new();
     for profile in profiles.as_array().unwrap() {
-        let id = text(profile, "id");
-        for (kind, main, search) in [
-            ("text", id, ""),
-            ("own", id, id),
-            ("external", "openai", id),
-        ] {
-            let job = format!("{kind}-{id}");
+        let main = text(profile, "id");
+        let services = profiles.as_array().unwrap().iter().map(|p| text(p, "id"));
+        for search in std::iter::once("").chain(services) {
+            let job = format!("trial-{}", results.len());
             let input = json!({"op":"job","name":"fixture","id":job,"at":store::now()+3600000,
                 "prompt":"test","repeat":"once","profile":main,"tool":if search.is_empty(){""}else{"search"},"service":search});
             let error = store::query(&mut db, &input).err();
             let saved: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM jobs j JOIN bindings b ON b.job=j.id WHERE j.id=? AND j.profile=? AND b.service=?)",
                 rusqlite::params![job,main,if search.is_empty(){main}else{search}], |r|r.get(0)).unwrap();
             assert_eq!(saved, error.is_none(), "{job}");
-            results.push(json!({"id":id,"kind":kind,"error":error}));
+            results.push(json!({"id":main,"service":search,"error":error}));
         }
     }
     println!("LEY_PLANS {}", json!(results));

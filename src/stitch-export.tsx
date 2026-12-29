@@ -1,3 +1,5 @@
+import { feedback } from "./native-feedback";
+import { uiText } from "./language";
 import { useEffect, useRef, useState } from "react";
 import {
   Download,
@@ -34,7 +36,7 @@ function ChromeDirectory({ disabled }: { disabled: boolean }) {
           }
         })
         .catch((reason) => {
-          if (alive) setIssue(String(reason));
+          if (alive) setIssue(feedback(String(reason)));
         });
     read();
     window.addEventListener("chrome-folder-changed", read);
@@ -53,7 +55,7 @@ function ChromeDirectory({ disabled }: { disabled: boolean }) {
       setIssue("");
       window.dispatchEvent(new Event("chrome-folder-changed"));
     } catch (reason) {
-      setIssue(String(reason));
+      setIssue(feedback(String(reason)));
     } finally {
       setChoosing(false);
     }
@@ -62,16 +64,16 @@ function ChromeDirectory({ disabled }: { disabled: boolean }) {
     <>
       <button
         type="button"
-        aria-label="Chrome 下载目录"
+        aria-label={uiText("Chrome 下载目录")}
         disabled={disabled || choosing}
         title={
-          (path || "选择 Chrome 实际使用的下载目录") +
-          "\n只在 LeysenaAI 中记录位置，不会更改 Chrome。"
+          (path || uiText("选择 Chrome 实际使用的下载目录")) +
+          uiText("\n只在 LeysenaAI 中记录位置，不会更改 Chrome。")
         }
         onClick={() => void choose()}
       >
         <FolderCog />
-        下载目录
+        {uiText("下载目录")}
       </button>
       {issue && <small role="alert">{issue}</small>}
     </>
@@ -98,11 +100,11 @@ export function StitchExport({
         {windows && (
           <button
             type="button"
-            title={tip}
+            title={uiText(tip)}
             disabled={pending}
             onClick={() => void submit({ projectId, useChrome: true })}
           >
-            <Download /> 用 Chrome 导出全部页面
+            <Download /> {uiText("用 Chrome 导出全部页面")}
           </button>
         )}
         {windows && <ChromeDirectory disabled={pending} />}
@@ -112,7 +114,9 @@ export function StitchExport({
             disabled={pending}
             onClick={() => setOpen(true)}
           >
-            {windows ? "使用 Stitch API Key" : "从 Stitch 直接导出"}
+            {windows
+              ? uiText("使用 Stitch API Key")
+              : uiText("从 Stitch 直接导出")}
           </button>
         )}
       </>
@@ -120,11 +124,12 @@ export function StitchExport({
   return (
     <section className="stitchExport">
       <strong>
-        只读导出 Stitch 项目 <bdi>{projectId}</bdi>
+        {uiText("只读导出 Stitch 项目")} <bdi>{projectId}</bdi>
       </strong>
       <small>
-        使用 Stitch 设置中的 API Key 获取本项目页面。密钥仅随本次请求发送给
-        Google，不保存到应用，也不传给模型。
+        {uiText(
+          "使用 Stitch 设置中的 API Key 获取本项目页面。密钥仅随本次请求发送给 Google，不保存到应用，也不传给模型。",
+        )}
       </small>
       <input
         type="password"
@@ -138,7 +143,7 @@ export function StitchExport({
       />
       <div>
         <button type="button" disabled={pending} onClick={() => setOpen(false)}>
-          取消
+          {uiText("取消")}
         </button>
         <button
           className="primary"
@@ -157,7 +162,7 @@ export function StitchExport({
             setOpen(false);
           }}
         >
-          <Download /> {pending ? "正在导出…" : "读取并导出"}
+          <Download /> {pending ? uiText("正在导出…") : uiText("读取并导出")}
         </button>
       </div>
     </section>
@@ -258,7 +263,7 @@ export function ChromeExport({ body }: { body: string }) {
         preview(next.receipt, result.projectId, next.edition);
       }
     } catch (reason) {
-      setError(String(reason));
+      setError(feedback(String(reason)));
     } finally {
       setApplying(false);
       lock.current = false;
@@ -278,7 +283,7 @@ export function ChromeExport({ body }: { body: string }) {
       setResult({ ...response, projectId: id });
       if (response.offline) preview(response.receipt, id, response.edition);
     } catch (reason) {
-      setError(String(reason));
+      setError(feedback(String(reason)));
     } finally {
       setRunning(undefined);
       lock.current = false;
@@ -289,33 +294,38 @@ export function ChromeExport({ body }: { body: string }) {
       <div role="status">
         <strong>
           {running
-            ? "正在从 Chrome 导出"
+            ? uiText("正在从 Chrome 导出")
             : result
-              ? "Stitch 已导出 " + result.pageCount + " 页"
-              : "Stitch 项目"}
+              ? uiText("Stitch 已导出 ") + result.pageCount + uiText(" 页")
+              : uiText("Stitch 项目")}
         </strong>
         <span>
           {running
-            ? job?.status || "正在连接 Chrome，请保留项目标签页"
+            ? feedback(job?.status || "") ||
+              uiText("正在连接 Chrome，请保留项目标签页")
             : result
-              ? (result.ok ? "静态检查通过" : "请核对未验证页面") +
-                " · 已加载 " +
+              ? (result.ok
+                  ? uiText("静态检查通过")
+                  : uiText("请核对未验证页面")) +
+                uiText(" · 已加载 ") +
                 result.loaded +
                 " / " +
                 result.pageCount +
                 " · " +
                 result.folder
-              : "使用已登录的 Chrome，无需密钥或模型"}
+              : uiText("使用已登录的 Chrome，无需密钥或模型")}
         </span>
         {result?.edition?.design && (
           <span>
-            {result.edition.mapped ? "已还原画布布局" : "已自动排列画布"}
+            {result.edition.mapped
+              ? uiText("已还原画布布局")
+              : uiText("已自动排列画布")}
             {result.edition.links != null
-              ? " · 已修复 " +
+              ? uiText(" · 已修复 ") +
                 result.edition.links +
-                " 处跳转，详见离线源码.zip"
+                uiText(" 处跳转，详见离线源码.zip")
               : result.edition.mapped
-                ? " · 未生成独立离线源码，原始文件已保留"
+                ? uiText(" · 未生成独立离线源码，原始文件已保留")
                 : ""}
           </span>
         )}
@@ -327,23 +337,25 @@ export function ChromeExport({ body }: { body: string }) {
           disabled={!job}
           onClick={() =>
             void api("cancelWebImport", { mid: 0, jobId: job?.id }).catch(
-              (reason) => setError(String(reason)),
+              (reason) => setError(feedback(String(reason))),
             )
           }
         >
-          停止
+          {uiText("停止")}
         </button>
       ) : result ? (
         <>
           {result.edition?.design && !result.edition.mapped && (
             <button
               type="button"
-              title="选择含原坐标和分组的参考画布 HTML。仅在本机保存匹配布局和离线样式，页面仍取自本次导出。"
+              title={uiText(
+                "选择含原坐标和分组的参考画布 HTML。仅在本机保存匹配布局和离线样式，页面仍取自本次导出。",
+              )}
               disabled={applying}
               onClick={() => void applyLayout()}
             >
               <LayoutTemplate />
-              {applying ? "匹配中…" : "套用参考画布"}
+              {applying ? uiText("匹配中…") : uiText("套用参考画布")}
             </button>
           )}
           {result.offline && (
@@ -354,7 +366,7 @@ export function ChromeExport({ body }: { body: string }) {
               }
             >
               <PanelsTopLeft />
-              预览
+              {uiText("预览")}
             </button>
           )}
           <button
@@ -362,22 +374,24 @@ export function ChromeExport({ body }: { body: string }) {
             title={result.folder}
             onClick={() =>
               void api("quickStitchFolder", { receipt: result.receipt }).catch(
-                (reason) => setError(String(reason)),
+                (reason) => setError(feedback(String(reason))),
               )
             }
           >
             <FolderOpen />
-            打开目录
+            {uiText("打开目录")}
           </button>
           {project && (
             <button
               type="button"
               disabled={applying}
-              title="在 Chrome 中重新全选并下载，不读取上次的文件"
+              title={uiText("在 Chrome 中重新全选并下载，不读取上次的文件")}
               onClick={() => void start(project)}
             >
               <RefreshCw />
-              {project === result.projectId ? "重新导出" : "导出当前项目"}
+              {project === result.projectId
+                ? uiText("重新导出")
+                : uiText("导出当前项目")}
             </button>
           )}
         </>
@@ -386,10 +400,11 @@ export function ChromeExport({ body }: { body: string }) {
           <button
             type="button"
             className="primary"
-            title={tip}
+            title={uiText(tip)}
             onClick={() => void start(project)}
           >
-            <Download />用 Chrome 导出全部页面
+            <Download />
+            {uiText("用 Chrome 导出全部页面")}
           </button>
           <ChromeDirectory disabled={false} />
         </>
@@ -397,7 +412,7 @@ export function ChromeExport({ body }: { body: string }) {
       {!running && (
         <button
           type="button"
-          aria-label="收起 Stitch 导出"
+          aria-label={uiText("收起 Stitch 导出")}
           onClick={() => dismiss(true)}
         >
           <X />

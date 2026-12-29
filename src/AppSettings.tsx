@@ -13,7 +13,12 @@ import {
   Monitor,
   ListEnd,
   CornerUpLeft,
+  ShieldCheck,
+  LifeBuoy,
 } from "lucide-react";
+import { LanguageChoice } from "./Welcome";
+import { PrivacySettings, SupportSettings } from "./SupportSettings";
+import { uiText, tr } from "./language";
 import desktop from "../src-tauri/tauri.conf.json" with { type: "json" };
 import type { FollowupMode } from "./followups";
 import { Control } from "./control";
@@ -31,7 +36,9 @@ export type SettingsSection =
   | "prices"
   | "network"
   | "account"
-  | "data";
+  | "data"
+  | "privacy"
+  | "support";
 const sections = [
   {
     id: "general",
@@ -79,7 +86,19 @@ const sections = [
     id: "data",
     label: "数据管理",
     icon: Database,
-    description: "导入旧工作区，补齐已导入的成果。",
+    description: "备份、恢复或迁移本机数据。",
+  },
+  {
+    id: "privacy",
+    label: "隐私与权限",
+    icon: ShieldCheck,
+    description: "了解数据去向，管理工具权限。",
+  },
+  {
+    id: "support",
+    label: "帮助与反馈",
+    icon: LifeBuoy,
+    description: "检查更新，查看使用说明和诊断报告。",
   },
 ] as const;
 const controlTabs = { tools: 0, usage: 1, prices: 2, network: 3, account: 4 };
@@ -95,9 +114,11 @@ export function AppSettings({
   onDetails,
   projectFollowup,
   onProjectFollowup,
+  replay,
   ...shared
 }: Shared & {
   initial?: SettingsSection;
+  replay: () => void;
   model: string;
   choose: (id: string) => void;
   signIn: (id: string) => void;
@@ -112,9 +133,9 @@ export function AppSettings({
   const [accountId, selectAccount] = useState(model);
   const current = sections.find((item) => item.id === section)!;
   return (
-    <Modal title="设置" close={shared.close} wide>
+    <Modal title={uiText("设置")} close={shared.close} wide>
       <div className="appSettings">
-        <nav className="appSettingsNav" aria-label="设置分类">
+        <nav className="appSettingsNav" aria-label={uiText("设置分类")}>
           {sections.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
@@ -125,7 +146,7 @@ export function AppSettings({
               onClick={() => navigate(id)}
             >
               <Icon />
-              <span>{label}</span>
+              <span>{uiText(label)}</span>
             </button>
           ))}
           <small className="appSettingsVersion">
@@ -134,26 +155,38 @@ export function AppSettings({
         </nav>
         <div className="appSettingsMain" data-settings-page={section}>
           <div className="appSettingsHeading">
-            <h3>{current.label}</h3>
-            <p>{current.description}</p>
+            <h3>{uiText(current.label)}</h3>
+            <p>{uiText(current.description)}</p>
           </div>
           {section === "general" ? (
             <div className="appGeneral">
               <section className="appPreference">
                 <div>
-                  <strong>外观</strong>
-                  <p>窗口和标题栏一起切换。</p>
+                  <strong>{tr("界面语言", "Display language")}</strong>
+                  <p>
+                    {tr(
+                      "切换语言不会翻译你的对话和文件。",
+                      "Your conversations and files stay in their original language.",
+                    )}
+                  </p>
+                </div>
+                <LanguageChoice />
+              </section>
+              <section className="appPreference">
+                <div>
+                  <strong>{uiText("外观")}</strong>
+                  <p>{uiText("窗口和标题栏一起切换。")}</p>
                 </div>
                 <div
                   className="appearanceChoices"
                   role="group"
-                  aria-label="外观"
+                  aria-label={uiText("外观")}
                 >
                   {(
                     [
-                      ["system", "跟随系统", Monitor],
-                      ["light", "浅色", Sun],
-                      ["dark", "深色", Moon],
+                      ["system", uiText("跟随系统"), Monitor],
+                      ["light", uiText("浅色"), Sun],
+                      ["dark", uiText("深色"), Moon],
                     ] as const
                   ).map(([value, label, Icon]) => (
                     <button
@@ -172,14 +205,18 @@ export function AppSettings({
               </section>
               <section className="appPreference">
                 <div>
-                  <strong>回复统计</strong>
-                  <p>在回复上方显示模型、Token 和耗时。用量记录始终保留。</p>
+                  <strong>{uiText("回复统计")}</strong>
+                  <p>
+                    {uiText(
+                      "在回复上方显示模型、Token 和耗时。用量记录始终保留。",
+                    )}
+                  </p>
                 </div>
                 <button
                   type="button"
                   className="appSettingsSwitch"
                   role="switch"
-                  aria-label="显示回复统计"
+                  aria-label={uiText("显示回复统计")}
                   aria-checked={details}
                   onClick={() => onDetails(!details)}
                 >
@@ -188,23 +225,25 @@ export function AppSettings({
               </section>
               <section className="appPreference projectFollowupSetting">
                 <div>
-                  <strong>项目任务进行时按 Enter</strong>
+                  <strong>{uiText("项目任务进行时按 Enter")}</strong>
                   <p>
                     {projectFollowup === "queue"
-                      ? "当前任务完成后再发送。"
-                      : "将新要求加入当前任务，尚未执行的旧提议会失效。"}
-                    普通对话始终排队。
+                      ? uiText("当前任务完成后再发送。")
+                      : uiText(
+                          "将新要求加入当前任务，尚未执行的旧提议会失效。",
+                        )}
+                    {uiText("普通对话始终排队。")}
                   </p>
                 </div>
                 <div
                   className="appearanceChoices"
                   role="group"
-                  aria-label="项目追问方式"
+                  aria-label={uiText("项目追问方式")}
                 >
                   {(
                     [
-                      ["queue", "排队发送", ListEnd],
-                      ["steer", "补充本轮", CornerUpLeft],
+                      ["queue", uiText("排队发送"), ListEnd],
+                      ["steer", uiText("补充本轮"), CornerUpLeft],
                     ] as const
                   ).map(([value, label, Icon]) => (
                     <button
@@ -222,30 +261,32 @@ export function AppSettings({
                 </div>
               </section>
               <div className="appSettingsShortcuts">
-                <strong>快捷键</strong>
+                <strong>{uiText("快捷键")}</strong>
                 <p>
-                  <span>发送消息</span>
+                  <span>{uiText("发送消息")}</span>
                   <kbd>Enter</kbd>
                 </p>
                 <p>
-                  <span>消息换行</span>
+                  <span>{uiText("消息换行")}</span>
                   <kbd>Shift + Enter</kbd>
                 </p>
                 <p>
                   <span>
-                    项目追问时临时
-                    {projectFollowup === "queue" ? "补充本轮" : "排队发送"}
+                    {uiText("项目追问时临时")}
+                    {projectFollowup === "queue"
+                      ? uiText("补充本轮")
+                      : uiText("排队发送")}
                   </span>
                   <kbd>
                     {navigator.platform.includes("Mac") ? "⌘" : "Ctrl + "}Enter
                   </kbd>
                 </p>
                 <p>
-                  <span>新建对话</span>
+                  <span>{uiText("新建对话")}</span>
                   <kbd>Ctrl + N</kbd>
                 </p>
                 <p>
-                  <span>搜索会话</span>
+                  <span>{uiText("搜索会话")}</span>
                   <kbd>Ctrl + K</kbd>
                 </p>
               </div>
@@ -264,6 +305,18 @@ export function AppSettings({
             />
           ) : section === "data" ? (
             <DataSettings refresh={shared.refresh} info={shared.info} />
+          ) : section === "privacy" ? (
+            <PrivacySettings
+              openTools={() => navigate("tools")}
+              openData={() => navigate("data")}
+            />
+          ) : section === "support" ? (
+            <SupportSettings
+              info={shared.info}
+              connect={() => navigate("models")}
+              privacy={() => navigate("privacy")}
+              replay={replay}
+            />
           ) : (
             <Control
               {...shared}

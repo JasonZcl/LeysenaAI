@@ -1,3 +1,4 @@
+import { uiText } from "./language";
 import {
   memo,
   useSyncExternalStore,
@@ -25,14 +26,14 @@ export function ChatTimeline(
     <div className="messages">
       {state.status === "failed" ? (
         <div className="commandStatus" role="alert">
-          会话暂时无法显示。
+          {uiText("会话暂时无法显示。")}
           <button type="button" className="textlink" onClick={timeline.retry}>
-            重新加载
+            {uiText("重新加载")}
           </button>
         </div>
       ) : (
         <div className="commandStatus" role="status">
-          正在加载会话…
+          {uiText("正在加载会话…")}
         </div>
       )}
     </div>
@@ -57,7 +58,7 @@ export const Message = memo(function Message({
       {body}
       {state.status === "failed" && (
         <button type="button" className="textlink" onClick={markdown.retry}>
-          重新加载排版
+          {uiText("重新加载排版")}
         </button>
       )}
     </div>
@@ -78,16 +79,16 @@ function deferredView<P extends { close: () => void }>(
     const notice =
       state.status === "failed" ? (
         <div role="alert">
-          此功能暂时无法加载。
+          {uiText("此功能暂时无法加载。")}
           <button type="button" className="textlink" onClick={feature.retry}>
-            重新加载
+            {uiText("重新加载")}
           </button>
         </div>
       ) : (
-        <small role="status">正在加载…</small>
+        <small role="status">{uiText("正在加载…")}</small>
       );
     return dialogTitle ? (
-      <Modal title={dialogTitle} close={props.close}>
+      <Modal title={uiText(dialogTitle)} close={props.close}>
         {notice}
       </Modal>
     ) : (

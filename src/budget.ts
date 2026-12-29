@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 import { useState, useEffect } from "react";
 import { api, type Profile } from "./core";
 import { usageRange as range, type UsageRow as Row } from "./usage";
@@ -93,15 +94,19 @@ export function useBudget(tick: number, p?: Profile) {
           }, 0);
           if (total >= budget * 0.8)
             messages.push(
-              (key === "all" ? "本月" : key === id ? "当前连接" : "服务商") +
-                "预算已用 " +
+              (key === "all"
+                ? uiText("本月")
+                : key === id
+                  ? uiText("当前连接")
+                  : uiText("服务商")) +
+                uiText("预算已用 ") +
                 Math.floor((total / budget) * 100) +
                 "%",
             );
         }
         set(messages.join(" · "));
       } catch {
-        if (active) set("预算提醒暂不可用");
+        if (active) set(uiText("预算提醒暂不可用"));
       }
     }
     void loadBudget();

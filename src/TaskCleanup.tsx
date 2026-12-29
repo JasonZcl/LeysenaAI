@@ -1,3 +1,5 @@
+import { feedback } from "./native-feedback";
+import { uiText, language } from "./language";
 import { useState } from "react";
 import { Pin, Settings2, Trash2 } from "lucide-react";
 import { api, type Task } from "./core";
@@ -43,7 +45,7 @@ export function TaskPinButton({
 }: Controls & { task: Task }) {
   const [busy, setBusy] = useState(false);
   const pinned = !!task.pinned;
-  const label = pinned ? "取消置顶" : "置顶任务";
+  const label = pinned ? uiText("取消置顶") : uiText("置顶任务");
   async function toggle() {
     if (busy) return;
     setBusy(true);
@@ -55,9 +57,13 @@ export function TaskPinButton({
         pinned: !pinned,
       });
       refresh();
-      info(pinned ? "已取消置顶，任务将按清理规则保留" : "任务已置顶，不会被清理");
+      info(
+        pinned
+          ? uiText("已取消置顶，任务将按清理规则保留")
+          : uiText("任务已置顶，不会被清理"),
+      );
     } catch (error) {
-      info("设置任务置顶失败：" + String(error));
+      info(uiText("设置任务置顶失败：") + feedback(String(error)));
       refresh();
     } finally {
       setBusy(false);
@@ -69,7 +75,7 @@ export function TaskPinButton({
       className="taskPinButton"
       aria-label={label}
       aria-pressed={pinned}
-      title={pinned ? "取消置顶" : "置顶任务，永久保留"}
+      title={pinned ? uiText("取消置顶") : uiText("置顶任务，永久保留")}
       disabled={busy}
       onClick={() => void toggle()}
     >
@@ -102,7 +108,7 @@ export function TaskCleanupButton({ refresh, info }: Controls) {
     try {
       update(await api<CleanupSummary>("taskCleanup"));
     } catch (error) {
-      info("读取任务清理设置失败：" + String(error));
+      info(uiText("读取任务清理设置失败：") + feedback(String(error)));
     } finally {
       setBusy(false);
     }
@@ -116,9 +122,9 @@ export function TaskCleanupButton({ refresh, info }: Controls) {
         policy: draft,
       });
       update(result);
-      info("任务清理规则已保存");
+      info(uiText("任务清理规则已保存"));
     } catch (error) {
-      info("保存任务清理设置失败：" + String(error));
+      info(uiText("保存任务清理设置失败：") + feedback(String(error)));
     } finally {
       setBusy(false);
     }
@@ -132,19 +138,22 @@ export function TaskCleanupButton({ refresh, info }: Controls) {
       const current = await api<CleanupSummary>("taskCleanup");
       update(current);
       if (!samePolicy(draft, current.policy)) {
-        info("清理规则已更新，请重新核对后再清理");
+        info(uiText("清理规则已更新，请重新核对后再清理"));
         return;
       }
       if (!current.eligible) {
-        info("目前没有符合清理条件的任务");
+        info(uiText("目前没有符合清理条件的任务"));
         return;
       }
       const accepted = await confirm(
-        `当前有 ${current.eligible} 条任务已超过保留期限。将按已保存的规则清理整个任务中心，不受当前搜索和筛选条件限制。\n\n置顶及未结束的任务会保留。不会删除聊天记录、成果文件、项目源码或定时任务运行历史。`,
+        uiText(
+          "当前有 {0} 条任务已超过保留期限。将按已保存的规则清理整个任务中心，不受当前搜索和筛选条件限制。\n\n置顶及未结束的任务会保留。不会删除聊天记录、成果文件、项目源码或定时任务运行历史。",
+          current.eligible,
+        ),
         {
-          title: "清理过期任务？",
-          confirmLabel: "确认清理",
-          cancelLabel: "取消",
+          title: uiText("清理过期任务？"),
+          confirmLabel: uiText("确认清理"),
+          cancelLabel: uiText("取消"),
           tone: "danger",
         },
       );
@@ -154,9 +163,9 @@ export function TaskCleanupButton({ refresh, info }: Controls) {
       });
       update(result);
       refresh();
-      info(`已清理 ${result.last?.count ?? 0} 条过期任务`);
+      info(uiText("已清理 {0} 条过期任务", result.last?.count ?? 0));
     } catch (error) {
-      info("清理任务失败：" + String(error));
+      info(uiText("清理任务失败：") + feedback(String(error)));
     } finally {
       setBusy(false);
     }
@@ -168,13 +177,17 @@ export function TaskCleanupButton({ refresh, info }: Controls) {
         type="button"
         disabled={busy}
         onClick={() => void open()}
-        title="设置任务保留时间或手动清理过期任务"
+        title={uiText("设置任务保留时间或手动清理过期任务")}
       >
         <Settings2 aria-hidden="true" />
-        清理设置
+        {uiText("清理设置")}
       </button>
       {summary && draft && (
-        <Modal title="任务清理设置" close={close} className="taskCleanupDialog">
+        <Modal
+          title={uiText("任务清理设置")}
+          close={close}
+          className="taskCleanupDialog"
+        >
           <div className="taskCleanupContent">
             <label className="taskCleanupToggle">
               <input
@@ -186,13 +199,15 @@ export function TaskCleanupButton({ refresh, info }: Controls) {
                 }
               />
               <span>
-                <b>自动清理过期任务</b>
-                <small>每 24 小时清理一次，应用启动时检查是否需要补清理。</small>
+                <b>{uiText("自动清理过期任务")}</b>
+                <small>
+                  {uiText("每 24 小时清理一次，应用启动时检查是否需要补清理。")}
+                </small>
               </span>
             </label>
             <div className="taskCleanupRules">
               <div className="taskCleanupHeading">
-                <b>任务保留时间</b>
+                <b>{uiText("任务保留时间")}</b>
                 <button
                   type="button"
                   disabled={busy}
@@ -200,47 +215,69 @@ export function TaskCleanupButton({ refresh, info }: Controls) {
                     setDraft({ ...draft, done: 7, stopped: 3, failed: 15 })
                   }
                 >
-                  恢复默认天数
+                  {uiText("恢复默认天数")}
                 </button>
               </div>
               {fields.map(([key, label, defaultDays]) => (
                 <label key={key} className="taskCleanupRule">
-                  <span>{label}</span>
+                  <span>{uiText(label)}</span>
                   <input
                     type="number"
                     min={1}
                     max={3650}
                     step={1}
                     required
-                    aria-label={`${label}保留天数`}
+                    aria-label={uiText("{0}保留天数", uiText(label))}
                     aria-invalid={!validDays(draft[key])}
                     value={draft[key] || ""}
                     placeholder={String(defaultDays)}
                     disabled={busy}
                     onChange={(event) =>
-                      setDraft({ ...draft, [key]: Number(event.currentTarget.value) })
+                      setDraft({
+                        ...draft,
+                        [key]: Number(event.currentTarget.value),
+                      })
                     }
                   />
-                  <span>天</span>
+                  <span>{uiText("天")}</span>
                 </label>
               ))}
               {!valid && (
                 <small className="taskCleanupError" role="alert">
-                  保留时间必须是 1 至 3650 天的整数。
+                  {uiText("保留时间必须是 1 至 3650 天的整数。")}
                 </small>
               )}
             </div>
             <div className="taskCleanupNotice">
-              <b>以下任务不会被清理</b>
-              <p>已置顶、进行中、等待中、已暂停、部分完成和已跳过的任务。</p>
-              <p>只从任务中心移除过期记录，不删除聊天记录、成果文件、项目源码和定时任务运行历史。</p>
+              <b>{uiText("以下任务不会被清理")}</b>
+              <p>
+                {uiText(
+                  "已置顶、进行中、等待中、已暂停、部分完成和已跳过的任务。",
+                )}
+              </p>
+              <p>
+                {uiText(
+                  "只从任务中心移除过期记录，不删除聊天记录、成果文件、项目源码和定时任务运行历史。",
+                )}
+              </p>
             </div>
             <div className="taskCleanupStatus" aria-live="polite">
-              <b>{dirty ? "保存规则后重新计算过期数量" : `当前可清理 ${summary.eligible} 条任务`}</b>
+              <b>
+                {dirty
+                  ? uiText("保存规则后重新计算过期数量")
+                  : uiText("当前可清理 {0} 条任务", summary.eligible)}
+              </b>
               <small>
                 {summary.last
-                  ? `上次${summary.last.automatic ? "自动" : "手动"}清理：${new Date(summary.last.at).toLocaleString("zh-CN", { hour12: false })} · ${summary.last.count} 条`
-                  : "尚未执行清理"}
+                  ? uiText(
+                      "上次{0}清理：{1} · {2} 条",
+                      summary.last.automatic ? uiText("自动") : uiText("手动"),
+                      new Date(summary.last.at).toLocaleString(language(), {
+                        hour12: false,
+                      }),
+                      summary.last.count,
+                    )
+                  : uiText("尚未执行清理")}
               </small>
             </div>
           </div>
@@ -248,15 +285,19 @@ export function TaskCleanupButton({ refresh, info }: Controls) {
             <button
               type="button"
               disabled={busy || dirty || !valid}
-              title={dirty ? "请先保存清理规则" : "检查并清理已过期的任务"}
+              title={
+                dirty
+                  ? uiText("请先保存清理规则")
+                  : uiText("检查并清理已过期的任务")
+              }
               onClick={() => void clean()}
             >
               <Trash2 aria-hidden="true" />
-              立即清理
+              {uiText("立即清理")}
             </button>
             <div className="grow" />
             <button type="button" disabled={busy} onClick={close}>
-              关闭
+              {uiText("关闭")}
             </button>
             <button
               type="button"
@@ -264,7 +305,7 @@ export function TaskCleanupButton({ refresh, info }: Controls) {
               disabled={busy || !dirty || !valid}
               onClick={() => void save()}
             >
-              保存设置
+              {uiText("保存设置")}
             </button>
           </footer>
         </Modal>

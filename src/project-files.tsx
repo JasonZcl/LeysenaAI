@@ -1,3 +1,4 @@
+import { uiText } from "./language";
 import { memo, useId, useState } from "react";
 import { ChevronRight, FileDiff, RotateCcw } from "lucide-react";
 import { structuredPatch } from "diff";
@@ -21,10 +22,10 @@ export const FileDiffBody = memo(function FileDiffBody({
     return (
       <p className="projectRunHint">
         {before == null
-          ? "新增空文件"
+          ? uiText("新增空文件")
           : after == null
-            ? "删除空文件"
-            : "文件内容没有变化"}
+            ? uiText("删除空文件")
+            : uiText("文件内容没有变化")}
       </p>
     );
   const patch =
@@ -40,12 +41,14 @@ export const FileDiffBody = memo(function FileDiffBody({
   ) {
     return (
       <div className="projectRunFullFiles">
-        <small>差异较大，可分别查看改动前后的文件。</small>
+        <small>{uiText("差异较大，可分别查看改动前后的文件。")}</small>
         {[before, after].map((text, i) => (
           <details key={i}>
-            <summary>{i ? "修改后" : "修改前"}</summary>
+            <summary>{i ? uiText("修改后") : uiText("修改前")}</summary>
             <pre className="projectRunOutput">
-              {text == null ? "（文件不存在）" : text || "（空文件）"}
+              {text == null
+                ? uiText("（文件不存在）")
+                : text || uiText("（空文件）")}
             </pre>
           </details>
         ))}
@@ -58,7 +61,7 @@ export const FileDiffBody = memo(function FileDiffBody({
       className="projectPatch"
       tabIndex={0}
       role="region"
-      aria-label={path + " 的差异"}
+      aria-label={path + uiText(" 的差异")}
     >
       {patch.hunks.map((hunk, index) => {
         let oldLine = hunk.oldStart,
@@ -70,7 +73,7 @@ export const FileDiffBody = memo(function FileDiffBody({
               if (marker === "\\")
                 return (
                   <div key={i} className="projectPatchNote">
-                    文件末尾没有换行
+                    {uiText("文件末尾没有换行")}
                   </div>
                 );
               return (
@@ -94,11 +97,15 @@ function LineCounts({
   removed,
 }: Pick<ProjectChangeSummary, "added" | "removed">) {
   if (added == null || removed == null)
-    return <small title="文件太大或差异计算超时">未统计行数</small>;
+    return (
+      <small title={uiText("文件太大或差异计算超时")}>
+        {uiText("未统计行数")}
+      </small>
+    );
   return (
     <span
       className="projectCounts"
-      aria-label={`新增 ${added} 行，删除 ${removed} 行`}
+      aria-label={uiText("新增 {0} 行，删除 {1} 行", added, removed)}
     >
       <span>+{added.toLocaleString()}</span>
       <span>-{removed.toLocaleString()}</span>
@@ -134,11 +141,13 @@ export function ProjectFiles({
     );
   if (!files.length) return null;
   return (
-    <section className="projectFiles" aria-label="本轮文件改动">
+    <section className="projectFiles" aria-label={uiText("本轮文件改动")}>
       <header>
         <FileDiff aria-hidden="true" />
         <div className="projectFilesTitle">
-          <strong>已编辑 {files.length} 个文件</strong>
+          <strong>
+            {uiText("已编辑")} {files.length} {uiText("个文件")}
+          </strong>
           <LineCounts added={added} removed={removed} />
         </div>
         {canUndo && (
@@ -147,9 +156,9 @@ export function ProjectFiles({
             disabled={pending}
             onClick={onUndo}
             data-action="undo-turn"
-            title="撤销本轮项目工具写入的文件"
+            title={uiText("撤销本轮项目工具写入的文件")}
           >
-            {pending ? "撤销中…" : "撤销"}
+            {pending ? uiText("撤销中…") : uiText("撤销")}
             <RotateCcw aria-hidden="true" />
           </button>
         )}
@@ -163,7 +172,7 @@ export function ProjectFiles({
             setExpanded(showingAll ? [] : files.map((f) => f.path));
           }}
         >
-          {showingAll ? "收起更改" : "查看更改"}
+          {showingAll ? uiText("收起更改") : uiText("查看更改")}
         </button>
       </header>
       {error && (
@@ -186,11 +195,11 @@ export function ProjectFiles({
                 <ChevronRight aria-hidden="true" />
                 <span className="projectFilePath">{file.path}</span>
                 {file.patches?.length ? (
-                  <small>分段</small>
+                  <small>{uiText("分段")}</small>
                 ) : file.before == null ? (
-                  <small>新增</small>
+                  <small>{uiText("新增")}</small>
                 ) : file.after == null ? (
-                  <small>删除</small>
+                  <small>{uiText("删除")}</small>
                 ) : null}
                 <LineCounts added={file.added} removed={file.removed} />
               </button>
@@ -198,7 +207,9 @@ export function ProjectFiles({
                 (file.patches?.length ? (
                   <>
                     <small>
-                      文件在步骤间发生过其他改动，以下只列出本轮写入的差异。
+                      {uiText(
+                        "文件在步骤间发生过其他改动，以下只列出本轮写入的差异。",
+                      )}
                     </small>
                     {file.patches.map((patch, i) => (
                       <FileDiffBody key={i} change={patch} />
@@ -212,7 +223,9 @@ export function ProjectFiles({
         })}
         {expanded.length > 0 && hasCommands && (
           <small className="projectFilesScope">
-            仅统计项目工具写入的文件。终端命令产生的改动不在统计和撤销范围内。
+            {uiText(
+              "仅统计项目工具写入的文件。终端命令产生的改动不在统计和撤销范围内。",
+            )}
           </small>
         )}
       </div>
@@ -232,7 +245,9 @@ export function ProjectFiles({
             setAll(!all);
           }}
         >
-          {all ? "收起文件列表" : `再显示 ${files.length - 3} 个文件`}
+          {all
+            ? uiText("收起文件列表")
+            : uiText("再显示 {0} 个文件", files.length - 3)}
           <ChevronRight aria-hidden="true" />
         </button>
       )}

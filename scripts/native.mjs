@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   buildsNsis,
   buildWindowsPackage,
+  releaseRustflags,
   runTauri,
 } from "./windows-package.mjs";
 
@@ -46,6 +47,14 @@ if (process.platform === "win32" && existsSync(vsPath)) {
 }
 
 const [tool, ...args] = process.argv.slice(2);
+if (
+  process.platform === "win32" &&
+  ((tool === "tauri" &&
+    (buildsNsis(args) || (args[0] === "build" && args[1] === "--no-bundle"))) ||
+    (tool === "cargo" && args[0] === "test" && args.includes("--release")))
+) {
+  env.CARGO_ENCODED_RUSTFLAGS = releaseRustflags(root, env);
+}
 // Smoke tests embed their own frontend. Running them must never replace the
 // normal dist/ or leave a later release build pointing at the test driver.
 if (

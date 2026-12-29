@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "./core";
 
@@ -69,7 +70,7 @@ export function useRows<T>(op: string, params: object, tick: number) {
               request,
               rows: previous?.rows ?? [],
               more: previous?.more ?? false,
-              error: message || "列表加载失败",
+              error: message || uiText("列表加载失败"),
             };
           });
         }

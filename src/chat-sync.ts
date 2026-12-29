@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 import type { Msg } from "./core";
 import type { ActiveChat } from "./sidebar-activity";
 
@@ -22,7 +23,7 @@ export function messageReader(
           // before the finally block clears it for the next attempt.
           await Promise.resolve();
           if (!closed && !dirty)
-            publish(undefined, String(e || "暂时无法读取消息"));
+            publish(undefined, String(e || uiText("暂时无法读取消息")));
           continue;
         }
         if (!closed) publish(rows, "");

@@ -5,10 +5,12 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
-import { providers, loginNames, agentInfo } from "../src/providers.ts";
+import { allConnections } from "../src/compatibility.ts";
+import { providers } from "../src/providers.ts";
 
 import {
   initialImage,
+  plannedSearchRestriction,
   nativeCompute,
   toolVendor,
   toolRestriction,
@@ -17,22 +19,13 @@ import directory from "../src-tauri/tool-providers.json" with { type: "json" };
 
 const png = "iVBORw0KGgo="; // only the PNG signature, enough to test dispatch
 const tests = new Map();
-const scheduleProfiles = [
-  ...providers.map(({ id, protocol, url }) => ({
-    id,
-    protocol,
-    url: url || "https://custom.invalid/v1",
-  })),
-  ...Object.keys(loginNames).map((name) => {
-    const id = "login-" + name;
-    if (Object.hasOwn(agentInfo, name))
-      return { id, protocol: "acp", url: "acp://" + name };
-    const provider = providers.find(
-      (p) => p.id === (name === "chatgpt" ? "openai" : name),
-    );
-    return { id, protocol: provider.protocol, url: provider.url };
-  }),
-];
+const scheduleProfiles = allConnections().map(({ name, login, profile }) => ({
+  id: login === "chatgpt" ? "login-chatgpt" : name.replaceAll("/", "-"),
+  url: profile.url || "https://custom.invalid/v1",
+  protocol: profile.protocol,
+  model: "base",
+  member: profile.member,
+}));
 let plans;
 // Exercise alternate base URLs and protocol choices separately from the
 // presets. These examples never become saved connections.
@@ -654,14 +647,29 @@ async function run() {
     const [status] = await once(rust, "close");
     assert.equal(status, 0, output);
     plans = JSON.parse(output.match(/LEY_PLANS (\[[^\r\n]+\])/)[1]);
-    assert.equal(plans.length, scheduleProfiles.length * 3);
+    const planned = new Set();
+    for (const { id } of scheduleProfiles)
+      for (const service of ["", ...scheduleProfiles.map((p) => p.id)])
+        planned.add(JSON.stringify([id, service]));
+    assert.equal(plans.length, planned.size);
     for (const row of plans) {
-      const profile = scheduleProfiles.find((p) => p.id === row.id);
-      if (profile.protocol === "acp") assert.match(row.error, /官方客户端/);
-      else if (row.kind === "external" && row.id === "login-chatgpt")
+      const main = scheduleProfiles.find((p) => p.id === row.id);
+      const target = row.service
+        ? scheduleProfiles.find((p) => p.id === row.service)
+        : main;
+      const tag = JSON.stringify([row.id, row.service]);
+      assert.ok(planned.delete(tag), tag);
+      const rejected = row.service
+        ? !!plannedSearchRestriction(main, target, { service: row.service }, {})
+        : main.protocol === "acp";
+      assert.equal(!!row.error, rejected, tag + " frontend vs database");
+      if (main.protocol === "acp" || target.protocol === "acp")
+        assert.match(row.error, /官方客户端/);
+      else if (target.member && main !== target)
         assert.match(row.error, /会员/);
-      else assert.equal(row.error, null, row.id + " " + row.kind);
+      else assert.equal(row.error, null, tag);
     }
+    assert.equal(planned.size, 0);
     for (const row of output.matchAll(/LEY_PROBE ([^\r\n]+)/g)) {
       const result = JSON.parse(row[1]);
       const test = tests.get(result.tag);
@@ -998,7 +1006,8 @@ function check() {
 await run();
 check();
 const invalidPlan = plans.find(
-  (row) => row.id === "login-chatgpt" && row.kind === "external" && !row.error,
+  (row) =>
+    row.service === "login-chatgpt" && row.id !== row.service && !row.error,
 );
 if (process.argv.includes("--json"))
   console.log(

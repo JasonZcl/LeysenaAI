@@ -1,3 +1,5 @@
+import { feedback } from "./native-feedback";
+import { uiText } from "./language";
 import {
   useEffect,
   useLayoutEffect,
@@ -217,12 +219,17 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
 
   const ring = ringSnapshot(snapshot, now);
   const source =
-    snapshot?.sourceLabel || (profile ? connectionLabel(profile) : "尚未连接");
+    feedback(snapshot?.sourceLabel || "") ||
+    (profile ? connectionLabel(profile) : uiText("尚未连接"));
   const title = ring
-    ? `用量概览 · 上次读取${ring.kind === "quota" ? "套餐额度" : "API 限流"}剩余 ${ring.percent}%`
+    ? uiText(
+        "用量概览 · 上次读取{0}剩余 {1}%",
+        ring.kind === "quota" ? uiText("套餐额度") : uiText("API 限流"),
+        ring.percent,
+      )
     : loading
-      ? "正在读取用量…"
-      : "用量概览";
+      ? uiText("正在读取用量…")
+      : uiText("用量概览");
   const balances =
     snapshot?.balances.filter((balance) => Number.isFinite(balance.value)) ||
     [];
@@ -240,7 +247,7 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
   };
   const cost =
     local?.cost == null
-      ? "未估价"
+      ? uiText("未估价")
       : `${number(local.cost * local.scale)} ${local.unit}`;
   const memberSource =
     snapshot?.kind === "member" ||
@@ -259,7 +266,7 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
         ref={trigger}
         type="button"
         className="usageQuickTrigger"
-        aria-label="用量概览"
+        aria-label={uiText("用量概览")}
         title={title}
         aria-busy={loading}
         aria-expanded={open}
@@ -291,13 +298,13 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
             ref={panel}
             className="usageQuickPopover"
             role="group"
-            aria-label="用量概览"
+            aria-label={uiText("用量概览")}
             aria-busy={loading}
             style={position}
           >
             <header className="usageQuickHeader">
               <div>
-                <strong>{profile?.name || "用量概览"}</strong>
+                <strong>{profile?.name || uiText("用量概览")}</strong>
                 <small>
                   {source}
                   {snapshot?.plan ? ` · ${snapshot.plan}` : ""}
@@ -306,8 +313,8 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
               {profile && (
                 <button
                   type="button"
-                  aria-label="刷新用量"
-                  title="刷新额度和用量"
+                  aria-label={uiText("刷新用量")}
+                  title={uiText("刷新额度和用量")}
                   disabled={loading}
                   onClick={() => void read(true)}
                 >
@@ -317,13 +324,13 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
             </header>
             {!profile ? (
               <p className="usageQuickNote">
-                连接模型后，可在这里查看服务额度和本机用量。
+                {uiText("连接模型后，可在这里查看服务额度和本机用量。")}
               </p>
             ) : (
               <>
                 {loading && !snapshot && (
                   <p className="usageQuickNote" role="status">
-                    正在读取用量…
+                    {uiText("正在读取用量…")}
                   </p>
                 )}
                 {(["quota", "rate"] as const).map((kind) => {
@@ -334,10 +341,18 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
                     <section
                       className="usageQuickLimits"
                       key={kind}
-                      aria-label={kind === "quota" ? "套餐额度" : "API 限流"}
+                      aria-label={
+                        kind === "quota"
+                          ? uiText("套餐额度")
+                          : uiText("API 限流")
+                      }
                     >
                       {!(kind === "quota" && snapshot?.kind === "member") && (
-                        <h3>{kind === "quota" ? "套餐额度" : "API 限流"}</h3>
+                        <h3>
+                          {kind === "quota"
+                            ? uiText("套餐额度")
+                            : uiText("API 限流")}
+                        </h3>
                       )}
                       {matching.map((window, index) => {
                         const left = remainingPercent(window, now);
@@ -348,14 +363,18 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
                             data-stale={left == null}
                           >
                             <div className="usageQuickRow">
-                              <span>{window.label}</span>
+                              <span>{feedback(window.label)}</span>
                               <strong>
-                                {left == null ? "待刷新" : `剩余 ${left}%`}
+                                {left == null
+                                  ? uiText("待刷新")
+                                  : uiText("剩余 {0}%", left)}
                               </strong>
                             </div>
                             {left != null && (
                               <progress
-                                aria-label={window.label + "剩余"}
+                                aria-label={
+                                  feedback(window.label) + uiText("剩余")
+                                }
                                 value={left}
                                 max={100}
                               />
@@ -364,7 +383,8 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
                               window.remaining != null &&
                               window.maximum != null && (
                                 <small>
-                                  剩余 {window.remaining} / {window.maximum}
+                                  {uiText("剩余")} {window.remaining} /{" "}
+                                  {window.maximum}
                                 </small>
                               )}
                             {!!window.resetAt &&
@@ -372,8 +392,8 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
                                 <small>
                                   {dateTime(window.resetAt)}{" "}
                                   {window.resetAt <= now
-                                    ? "已到重置时间"
-                                    : "重置"}
+                                    ? uiText("已到重置时间")
+                                    : uiText("重置")}
                                 </small>
                               )}
                           </div>
@@ -383,10 +403,13 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
                   ) : null;
                 })}
                 {!!balances.length && (
-                  <section className="usageQuickBalances" aria-label="账户余额">
+                  <section
+                    className="usageQuickBalances"
+                    aria-label={uiText("账户余额")}
+                  >
                     {balances.map((balance, index) => (
                       <div key={index} className="usageQuickRow">
-                        <span>{balance.label}</span>
+                        <span>{feedback(balance.label)}</span>
                         <strong>
                           {number(balance.value)}
                           {balance.unit ? ` ${balance.unit}` : ""}
@@ -397,7 +420,7 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
                 )}
                 {showCredits && (
                   <div className="usageQuickRow usageQuickCredits">
-                    <span>可用重置次数</span>
+                    <span>{uiText("可用重置次数")}</span>
                     <strong>{resetCredits}</strong>
                   </div>
                 )}
@@ -407,7 +430,12 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
                   </p>
                 )}
                 {!!snapshot?.note && (
-                  <p className="usageQuickNote">{snapshot.note}</p>
+                  <p className="usageQuickNote">
+                    {snapshot.note
+                      .split(/(?<=。) /)
+                      .map(feedback)
+                      .join(" ")}
+                  </p>
                 )}
                 {!loading &&
                   !remoteError &&
@@ -416,69 +444,78 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
                   !balances.length &&
                   !snapshot.note && (
                     <p className="usageQuickNote">
-                      此连接暂未提供可读取的服务额度。
+                      {uiText("此连接暂未提供可读取的服务额度。")}
                     </p>
                   )}
                 {local && (
                   <section
                     className={`usageQuickLocal${compactLocal ? " usageQuickLocalCompact" : ""}`}
-                    aria-label="本机本月用量"
+                    aria-label={uiText("本机本月用量")}
                   >
                     {compactLocal ? (
-                      <p title={`本机统计 · ${month}`}>
-                        本月 · {number(local.calls)} 次调用 ·{" "}
+                      <p title={uiText("本机统计 · {0}", month)}>
+                        {uiText("本月 ·")} {number(local.calls)}{" "}
+                        {uiText("次调用 ·")}{" "}
                         {local.tokens == null
-                          ? "Token 未返回"
-                          : `${local.unreported ? "已上报 " : ""}${number(local.tokens)} Token`}
+                          ? uiText("Token 未返回")
+                          : `${local.unreported ? uiText("已上报 ") : ""}${number(local.tokens)} Token`}
                       </p>
                     ) : (
                       <>
                         <h3>
-                          本机本月 <span>{month}</span>
+                          {uiText("本机本月")} <span>{month}</span>
                         </h3>
                         <div className="usageQuickRow">
-                          <span>调用</span>
-                          <strong>{number(local.calls)} 次</strong>
+                          <span>{uiText("调用")}</span>
+                          <strong>
+                            {number(local.calls)} {uiText("次")}
+                          </strong>
                         </div>
                         <div className="usageQuickRow">
                           <span>
-                            {local.unreported ? "已上报 Token" : "Token"}
+                            {local.unreported
+                              ? uiText("已上报 Token")
+                              : "Token"}
                           </span>
                           <strong>
                             {local.tokens == null
-                              ? "未返回"
+                              ? uiText("未返回")
                               : number(local.tokens)}
                           </strong>
                         </div>
                         {(local.apiCalls > 0 ||
                           (!local.calls && !memberSource)) && (
                           <div className="usageQuickRow">
-                            <span>API 预估费用</span>
+                            <span>{uiText("API 预估费用")}</span>
                             <strong>{cost}</strong>
                           </div>
                         )}
                         {!!local.toolCost && (
                           <small>
-                            含工具费 {number(local.toolCost * local.scale)}{" "}
-                            {local.unit}
+                            {uiText("含工具费")}{" "}
+                            {number(local.toolCost * local.scale)} {local.unit}
                             {local.feeOnly
-                              ? ` · ${local.feeOnly} 次仅计工具费`
+                              ? uiText(" · {0} 次仅计工具费", local.feeOnly)
                               : ""}
                           </small>
                         )}
                         {!!local.members && (
                           <small>
-                            {local.members} 次会员调用不计入 API 费用
+                            {local.members}{" "}
+                            {uiText("次会员调用不计入 API 费用")}
                           </small>
                         )}
                         {(local.unreported > 0 || local.unpriced > 0) && (
                           <small>
                             {[
                               local.unreported
-                                ? `${local.unreported} 次未完整返回 Token`
+                                ? uiText(
+                                    "{0} 次未完整返回 Token",
+                                    local.unreported,
+                                  )
                                 : "",
                               local.unpriced
-                                ? `${local.unpriced} 次未估价`
+                                ? uiText("{0} 次未估价", local.unpriced)
                                 : "",
                             ]
                               .filter(Boolean)
@@ -490,12 +527,14 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
                   </section>
                 )}
                 {localError && (
-                  <p className="usageQuickNote">本机用量暂未读取成功。</p>
+                  <p className="usageQuickNote">
+                    {uiText("本机用量暂未读取成功。")}
+                  </p>
                 )}
                 {snapshot?.observedAt &&
                 Number.isFinite(snapshot.observedAt) ? (
                   <small className="usageQuickUpdated">
-                    服务数据读取于 {dateTime(snapshot.observedAt)}
+                    {uiText("服务数据读取于")} {dateTime(snapshot.observedAt)}
                   </small>
                 ) : null}
               </>
@@ -503,13 +542,13 @@ function ConnectionUsageQuick({ profile, tick, onManage, onConnect }: Props) {
             <footer className="usageQuickActions">
               {profile && (
                 <button type="button" onClick={() => go(onManage)}>
-                  管理用量
+                  {uiText("管理用量")}
                   <ChevronRight />
                 </button>
               )}
               {showConnection && (
                 <button type="button" onClick={() => go(onConnect)}>
-                  {profile ? "连接设置" : "添加连接"}
+                  {profile ? uiText("连接设置") : uiText("添加连接")}
                   <ChevronRight />
                 </button>
               )}

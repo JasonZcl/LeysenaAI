@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 export type UsageRow = {
   day: string;
   provider: string;
@@ -120,7 +121,7 @@ export function usageTrend(
         period === "month"
           ? dateKey(start).slice(0, 7)
           : period === "week" && +start !== +last
-            ? `${start.getDate()}–${last.getDate()} 日`
+            ? uiText("{0}–{1} 日", start.getDate(), last.getDate())
             : `${start.getMonth() + 1}/${start.getDate()}`,
       value: 0,
       incomplete: false,
@@ -172,28 +173,36 @@ export function usageTrend(
 export function usageDetail(point: UsagePoint, symbol: string, scale: number) {
   const date =
     point.start === point.end ? point.start : `${point.start} – ${point.end}`;
-  if (!point.calls) return `${date}\n暂无调用`;
+  if (!point.calls) return uiText("{0}\n暂无调用", date);
   const calls =
-    `调用 ${point.calls} 次` +
-    (point.members ? ` · 会员 ${point.members} 次` : "");
+    uiText("调用 {0} 次", point.calls) +
+    (point.members ? uiText(" · 会员 {0} 次", point.members) : "");
   const tokens =
     (point.reported || point.partial
-      ? `${point.unreported ? "已上报 " : ""}Token ${point.tokens.toLocaleString()}`
-      : "Token 未返回") +
-    (point.unreported ? ` · ${point.unreported} 次未完整返回` : "") +
-    (point.partial ? `（其中 ${point.partial} 次部分返回）` : "");
+      ? `${point.unreported ? uiText("已上报 ") : ""}Token ${point.tokens.toLocaleString()}`
+      : uiText("Token 未返回")) +
+    (point.unreported ? uiText(" · {0} 次未完整返回", point.unreported) : "") +
+    (point.partial ? uiText("（其中 {0} 次部分返回）", point.partial) : "");
   const cost =
     point.members === point.calls
-      ? "会员调用不计入 API 费用"
+      ? uiText("会员调用不计入 API 费用")
       : (point.priced || point.feeOnly
-          ? `API 预估费用 ${symbol}${(point.cost * scale).toFixed(5)}`
-          : "API 费用未估价") +
+          ? uiText(
+              "API 预估费用 {0}{1}",
+              symbol,
+              (point.cost * scale).toFixed(5),
+            )
+          : uiText("API 费用未估价")) +
         (point.toolCost
-          ? ` · 含工具费 ${symbol}${(point.toolCost * scale).toFixed(5)}`
+          ? uiText(
+              " · 含工具费 {0}{1}",
+              symbol,
+              (point.toolCost * scale).toFixed(5),
+            )
           : "") +
-        (point.feeOnly ? ` · ${point.feeOnly} 次仅计工具费` : "") +
+        (point.feeOnly ? uiText(" · {0} 次仅计工具费", point.feeOnly) : "") +
         (point.unknown > point.feeOnly
-          ? ` · ${point.unknown - point.feeOnly} 次未估价`
+          ? uiText(" · {0} 次未估价", point.unknown - point.feeOnly)
           : "");
   return `${date}\n${calls}\n${tokens}\n${cost}`;
 }

@@ -1,3 +1,5 @@
+import { feedback } from "./native-feedback";
+import { uiText } from "./language";
 import { useRef, useState } from "react";
 import { Paperclip } from "lucide-react";
 import { api } from "./core";
@@ -35,10 +37,10 @@ export function QueuedEditor({
       if (
         !save &&
         dirty &&
-        !(await confirm("将保留这条待发消息原来的内容。", {
-          title: "放弃本次修改？",
-          confirmLabel: "放弃修改",
-          cancelLabel: "继续编辑",
+        !(await confirm(uiText("将保留这条待发消息原来的内容。"), {
+          title: uiText("放弃本次修改？"),
+          confirmLabel: uiText("放弃修改"),
+          cancelLabel: uiText("继续编辑"),
           tone: "danger",
         }))
       )
@@ -54,8 +56,8 @@ export function QueuedEditor({
     } catch (e) {
       // A rejected save must keep the draft available. A stale token after
       // reopening elsewhere must never trap the user inside this dialog.
-      if (save) setError(String(e));
-      else onClose(String(e));
+      if (save) setError(feedback(String(e)));
+      else onClose(feedback(String(e)));
     } finally {
       pending.current = false;
       setSaving(false);
@@ -63,13 +65,13 @@ export function QueuedEditor({
   }
   return (
     <Modal
-      title="编辑待发消息"
+      title={uiText("编辑待发消息")}
       className="queuedEditor"
       close={() => void close(false)}
       descriptionId="queue-edit-hint"
     >
       <textarea
-        aria-label="待发消息正文"
+        aria-label={uiText("待发消息正文")}
         rows={6}
         value={body}
         readOnly={saving}
@@ -92,7 +94,7 @@ export function QueuedEditor({
         }}
       />
       {!!original.attachments.length && (
-        <ul aria-label="保留的附件">
+        <ul aria-label={uiText("保留的附件")}>
           {original.attachments.map((name, index) => (
             <li key={index}>
               <Paperclip aria-hidden="true" />
@@ -103,8 +105,10 @@ export function QueuedEditor({
       )}
       <p id="queue-edit-hint" role="status">
         {reason
-          ? reason + "。保存后需取回再发送。"
-          : "保留原顺序和附件。若本轮在编辑期间结束，队列会暂停，需取回再发送。"}
+          ? feedback(reason) + uiText("。保存后需取回再发送。")
+          : uiText(
+              "保留原顺序和附件。若本轮在编辑期间结束，队列会暂停，需取回再发送。",
+            )}
       </p>
       {error && <p role="alert">{error}</p>}
       <footer>
@@ -113,7 +117,7 @@ export function QueuedEditor({
           disabled={saving}
           onClick={() => void close(false)}
         >
-          取消
+          {uiText("取消")}
         </button>
         <button
           type="button"
@@ -123,7 +127,7 @@ export function QueuedEditor({
           disabled={saving || !canSave}
           onClick={() => void close(true)}
         >
-          {saving ? "保存中…" : "保存修改"}
+          {saving ? uiText("保存中…") : uiText("保存修改")}
         </button>
       </footer>
     </Modal>

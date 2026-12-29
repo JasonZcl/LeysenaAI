@@ -3,7 +3,37 @@ import test from "node:test";
 import {
   buildsNsis,
   buildWindowsPackage,
+  releaseRustflags,
 } from "../scripts/windows-package.mjs";
+
+test("release paths are remapped without splitting build directories or encoded flags", () => {
+  const root = "E:\\工程 文件\\App\\";
+  assert.deepEqual(
+    releaseRustflags(root, {
+      USERPROFILE: "C:\\Users\\Test Name",
+      RUSTFLAGS: "-C  opt-level=s",
+    }).split("\x1f"),
+    [
+      "-C",
+      "opt-level=s",
+      "--remap-path-prefix=E:\\工程 文件\\App=/source",
+      "--remap-path-prefix=C:\\Users\\Test Name\\.cargo=/cargo",
+    ],
+  );
+  assert.deepEqual(
+    releaseRustflags(root, {
+      CARGO_ENCODED_RUSTFLAGS: "-C\x1flink-arg=a b",
+      RUSTFLAGS: "ignored",
+      CARGO_HOME: "D:\\Local Tools\\cargo",
+    }).split("\x1f"),
+    [
+      "-C",
+      "link-arg=a b",
+      "--remap-path-prefix=E:\\工程 文件\\App=/source",
+      "--remap-path-prefix=D:\\Local Tools\\cargo=/cargo",
+    ],
+  );
+});
 
 const built = "       Built application at: E:\\应用\\leysenaai.exe\n";
 const bundling = "     Running makensis to produce E:\\应用\\setup.exe\n";

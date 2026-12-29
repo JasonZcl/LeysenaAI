@@ -1,5 +1,33 @@
 # LeysenaAI 模型兼容性修复与复测
 
+## 0.5.0 邀请试用复核
+
+2026-12-29 · Windows x64 · 仅匿名探测及本地测试
+
+**各模型不具备相同的工具、权限和计费接口。** 应用按连接路径列出可用方式，能另选服务的工具可在 **设置 → 工具与权限** 中单独绑定。使用前在 **设置 → 模型连接 → 连接自检与功能支持** 检查当前型号。运行 `npm run build:site` 后，可离线打开 `release/site/compatibility.html`，选择两种连接逐项比较，也可以只看差异。
+
+| 检查 | 结果和适用范围 |
+| --- | --- |
+| 连接方式 | 17 个预设、18 条账号登录路径、3 种附加自定义协议，共 38 种。经 OpenRouter 登录的不同品牌按实际网关处理。 |
+| 功能说明 | 每种连接核对 22 类功能，共 836 项。用独立的预期表验证功能说明和工具限制，再逐项打开桌面版的 38 种组合。 |
+| 请求与返回 | 35 条协议及别名路径，400 个本地用例，343 次请求被不转发的回环服务接收。未发现缺少工具成功证据却声称成功、绘图携带文字附件或切协议后使用不兼容参数。 |
+| 定时搜索 | 38 种主连接分别搭配跟随主连接及 38 种指定连接，共 1,482 组。1,157 组在内存数据库保存，325 组按限制拒绝。界面预判和实际保存结果一致。 |
+| 公开地址 | 14 个 HTTPS 基础地址收到匿名 HEAD 响应。只验证网络路径，不能由状态码推断授权、余额、模型目录或真实生成能力。详见 [验收记录](PILOT.md)。 |
+
+各层有重复覆盖，不能相加计算真实厂商调用量。测试未登录厂商、未使用个人浏览器或已有设计包，也没有向模型发送生成请求。未验证具体套餐、地区、付费配额、麦克风和实时生成质量。
+
+### 试用时的限制
+
+- 四个 ACP 客户端连接接受文字及提取的文本资料，不能直接看图或执行定时任务。模型列表、登录和客户端内的权限由对应客户端管理。
+- ChatGPT 会员与缺少 API 密钥的会员回退连接，仅支持在同一连接和型号上单独搜索。不可把它们当作其他模型的独立搜索或云端计算服务。
+- 实时语音需要另有可用的 OpenAI 官方 API。主模型缺少绘图、参考图编辑、搜索或云端计算时，可明确指定另一条兼容 API。接收输入的服务可能增加，费用也可能分开计算。
+- 看图、流式、思考或速度选项需具体型号支持。Ollama、LM Studio 和自定义接口还取决于服务端实现。兼容协议不能保证全部扩展可用。
+- 历史、资料管理、已有内容的文档导出、备份和手动浏览在应用侧完成。Stitch 快捷导出依赖 Windows 和已登录的 Chrome。本轮只验证新造的离线页面和模拟服务。
+
+复跑时分别使用 `npm run test:unit`、`npm run test:providers`、`npm run test:chat` 和 `npm run test:canvas`。前端判断见 [兼容规则](src/compatibility.ts)，预期表见 [契约测试](tests/compatibility.test.mjs)，应用内检查见 [试用场景](src/smoke-pilot.ts)。`npm run check:public` 单独联网，不在默认回归内。历史版本的实测数据与本次口径分别保留。
+
+## 0.3.0 至 0.4.0 适配记录
+
 2026-12-28 · Windows x64 · v0.3.0 工作区
 
 **C01 至 C12 已完成修复和本机回归。** 覆盖 17 个连接预设及 6 种账号登录渠道。协议回放使用真实的前端能力判断、Rust 请求适配器和本机模拟响应。未登录模型厂商账号，未发送付费请求，未测试麦克风或实际套餐额度。模型权限、可用地区、模型版本和自定义网关行为仍需在对应环境验证。
@@ -211,7 +239,7 @@
 - 四种 ACP 客户端使用本机账号进行文字会话。客户端请求文件、终端或内部工具时仍会被拒绝。见 [Google Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/)、[Qwen Code 认证](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/)、[Kimi Code 命令说明](https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/reference/kimi-command.md)、[Mistral Vibe 接入说明](https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides)。
 - [Windows 启动器](src-tauri/src/cli.rs) 优先查找原生程序。对于 npm 全局安装的 [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/quickstart/) 和 [Kimi Code](https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/guides/getting-started.md)，也识别已核对的 JavaScript 入口，使用本机 Node.js 单独传递路径和参数。测试用本地临时脚本验证中文、空格和特殊字符路径，未安装或启动真实厂商客户端。
 
-## 本次复测
+## 早期版本复测记录
 
 | 检查 | 结果 | 核对重点 |
 | --- | --- | --- |

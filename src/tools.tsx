@@ -1,3 +1,5 @@
+import { feedback } from "./native-feedback";
+import { uiText } from "./language";
 import {
   automaticCandidate,
   projectConversationPayload,
@@ -43,16 +45,36 @@ import {
 import { Mic, FileCode2 } from "lucide-react";
 import "./project-run.css";
 export const toolLabels: Record<string, string> = {
-  quotes: "行情播报",
-  search: "联网搜索",
-  compute: "数据分析",
-  auto: "智能工具",
-  web: "读取网页",
-  browser: "内置浏览器",
-  image: "绘图与编辑",
-  code: "代码工作区",
-  agent: "项目编程",
-  voice: "实时语音",
+  get quotes() {
+    return uiText("行情播报");
+  },
+  get search() {
+    return uiText("联网搜索");
+  },
+  get compute() {
+    return uiText("数据分析");
+  },
+  get auto() {
+    return uiText("智能工具");
+  },
+  get web() {
+    return uiText("读取网页");
+  },
+  get browser() {
+    return uiText("内置浏览器");
+  },
+  get image() {
+    return uiText("绘图与编辑");
+  },
+  get code() {
+    return uiText("代码工作区");
+  },
+  get agent() {
+    return uiText("项目编程");
+  },
+  get voice() {
+    return uiText("实时语音");
+  },
 };
 export type Tools = Record<string, { id: string; model: string }>;
 export type Review = {
@@ -104,9 +126,11 @@ export async function prepare(
     if (
       mode !== "fullAccess" &&
       !(await confirm(
-        "允许将本轮要求交给 " +
+        uiText("允许将本轮要求交给 ") +
           p.url +
-          " 判断是否需要搜索、计算或两者？可能产生一次额外调用，工具执行前会列出接收方。",
+          uiText(
+            " 判断是否需要搜索、计算或两者？可能产生一次额外调用，工具执行前会列出接收方。",
+          ),
       ))
     )
       return;
@@ -118,13 +142,15 @@ export async function prepare(
     });
     preparation = receipt;
     if (!selected)
-      throw Error("模型未返回工具选择，请重试或手动选择工具。草稿已保留。");
+      throw Error(
+        uiText("模型未返回工具选择，请重试或手动选择工具。草稿已保留。"),
+      );
     const search = selected.includes("search");
     const compute = selected.includes("compute");
     tool = search ? "search" : compute ? "compute" : "";
     if (search && compute) {
       const target = resolve(tools.compute?.id);
-      if (!target) throw Error("计算服务已移除，请重新绑定");
+      if (!target) throw Error(uiText("计算服务已移除，请重新绑定"));
       secondary = {
         id: target.id,
         model: tools.compute?.model || target.model,
@@ -138,7 +164,8 @@ export async function prepare(
   }
   const route = tools[tool];
   const service = resolve(route?.id);
-  if (!service) throw Error("此工具绑定的连接已移除，请在工具与计价重新设置");
+  if (!service)
+    throw Error(uiText("此工具绑定的连接已移除，请在工具与计价重新设置"));
   const serviceModel =
     route?.model ||
     (tool === "image"
@@ -159,7 +186,9 @@ export async function prepare(
     if (invalid) throw Error(invalid);
   }
   if (tool === "image" && !d.body.trim() && !d.images.length)
-    throw Error("请填写绘图提示词或添加参考图，文字附件不会发送给绘图服务。");
+    throw Error(
+      uiText("请填写绘图提示词或添加参考图，文字附件不会发送给绘图服务。"),
+    );
   const agent = scope === "browser" || scope === "web";
   const web = scope === "web";
   const payload = {
@@ -193,8 +222,8 @@ export async function prepare(
     if (!project?.root)
       throw Error(
         project?.kind === "project"
-          ? "请先为当前项目绑定本机代码目录"
-          : "请先进入已绑定代码目录的项目对话",
+          ? uiText("请先为当前项目绑定本机代码目录")
+          : uiText("请先进入已绑定代码目录的项目对话"),
       );
     // Explicit browser tasks keep their browser-only capability boundary.
     // Native checks each action against saved and current permissions.
@@ -208,9 +237,9 @@ export async function prepare(
         if (
           mode !== "fullAccess" &&
           !(await confirm(
-            "允许将候选文件相对路径和本轮要求发给 " +
+            uiText("允许将候选文件相对路径和本轮要求发给 ") +
               p.url +
-              "，让模型选择相关文件？会产生一次额外调用。",
+              uiText("，让模型选择相关文件？会产生一次额外调用。"),
           ))
         )
           return;
@@ -233,15 +262,15 @@ export async function prepare(
       }
     }
     if (!paths.length)
-      throw Error("未找到相关文件，请点代码工作区选择要分析的文件");
+      throw Error(uiText("未找到相关文件，请点代码工作区选择要分析的文件"));
     if (
       (mode !== "fullAccess" || !paths.every(automaticCandidate)) &&
       !(await confirm(
-        "将以下文件作为本轮附件发送至 " +
+        uiText("将以下文件作为本轮附件发送至 ") +
           p.url +
           "（" +
           p.model +
-          "）。请确认不含私密信息。\n\n" +
+          uiText("）。请确认不含私密信息。\n\n") +
           paths.join("\n"),
       ))
     )
@@ -267,14 +296,17 @@ export async function prepare(
     payload.transient.push(...snap.files);
   } else if (tool === "web") {
     const links = [...new Set(webInstruction(d.body).urls)];
-    if (links.length > 2) throw Error("每轮最多读取两个网页");
-    if (!links.length) throw Error("请在正文加入要读取的公开链接");
+    if (links.length > 2) throw Error(uiText("每轮最多读取两个网页"));
+    if (!links.length) throw Error(uiText("请在正文加入要读取的公开链接"));
     if (
       (mode === "ask" ||
         (mode === "assist" &&
           links.some((l) => l.includes("?") || l.startsWith("http:")))) &&
       !(await confirm(
-        "读取以下网页并把正文交给 " + p.url + " 处理？\n" + links.join("\n"),
+        uiText("读取以下网页并把正文交给 ") +
+          p.url +
+          uiText(" 处理？\n") +
+          links.join("\n"),
       ))
     )
       return;
@@ -285,25 +317,27 @@ export async function prepare(
       });
   } else if (tool === "search" && usesRetrieval(service)) {
     payload.searchQuery = await confirmText(
-      "仅将下方检索词发送到 " +
+      uiText("仅将下方检索词发送到 ") +
         service.url +
         "。\n" +
         (secondary
-          ? "计算服务 " +
+          ? uiText("计算服务 ") +
             resolve(secondary.id)?.url +
             "（" +
             secondary.model +
-            "）会收到本轮问题、附件和搜索结果。\n"
+            uiText("）会收到本轮问题、附件和搜索结果。\n")
           : "") +
-        "主模型 " +
+        uiText("主模型 ") +
         p.url +
         "（" +
         p.model +
-        "）会结合原问题、会话上下文、附件和工具结果作答。各服务可能分别计费。",
-      { label: "检索词", value: d.body, limit: 240 },
+        uiText(
+          "）会结合原问题、会话上下文、附件和工具结果作答。各服务可能分别计费。",
+        ),
+      { label: uiText("检索词"), value: d.body, limit: 240 },
       {
-        title: "确认 Kimi 检索词",
-        confirmLabel: secondary ? "搜索并计算" : "搜索并回答",
+        title: uiText("确认 Kimi 检索词"),
+        confirmLabel: secondary ? uiText("搜索并计算") : uiText("搜索并回答"),
       },
     );
     if (!payload.searchQuery) return;
@@ -319,28 +353,30 @@ export async function prepare(
             d.files.length ||
             project))) &&
       !(await confirm(
-        "允许本次" +
-          (secondary ? "搜索并计算" : toolLabels[tool]) +
-          "？\n服务地址  " +
+        uiText("允许本次") +
+          (secondary ? uiText("搜索并计算") : toolLabels[tool]) +
+          uiText("？\n服务地址  ") +
           service.url +
-          "\n模型  " +
+          uiText("\n模型  ") +
           serviceModel +
           (secondary
-            ? "\n计算服务  " +
+            ? uiText("\n计算服务  ") +
               profiles.find((v) => v.id === secondary.id)?.url +
               " · " +
               secondary.model +
-              "\n计算服务会收到本轮提问、附件及搜索结果，主模型将收到两项结果。"
+              uiText(
+                "\n计算服务会收到本轮提问、附件及搜索结果，主模型将收到两项结果。",
+              )
             : "") +
           "\n" +
           (secondary
             ? ""
             : tool === "image"
-              ? "仅发送本轮提示词与图片，不发送文字附件或历史消息。"
+              ? uiText("仅发送本轮提示词与图片，不发送文字附件或历史消息。")
               : service.id !== p.id || serviceModel !== p.model
-                ? "仅发送本轮提问和附件，结果交给主模型。"
-                : "使用当前会话上下文。") +
-          "\n服务商可能收费。",
+                ? uiText("仅发送本轮提问和附件，结果交给主模型。")
+                : uiText("使用当前会话上下文。")) +
+          uiText("\n服务商可能收费。"),
       ))
     )
       return;
@@ -375,28 +411,31 @@ export function CodePicker({
           if (alive) set(result);
         })
         .catch((error) => {
-          if (alive) setScanError(String(error));
+          if (alive) setScanError(feedback(String(error)));
         });
     return () => {
       alive = false;
     };
   }, [project?.id, project?.root]);
   return (
-    <Modal title="代码工作区" close={close} wide>
+    <Modal title={uiText("代码工作区")} close={close} wide>
       {!project?.root ? (
         project?.kind === "project" ? (
           <>
-            <p>「{project.name}」尚未绑定本机代码目录。</p>
+            <p>
+              「{project.name}
+              {uiText("」尚未绑定本机代码目录。")}
+            </p>
             <button
               className="primary"
               disabled={binding}
               onClick={() => void bind(project)}
             >
-              绑定代码目录
+              {uiText("绑定代码目录")}
             </button>
           </>
         ) : (
-          <p>请从已绑定代码目录的项目发起对话。</p>
+          <p>{uiText("请从已绑定代码目录的项目发起对话。")}</p>
         )
       ) : (
         <>
@@ -404,7 +443,7 @@ export function CodePicker({
           <div
             className="codeModeChoices"
             role="group"
-            aria-label="代码工作方式"
+            aria-label={uiText("代码工作方式")}
           >
             <button
               type="button"
@@ -412,8 +451,8 @@ export function CodePicker({
               className={agent ? "active" : ""}
               onClick={() => setAgent(true)}
             >
-              <b>项目编程</b>
-              <small>按需查找源码、修改文件并运行项目命令</small>
+              <b>{uiText("项目编程")}</b>
+              <small>{uiText("按需查找源码、修改文件并运行项目命令")}</small>
             </button>
             <button
               type="button"
@@ -421,13 +460,15 @@ export function CodePicker({
               className={!agent ? "active" : ""}
               onClick={() => setAgent(false)}
             >
-              <b>选定文件</b>
-              <small>仅分析或修改本轮选择的文件</small>
+              <b>{uiText("选定文件")}</b>
+              <small>{uiText("仅分析或修改本轮选择的文件")}</small>
             </button>
           </div>
           {agent && (
             <p className="codeModeHint">
-              可直接描述任务，按需选择阅读起点。读取的源码和命令输出会发送给当前模型。文件改动和命令按输入框旁的权限设置执行。
+              {uiText(
+                "可直接描述任务，按需选择阅读起点。读取的源码和命令输出会发送给当前模型。文件改动和命令按输入框旁的权限设置执行。",
+              )}
             </p>
           )}
           {scanError && (
@@ -437,12 +478,12 @@ export function CodePicker({
           )}
           <div className="bar">
             <input
-              placeholder="按文件路径筛选"
+              placeholder={uiText("按文件路径筛选")}
               value={q}
               onChange={(e) => search(e.target.value)}
             />
             <button onClick={() => pick(matchingSources(paths, draft.body))}>
-              匹配提到的文件名
+              {uiText("匹配提到的文件名")}
             </button>
           </div>
           <div className="filelist">
@@ -469,18 +510,18 @@ export function CodePicker({
           </div>
           <div className="bar">
             <small>
-              已选 {selected.length} / 4 ·{" "}
+              {uiText("已选")} {selected.length} / 4 ·{" "}
               {agent
-                ? "作为阅读起点，不限制后续查找"
-                : "仅向当前模型发送所选 UTF-8 源文件"}
+                ? uiText("作为阅读起点，不限制后续查找")
+                : uiText("仅向当前模型发送所选 UTF-8 源文件")}
             </small>
             <div className="grow" />
             <button className="primary" onClick={() => done(selected, agent)}>
               {agent
-                ? "使用项目编程"
+                ? uiText("使用项目编程")
                 : selected.length
-                  ? "使用所选文件"
-                  : "自动推荐文件"}
+                  ? uiText("使用所选文件")
+                  : uiText("自动推荐文件")}
             </button>
           </div>
         </>
@@ -605,11 +646,12 @@ export function ReviewPanel({ msg }: { msg: Msg }) {
     <>
       <button className="choice" onClick={() => open(true)}>
         <FileCode2 />
-        查看改动 · {edits.filter((c) => review.applied[c.path]).length}/
-        {edits.length} 已应用
+        {uiText("查看改动 ·")}{" "}
+        {edits.filter((c) => review.applied[c.path]).length}/{edits.length}{" "}
+        {uiText("已应用")}
       </button>
       {show && (
-        <Modal title="审阅项目改动" wide close={() => open(false)}>
+        <Modal title={uiText("审阅项目改动")} wide close={() => open(false)}>
           {edits.map((c) => {
             const original = review.files.find((f) => f.name === c.path)!.text;
             const parts = diffLines(original, c.content, { timeout: 300 });
@@ -623,7 +665,9 @@ export function ReviewPanel({ msg }: { msg: Msg }) {
                     disabled={review.processing}
                     onClick={() => void apply(c)}
                   >
-                    {review.applied[c.path] ? "撤销写回" : "允许本次写回"}
+                    {review.applied[c.path]
+                      ? uiText("撤销写回")
+                      : uiText("允许本次写回")}
                   </button>
                 </div>
                 <pre className="patch">
@@ -641,7 +685,9 @@ export function ReviewPanel({ msg }: { msg: Msg }) {
               </section>
             );
           })}
-          <button onClick={() => open(false)}>关闭并保留当前文件</button>
+          <button onClick={() => open(false)}>
+            {uiText("关闭并保留当前文件")}
+          </button>
         </Modal>
       )}
     </>
@@ -700,16 +746,18 @@ function MediaContent({
     try {
       await action();
     } catch (e) {
-      setError(String(e));
+      setError(feedback(String(e)));
     }
   }
   if (failed)
     return (
       <div className="bar wrap">
         <small className="danger" role="alert">
-          附件加载失败
+          {uiText("附件加载失败")}
         </small>
-        <button onClick={() => retry((n) => n + 1)}>重新加载</button>
+        <button onClick={() => retry((n) => n + 1)}>
+          {uiText("重新加载")}
+        </button>
       </div>
     );
   if (!content) return null;
@@ -717,7 +765,7 @@ function MediaContent({
     <>
       {content.incomplete && (
         <small className="danger" role="status">
-          部分图片或分析文件的记录已损坏，已保留可用附件。
+          {uiText("部分图片或分析文件的记录已损坏，已保留可用附件。")}
         </small>
       )}
       {error && (
@@ -743,7 +791,7 @@ function MediaContent({
                 )
               }
             >
-              另存图片
+              {uiText("另存图片")}
             </button>
             <button
               onClick={() =>
@@ -757,13 +805,15 @@ function MediaContent({
                     canvas.width = bmp.width;
                     canvas.height = bmp.height;
                     const context = canvas.getContext("2d");
-                    if (!context) throw Error("无法复制图片");
+                    if (!context) throw Error(uiText("无法复制图片"));
                     context.drawImage(bmp, 0, 0);
                   } finally {
                     bmp.close();
                   }
                   const png = await new Promise<Blob>((r, j) =>
-                    canvas.toBlob((b) => (b ? r(b) : j(Error("无法复制图片")))),
+                    canvas.toBlob((b) =>
+                      b ? r(b) : j(Error(uiText("无法复制图片"))),
+                    ),
                   );
                   await navigator.clipboard.write([
                     new ClipboardItem({ "image/png": png }),
@@ -771,7 +821,7 @@ function MediaContent({
                 })
               }
             >
-              复制图片
+              {uiText("复制图片")}
             </button>
             {edit &&
               (img.extension !== "webp" && img.data.length <= 4_194_304 ? (
@@ -784,11 +834,11 @@ function MediaContent({
                     })
                   }
                 >
-                  继续编辑
+                  {uiText("继续编辑")}
                 </button>
               ) : (
                 <small className="hint">
-                  继续编辑仅支持 3 MB 以内的 PNG 或 JPEG 图片
+                  {uiText("继续编辑仅支持 3 MB 以内的 PNG 或 JPEG 图片")}
                 </small>
               ))}
           </div>
@@ -803,7 +853,11 @@ function MediaContent({
             (request) => api<string | null>("download", request),
             () =>
               confirm(
-                `本地没有可用缓存。允许通过关联的服务连接下载「${f.name}」并${purpose}？`,
+                uiText(
+                  "本地没有可用缓存。允许通过关联的服务连接下载「{0}」并{1}？",
+                  f.name,
+                  purpose,
+                ),
               ),
           );
         return (
@@ -811,9 +865,9 @@ function MediaContent({
             <button
               onClick={() =>
                 void perform(() =>
-                  track("导出分析文件 · " + f.name, async () => {
+                  track(uiText("导出分析文件 · ") + f.name, async () => {
                     const encoded = await read(
-                      ext ? "导出到本机" : "打包为 ZIP 导出",
+                      ext ? uiText("导出到本机") : uiText("打包为 ZIP 导出"),
                     );
                     if (encoded === null) return null;
                     return api<boolean>(
@@ -824,23 +878,32 @@ function MediaContent({
                 )
               }
             >
-              {!ext ? "导出为 ZIP" : f.cached ? "导出本地缓存" : "下载分析文件"}{" "}
+              {!ext
+                ? uiText("导出为 ZIP")
+                : f.cached
+                  ? uiText("导出本地缓存")
+                  : uiText("下载分析文件")}{" "}
               · {f.name}
             </button>
             {canArchive ? (
               <button
                 onClick={() =>
                   void perform(async () => {
-                    const child = await track("归档 · " + f.name, async () => {
-                      const encoded = await read("作为独立成果保存在本机");
-                      if (encoded === null) return null;
-                      return api<number>("saveAnalysis", {
-                        mid,
-                        ordinal,
-                        file: f.source,
-                        encoded,
-                      });
-                    });
+                    const child = await track(
+                      uiText("归档 · ") + f.name,
+                      async () => {
+                        const encoded = await read(
+                          uiText("作为独立成果保存在本机"),
+                        );
+                        if (encoded === null) return null;
+                        return api<number>("saveAnalysis", {
+                          mid,
+                          ordinal,
+                          file: f.source,
+                          encoded,
+                        });
+                      },
+                    );
                     if (child === null) return;
                     window.dispatchEvent(
                       new CustomEvent("analysis-saved", { detail: child }),
@@ -848,13 +911,13 @@ function MediaContent({
                   })
                 }
               >
-                单独归档
+                {uiText("单独归档")}
               </button>
             ) : (
               <small className="hint">
                 {ext
-                  ? "文件名过长，暂不支持单独归档"
-                  : "此格式支持 ZIP 导出，暂不支持单独归档"}
+                  ? uiText("文件名过长，暂不支持单独归档")
+                  : uiText("此格式支持 ZIP 导出，暂不支持单独归档")}
               </small>
             )}
           </div>
@@ -873,7 +936,7 @@ export function Voice({
   profiles: Profile[];
   close: () => void;
 }) {
-  const [state, set] = useState("未连接"),
+  const [state, set] = useState(uiText("未连接")),
     [muted, mute] = useState(false),
     [captions, subtitle] = useState(""),
     [live, toggle] = useState(false);
@@ -908,7 +971,7 @@ export function Voice({
         const tool = (await pref<Tools>("tools"))?.voice;
         const profile = tool?.id ? profiles.find((x) => x.id === tool.id) : p;
         if (!profile || toolRestriction(profile, "voice"))
-          throw Error("请在工具与计价中为语音选择 OpenAI 官方连接");
+          throw Error(uiText("请在工具与计价中为语音选择 OpenAI 官方连接"));
         const model = tool?.model || "";
         return {
           answer: (sdp) =>
@@ -928,12 +991,13 @@ export function Voice({
                 cached: u.input_token_details?.cached_tokens,
               }).catch(() => setUsageFailed(true));
             }
-            if (v.type === "input_audio_buffer.speech_started") set("正在听…");
+            if (v.type === "input_audio_buffer.speech_started")
+              set(uiText("正在听…"));
             if (
               v.type === "input_audio_buffer.speech_stopped" ||
               v.type === "response.created"
             )
-              set("正在思考…");
+              set(uiText("正在思考…"));
             const status = v.response?.status;
             if (
               v.type === "response.done" &&
@@ -941,12 +1005,14 @@ export function Voice({
             ) {
               session.setTalking(false);
               set(
-                status === "failed" ? "语音回复失败，请重试" : "语音回复未完成",
+                status === "failed"
+                  ? uiText("语音回复失败，请重试")
+                  : uiText("语音回复未完成"),
               );
               return;
             }
             if (v.type === "error") {
-              session.stop("语音服务返回错误");
+              session.stop(uiText("语音服务返回错误"));
               return;
             }
             if (
@@ -956,14 +1022,14 @@ export function Voice({
             ) {
               const talking = v.type === "output_audio_buffer.started";
               session.setTalking(talking);
-              set(talking ? "正在回答…" : "等待说话");
+              set(talking ? uiText("正在回答…") : uiText("等待说话"));
             }
             if (
               v.type ===
                 "conversation.item.input_audio_transcription.completed" &&
               typeof v.transcript === "string"
             )
-              subtitle((s) => s + "\n我  " + v.transcript + "\n");
+              subtitle((s) => s + uiText("\n我  ") + v.transcript + "\n");
             if (
               v.type === "response.output_audio_transcript.delta" &&
               typeof v.delta === "string"
@@ -975,22 +1041,25 @@ export function Voice({
     });
   }
   return (
-    <Modal title="实时语音" close={dismiss}>
+    <Modal title={uiText("实时语音")} close={dismiss}>
       <div className="voicePanel">
         <Mic size={36} />
         <h3 role="status">{state}</h3>
         <small>
-          使用 OpenAI 独立语音会话。开始后将发送麦克风音频并可能产生费用。最长
-          30 分钟，本机不保存录音。
+          {uiText(
+            "使用 OpenAI 独立语音会话。开始后将发送麦克风音频并可能产生费用。最长 30 分钟，本机不保存录音。",
+          )}
         </small>
         {usageFailed && (
-          <small role="alert">部分语音用量未能保存，本机统计可能不完整。</small>
+          <small role="alert">
+            {uiText("部分语音用量未能保存，本机统计可能不完整。")}
+          </small>
         )}
         <pre>{captions}</pre>
         <div className="bar">
           {!live ? (
             <button className="primary" onClick={() => void start()}>
-              开始通话
+              {uiText("开始通话")}
             </button>
           ) : (
             <>
@@ -1002,10 +1071,10 @@ export function Voice({
                   mute(!muted);
                 }}
               >
-                {muted ? "取消静音" : "静音"}
+                {muted ? uiText("取消静音") : uiText("静音")}
               </button>
               <button className="danger" onClick={() => session.stop()}>
-                结束通话
+                {uiText("结束通话")}
               </button>
             </>
           )}
@@ -1022,10 +1091,10 @@ export function slashItems(body: string, _project: boolean) {
     tool("agent"),
     tool("browser"),
     ...["search", "image", "compute"].map(tool),
-    ...workflows.map((label, value) => ({ label, value })),
+    ...workflows.map((label, value) => ({ label: uiText(label), value })),
     ...["web", "auto", "code", "voice", "quotes"].map(tool),
-    { label: "定时任务", value: "schedule" },
-    { label: "普通对话", value: "" },
+    { label: uiText("定时任务"), value: "schedule" },
+    { label: uiText("普通对话"), value: "" },
   ]
     .filter(
       ({ label, value }) =>
@@ -1049,7 +1118,12 @@ export function Slash({
 }) {
   if (!items.length) return null;
   return (
-    <div className="slash" id="slash-list" role="listbox" aria-label="快捷指令">
+    <div
+      className="slash"
+      id="slash-list"
+      role="listbox"
+      aria-label={uiText("快捷指令")}
+    >
       {items.map(({ label, value }, index) => (
         <button
           key={value}

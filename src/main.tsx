@@ -1,3 +1,4 @@
+import { feedback } from "./native-feedback";
 import { automaticProject, explicitPlainChat, manualScope } from "./actions";
 import {
   draftForEditing,
@@ -149,6 +150,9 @@ import {
 } from "./deferred-ui";
 import "./style.css";
 import "./composer-controls.css";
+import { uiText, language, watchLanguage, tr } from "./language";
+import { Welcome } from "./Welcome";
+import { useUpdates } from "./updates";
 const nav = [
   ["工作台", House],
   ["任务中心", ListChecks],
@@ -167,6 +171,8 @@ type Pop =
   | "find"
   | "settings"
   | "preferences"
+  | "privacy"
+  | "support"
   | "usage"
   | "control"
   | "code"
@@ -229,30 +235,35 @@ function FolderChats({
       {error ? (
         <>
           <small className="hint" role="alert" title={error}>
-            {rows.length ? "更多会话加载失败" : "会话加载失败"}
+            {rows.length ? uiText("更多会话加载失败") : uiText("会话加载失败")}
           </small>
           <button type="button" onClick={retry}>
-            重新加载会话
+            {uiText("重新加载会话")}
           </button>
         </>
       ) : loading ? (
         <small className="hint" role="status">
-          加载中…
+          {uiText("加载中…")}
         </small>
       ) : !entries.length ? (
-        <small className="hint">暂无会话</small>
+        <small className="hint">{uiText("暂无会话")}</small>
       ) : (
-        all && hasMore && <button onClick={load}>加载更多会话</button>
+        all &&
+        hasMore && <button onClick={load}>{uiText("加载更多会话")}</button>
       )}
       {(all || hasMore || hasHiddenRows) && (
         <button onClick={() => expand(!all)}>
-          {all ? "收起会话" : "查看全部会话"}
+          {all ? uiText("收起会话") : uiText("查看全部会话")}
         </button>
       )}
     </div>
   );
 }
 function App() {
+  React.useSyncExternalStore(watchLanguage, language);
+  const updateVersion = useUpdates();
+  const [loaded, markLoaded] = useState(false);
+  const [guide, resetGuide] = useState(0);
   const [expanded, expandFolder] = useState<string[]>(readExpandedFolders);
 
   const [quick, plan] = useState<ReturnType<typeof scheduleDraft> | null>(null);
@@ -306,7 +317,7 @@ function App() {
   const [promptHistory] = useState(() => new PromptHistory());
   const [reading, setReading] = useState(0);
   const pendingFiles = useRef(0);
-  const info = useCallback((s: string) => notice(s), []);
+  const info = useCallback((s: string) => notice(feedback(s)), []);
   const approval = useApprovalMode(info);
   const timeline = useRef<TimelineHandle>(null);
   const positions = useRef(new Map<string, Reading>());
@@ -405,13 +416,13 @@ function App() {
   const canSteer = steerable && autoProject && !draft.paths?.length;
   const primary = followupMode(projectFollowup, canSteer);
   const followupBlocked = stopping
-    ? "正在停止，草稿已保留"
+    ? uiText("正在停止，草稿已保留")
     : !canQueueDuring(generating)
-      ? "当前任务需单独完成，草稿可在结束后发送"
+      ? uiText("当前任务需单独完成，草稿可在结束后发送")
       : !autoProject && !explicitPlainChat(draft)
-        ? "已指定工具或工作流，请在本轮结束后确认发送"
+        ? uiText("已指定工具或工作流，请在本轮结束后确认发送")
         : chat?.profile !== profile?.id
-          ? "连接已变化，请在本轮结束后核对"
+          ? uiText("连接已变化，请在本轮结束后核对")
           : "";
   const lastMessage = messages.at(-1);
   const browser = useBrowserPane(id);
@@ -482,7 +493,7 @@ function App() {
       return;
     }
     if (drafts.current.has("new:" + project.id))
-      return info("该项目的新对话已有草稿，请先处理。当前输入已保留。");
+      return info(uiText("该项目的新对话已有草稿，请先处理。当前输入已保留。"));
     switchTo(null, project.id);
     write({
       ...empty(),
@@ -572,7 +583,7 @@ function App() {
         setCancelling(true);
         void api("cancelChatGPT").catch((e) => {
           setCancelling(false);
-          info(String(e));
+          info(feedback(String(e)));
         });
       }
       return;
@@ -593,10 +604,12 @@ function App() {
       choose(result.id);
       refresh();
       show(null);
-      info("已连接 ChatGPT · " + result.model + "，使用会员额度");
+      info(
+        uiText("已连接 ChatGPT · ") + result.model + uiText("，使用会员额度"),
+      );
       requestAnimationFrame(() => focus.current?.focus());
     } catch (e) {
-      if (String(e) !== "已取消 ChatGPT 登录") failLogin(String(e));
+      if (String(e) !== "已取消 ChatGPT 登录") failLogin(feedback(String(e)));
     } finally {
       setConnecting(false);
       setCancelling(false);
@@ -620,7 +633,7 @@ function App() {
     document.documentElement.dataset.mode = dark ? "dark" : "light";
     savePreference("dark", String(dark));
     void api("appearance", { dark }).catch((e) =>
-      info("窗口外观同步失败 · " + String(e)),
+      info(uiText("窗口外观同步失败 · ") + feedback(String(e))),
     );
   }, [dark]);
   useEffect(() => {
@@ -639,6 +652,7 @@ function App() {
     void api<Overview>("overview").then((m) => {
       if (!ok) return;
       metaSet(m);
+      markLoaded(true);
       choose((v: string) =>
         m.profiles.some((p) => p.id === v) ? v : m.profiles[0]?.id || "",
       );
@@ -708,7 +722,7 @@ function App() {
     ];
     const savedFile = () => {
       refresh();
-      info("已保存到资料库 · 生成成果，可按分析文件筛选");
+      info(uiText("已保存到资料库 · 生成成果，可按分析文件筛选"));
     };
     window.addEventListener("analysis-saved", savedFile);
     const fail = (e: PromiseRejectionEvent) => {
@@ -746,7 +760,7 @@ function App() {
     if (connection && meta.profiles.some((p) => p.id === connection))
       choose(connection);
     else if (saved?.model)
-      info("草稿原来的连接已移除，请在发送前重新选择连接。");
+      info(uiText("草稿原来的连接已移除，请在发送前重新选择连接。"));
     requestAnimationFrame(() => {
       if (visit.current === version) focus.current?.focus();
     });
@@ -759,7 +773,7 @@ function App() {
     const [c] = await api<Chat[]>("chat", { id: key });
     if (seq !== openRev.current) return;
     if (!c) {
-      info("会话已移除");
+      info(uiText("会话已移除"));
       return;
     }
     switchTo(c);
@@ -850,12 +864,14 @@ function App() {
       return;
     const version = visit.current;
     const accepted = await confirm(
-      "将原消息和附件重新发给 " +
+      uiText("将原消息和附件重新发给 ") +
         profile.name +
         "（" +
         profile.model +
-        "）。自动模式会重新判断是否使用工具，可能产生新的用量。当前草稿会保留。",
-      { title: "重试这条消息？", confirmLabel: "重试" },
+        uiText(
+          "）。自动模式会重新判断是否使用工具，可能产生新的用量。当前草稿会保留。",
+        ),
+      { title: uiText("重试这条消息？"), confirmLabel: uiText("重试") },
     );
     if (
       !accepted ||
@@ -871,7 +887,7 @@ function App() {
       await reload(id);
       refresh();
     } catch (error) {
-      info(String(error));
+      info(feedback(String(error)));
     } finally {
       sendLock(false);
     }
@@ -881,7 +897,9 @@ function App() {
     if (sending || reading || pendingFiles.current) return;
     if (hasComposerInput(draft))
       return info(
-        "输入框里已有草稿。点击待发消息正文可直接编辑，取回前请先处理草稿。",
+        uiText(
+          "输入框里已有草稿。点击待发消息正文可直接编辑，取回前请先处理草稿。",
+        ),
       );
     const version = visit.current;
     sendLock(true);
@@ -893,18 +911,18 @@ function App() {
         latestComposer.current.draft !== draft ||
         pendingFiles.current
       ) {
-        info("输入框已变化，这条消息仍保存在原会话的待发列表中。");
+        info(uiText("输入框已变化，这条消息仍保存在原会话的待发列表中。"));
         return;
       }
       const next = queuedDraft(input, target, activeFolder?.root);
       if (input.startPaths?.length && !next.paths)
-        info("项目目录已变化，请重新选择要引用的文件。");
+        info(uiText("项目目录已变化，请重新选择要引用的文件。"));
       setSlashIndex(null);
       write(next);
       focus.current?.focus();
       await api("removeQueued", { id, item });
     } catch (error) {
-      info(String(error));
+      info(feedback(String(error)));
     } finally {
       sendLock(false);
     }
@@ -927,7 +945,7 @@ function App() {
     if (action === "steer" && !canSteer) return;
     if (target && !activeFolder) {
       refresh();
-      return info("正在核对当前项目，已保留输入内容。");
+      return info(uiText("正在核对当前项目，已保留输入内容。"));
     }
     // A -> B -> A and different unsaved chats can share the same chat ID.
     const version = visit.current;
@@ -940,11 +958,11 @@ function App() {
       chat &&
       chat.profile !== profile.id &&
       !(await confirm(
-        "将最近的对话正文及其文字附件发送到 " +
+        uiText("将最近的对话正文及其文字附件发送到 ") +
           profile.url +
           "（" +
           profile.model +
-          "）继续对话？",
+          uiText("）继续对话？"),
       ))
     )
       return;
@@ -960,7 +978,9 @@ function App() {
       )?.value.models.find((item) => item.model === selection.model);
       if (choice && modelControls(choice, selection).incompatible)
         return info(
-          "模型可用参数已变化，请点击模型名重新选择或恢复默认设置。草稿已保留。",
+          uiText(
+            "模型可用参数已变化，请点击模型名重新选择或恢复默认设置。草稿已保留。",
+          ),
         );
     }
     sendLock(true);
@@ -1014,7 +1034,7 @@ function App() {
         if (!stillHere()) return;
         if (!c) {
           refresh();
-          return info("会话已移除");
+          return info(uiText("会话已移除"));
         }
         const pending = latestComposer.current.draft;
         switchTo(c, "", true);
@@ -1025,14 +1045,14 @@ function App() {
       }
       refresh();
     } catch (error) {
-      info(String(error));
+      info(feedback(String(error)));
     } finally {
       sendLock(false);
     }
   }
   function attach(doc: Attachment) {
     if (draft.files.length >= 4) {
-      info("每轮最多引用 4 份资料");
+      info(uiText("每轮最多引用 4 份资料"));
       return;
     }
     write((v) => ({ ...v, files: [...v.files, doc] }));
@@ -1062,7 +1082,7 @@ function App() {
             },
       );
     } catch (error) {
-      if (current()) info(String(error));
+      if (current()) info(feedback(String(error)));
     } finally {
       if (current()) {
         pendingFiles.current -= files.length;
@@ -1109,13 +1129,13 @@ function App() {
         latestComposer.current.draft !== draftAtClick ||
         pendingFiles.current
       ) {
-        info("草稿已更新，已保留当前输入内容。");
+        info(uiText("草稿已更新，已保留当前输入内容。"));
         return false;
       }
       return true;
     };
     if (hasComposerInput(draftAtClick))
-      return info("输入框已有新草稿，已保留。请先处理后再使用此建议。");
+      return info(uiText("输入框已有新草稿，已保留。请先处理后再使用此建议。"));
     if (action === "project" && !project) return startInProject();
     setRestoringSuggestion(previous.id);
     try {
@@ -1123,7 +1143,7 @@ function App() {
         mid: previous.id,
       });
       if (!unchanged()) return;
-      if (!raw) return info("原消息已移除");
+      if (!raw) return info(uiText("原消息已移除"));
       const { files, images, incomplete } = restoreAttachments(raw);
       const restored = incomplete
         ? draftForEditing(previous, files, images)
@@ -1137,7 +1157,9 @@ function App() {
       if (incomplete) {
         if (restore())
           info(
-            "部分附件无法读取，已恢复可用内容。请核对草稿并补充缺失的附件。",
+            uiText(
+              "部分附件无法读取，已恢复可用内容。请核对草稿并补充缺失的附件。",
+            ),
           );
         return;
       }
@@ -1158,8 +1180,10 @@ function App() {
           if (restore())
             info(
               creating
-                ? "定时任务只支持资料库引用。请先移除截图、图片或临时附件，文档可导入资料库后重新引用。草稿已保留。"
-                : "管理计划无需附件，请先移除附件。草稿已保留。",
+                ? uiText(
+                    "定时任务只支持资料库引用。请先移除截图、图片或临时附件，文档可导入资料库后重新引用。草稿已保留。",
+                  )
+                : uiText("管理计划无需附件，请先移除附件。草稿已保留。"),
             );
           return;
         }
@@ -1174,11 +1198,11 @@ function App() {
           chat &&
           chat.profile !== profile.id &&
           !(await confirm(
-            "当前会话的连接与所选模型不同。将任务交给 " +
+            uiText("当前会话的连接与所选模型不同。将任务交给 ") +
               profile.url +
               "（" +
               profile.model +
-              "）执行？",
+              uiText("）执行？"),
           ))
         )
           return;
@@ -1194,7 +1218,7 @@ function App() {
       }
       restore();
     } catch (error) {
-      if (here()) info(String(error));
+      if (here()) info(feedback(String(error)));
     } finally {
       setRestoringSuggestion(undefined);
     }
@@ -1246,27 +1270,31 @@ function App() {
                     <button
                       className="meter"
                       title={
-                        (m.usageCalls ? m.usageCalls + " 次调用 · " : "") +
-                        "输入 " +
-                        (m.input ?? "未知") +
-                        " · 输出 " +
-                        (m.output ?? "未知")
+                        (m.usageCalls
+                          ? m.usageCalls + uiText(" 次调用 · ")
+                          : "") +
+                        uiText("输入 ") +
+                        (m.input ?? uiText("未知")) +
+                        uiText(" · 输出 ") +
+                        (m.output ?? uiText("未知"))
                       }
                       onClick={() => show("usage")}
                     >
                       {m.input != null && m.output != null
                         ? (m.input + m.output).toLocaleString() + " tokens"
                         : m.knownTokens != null
-                          ? "已上报 " +
+                          ? uiText("已上报 ") +
                             m.knownTokens.toLocaleString() +
                             " tokens"
                           : m.input != null || m.output != null
-                            ? "用量不完整"
-                            : "用量未上报"}
+                            ? uiText("用量不完整")
+                            : uiText("用量未上报")}
                     </button>
                   )}
                   {!projectReply && m.elapsed != null && (
-                    <span>{(m.elapsed / 1000).toFixed(1)} 秒</span>
+                    <span>
+                      {(m.elapsed / 1000).toFixed(1)} {uiText("秒")}
+                    </span>
                   )}
                 </>
               )}
@@ -1293,14 +1321,18 @@ function App() {
                     mid: m.id,
                   });
                   if (!here()) return;
-                  if (!raw) return info("原消息已移除");
+                  if (!raw) return info(uiText("原消息已移除"));
                   const { items, incomplete } = storedFiles(raw.files);
                   if (!items.length)
-                    return info("没有可预览的附件，原文件可能已损坏或移除。");
+                    return info(
+                      uiText("没有可预览的附件，原文件可能已损坏或移除。"),
+                    );
                   show({ pictures: [], files: items });
-                  if (incomplete) info("部分附件无法读取，仅显示可用的文件。");
+                  if (incomplete)
+                    info(uiText("部分附件无法读取，仅显示可用的文件。"));
                 } catch (error) {
-                  if (here()) info("读取附件失败。" + String(error));
+                  if (here())
+                    info(uiText("读取附件失败。") + feedback(String(error)));
                 }
               }}
             >
@@ -1342,12 +1374,12 @@ function App() {
             )}
           {m.notice && (
             <small className={m.state === "failed" ? "danger" : ""}>
-              {m.notice}
+              {feedback(m.notice)}
             </small>
           )}
           {suggestion?.action === "project" && previous && (
             <div className="row composerScope projectDestination">
-              <small>选择本机项目后继续</small>
+              <small>{uiText("选择本机项目后继续")}</small>
               {activeFolder?.kind === "project" ? (
                 <button
                   data-suggest-action="project"
@@ -1358,7 +1390,9 @@ function App() {
                   }
                 >
                   <FolderClosed />
-                  {activeFolder.root ? "使用当前项目" : "绑定代码目录"}
+                  {activeFolder.root
+                    ? uiText("使用当前项目")
+                    : uiText("绑定代码目录")}
                 </button>
               ) : destinations.length <= 1 ? (
                 <button
@@ -1371,13 +1405,13 @@ function App() {
                 >
                   <FolderClosed />
                   {destinations[0]
-                    ? "带入 " + destinations[0].name
-                    : "新建项目"}
+                    ? uiText("带入 ") + destinations[0].name
+                    : uiText("新建项目")}
                 </button>
               ) : (
                 <select
                   data-suggest-action="project"
-                  aria-label="选择项目"
+                  aria-label={uiText("选择项目")}
                   disabled={suggestionPending}
                   value=""
                   onChange={(e) =>
@@ -1389,15 +1423,15 @@ function App() {
                   }
                 >
                   <option value="" disabled>
-                    选择项目
+                    {uiText("选择项目")}
                   </option>
                   {destinations.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name}
-                      {!p.root && " · 绑定目录"}
+                      {!p.root && uiText(" · 绑定目录")}
                     </option>
                   ))}
-                  <option value="new-project">新建项目…</option>
+                  <option value="new-project">{uiText("新建项目…")}</option>
                 </select>
               )}
             </div>
@@ -1417,10 +1451,10 @@ function App() {
               )}
               {!!m.body && (
                 <button
-                  title="复制"
+                  title={uiText("复制")}
                   onClick={async () => {
                     await copy(m.body);
-                    info("已复制");
+                    info(uiText("已复制"));
                   }}
                 >
                   <Copy />
@@ -1429,7 +1463,7 @@ function App() {
               {bot && m.state === "done" && (
                 <>
                   <button
-                    title={m.favorite ? "取消收藏" : "收藏"}
+                    title={m.favorite ? uiText("取消收藏") : uiText("收藏")}
                     onClick={async () => {
                       await api("bookmark", { mid: m.source ?? m.id });
                       timeline.current?.favorite(m.id, 1 - m.favorite);
@@ -1448,22 +1482,25 @@ function App() {
                   <button onClick={() => show({ mid: m.source ?? m.id })}>
                     <FileText />
                     {m.workflow === null
-                      ? "查看与导出"
-                      : (workflows[m.workflow] || "文档") + " · 查看成果"}
+                      ? uiText("查看与导出")
+                      : uiText(workflows[m.workflow] || "文档") +
+                        uiText(" · 查看成果")}
                   </button>
                   {m.id === lastMessage?.id &&
                     (m.projectMode === "inspect" ||
                       m.projectMode === "preview") &&
                     activeFolder?.root && (
                       <button
-                        title="将继续修改的要求带入输入框，发送后执行"
+                        title={uiText("将继续修改的要求带入输入框，发送后执行")}
                         disabled={busy || sending || !!reading}
                         onClick={async () => {
                           const current = latestComposer.current.draft;
                           const version = visit.current;
                           if (
                             hasComposerInput(current) &&
-                            !(await confirm("用继续修改的要求替换当前草稿吗？"))
+                            !(await confirm(
+                              uiText("用继续修改的要求替换当前草稿吗？"),
+                            ))
                           )
                             return;
                           if (
@@ -1481,7 +1518,7 @@ function App() {
                           focus.current?.focus();
                         }}
                       >
-                        <Braces /> 继续修改
+                        <Braces /> {uiText("继续修改")}
                       </button>
                     )}
                 </>
@@ -1501,22 +1538,24 @@ function App() {
                       savingApproval ||
                       bindingProject
                     }
-                    title="用原消息和附件重试，保留当前草稿"
+                    title={uiText("用原消息和附件重试，保留当前草稿")}
                     onClick={() => void retryLast(m.id)}
                   >
-                    <RefreshCw /> 重试
+                    <RefreshCw /> {uiText("重试")}
                   </button>
                 )}
               {bot && m.state !== "done" && previous?.user === 1 && (
                 <button
                   disabled={busy || sending || !!reading}
-                  title="重新编辑"
+                  title={uiText("重新编辑")}
                   onClick={async () => {
                     const version = visit.current;
                     const draftAtClick = latestComposer.current.draft;
                     if (
                       hasComposerInput(draftAtClick) &&
-                      !(await confirm("要用原消息和附件替换当前草稿吗？"))
+                      !(await confirm(
+                        uiText("要用原消息和附件替换当前草稿吗？"),
+                      ))
                     )
                       return;
                     try {
@@ -1526,12 +1565,12 @@ function App() {
                       );
                       if (visit.current !== version || idRef.current !== id)
                         return;
-                      if (!raw) return info("原消息已移除");
+                      if (!raw) return info(uiText("原消息已移除"));
                       if (
                         latestComposer.current.draft !== draftAtClick ||
                         pendingFiles.current
                       )
-                        return info("草稿已更新，已保留当前输入内容。");
+                        return info(uiText("草稿已更新，已保留当前输入内容。"));
                       const { files, images, incomplete } =
                         restoreAttachments(raw);
                       if (
@@ -1539,7 +1578,9 @@ function App() {
                         !files.length &&
                         !images.length
                       )
-                        return info("原消息没有可恢复的内容，已保留当前草稿。");
+                        return info(
+                          uiText("原消息没有可恢复的内容，已保留当前草稿。"),
+                        );
                       const restored = draftForEditing(previous, files, images);
                       write((value) =>
                         value === draftAtClick ? restored : value,
@@ -1547,17 +1588,20 @@ function App() {
                       focus.current?.focus();
                       if (incomplete)
                         info(
-                          "部分附件无法读取，已恢复可用内容。请核对草稿并补充缺失的附件。",
+                          uiText(
+                            "部分附件无法读取，已恢复可用内容。请核对草稿并补充缺失的附件。",
+                          ),
                         );
                     } catch (error) {
                       if (visit.current === version && idRef.current === id)
                         info(
-                          "读取原消息失败，已保留当前草稿。" + String(error),
+                          uiText("读取原消息失败，已保留当前草稿。") +
+                            feedback(String(error)),
                         );
                     }
                   }}
                 >
-                  <RotateCcw /> 重新编辑
+                  <RotateCcw /> {uiText("重新编辑")}
                 </button>
               )}
             </div>
@@ -1597,7 +1641,7 @@ function App() {
         .then((next) => {
           if (next) write((value) => (value === draft ? next : value));
         })
-        .catch((error) => info(String(error)));
+        .catch((error) => info(feedback(String(error))));
       return;
     }
     e.preventDefault();
@@ -1639,6 +1683,27 @@ function App() {
           {budget}
         </button>
       )}
+      {loaded &&
+        !id &&
+        !folder &&
+        !draft.body &&
+        !draft.files.length &&
+        !draft.images.length &&
+        !draft.tool &&
+        draft.workflow === null && (
+          <Welcome
+            key={guide}
+            connected={meta.profiles.length > 0}
+            onConnect={() => show("settings")}
+            onPrivacy={() => show("privacy")}
+            onSample={(body) => {
+              write((prev) => (prev.body ? prev : { ...prev, body }));
+              requestAnimationFrame(() =>
+                document.querySelector<HTMLTextAreaElement>("#prompt")?.focus(),
+              );
+            }}
+          />
+        )}
       <div className="composer">
         <ChromeExport body={draft.body} />
         <Slash
@@ -1653,20 +1718,30 @@ function App() {
               className="projectAudience"
               data-task-mode="auto"
               style={{ marginLeft: 0 }}
-              title={`${displayProjectPath(activeFolder!.root!)}\n模型决定直接回答或使用项目工具；操作遵循当前权限：${approval === "fullAccess" ? "完全访问权限" : approval === "assist" ? "帮我批准，敏感操作先询问" : approval === "full" ? "允许自动修改文件，命令先询问" : "请求批准，操作前询问"}。`}
+              title={uiText(
+                "{0}\n模型决定直接回答或使用项目工具；操作遵循当前权限：{1}。",
+                displayProjectPath(activeFolder!.root!),
+                approval === "fullAccess"
+                  ? uiText("完全访问权限")
+                  : approval === "assist"
+                    ? uiText("帮我批准，敏感操作先询问")
+                    : approval === "full"
+                      ? uiText("允许自动修改文件，命令先询问")
+                      : uiText("请求批准，操作前询问"),
+              )}
             >
-              {activeFolder!.name} · 自动
+              {activeFolder!.name} {uiText("· 自动")}
             </span>
             {draft.tool === "code" &&
               draft.codeAgent === true &&
               !!draft.paths?.length && (
                 <button className="choice" onClick={() => show("code")}>
-                  {draft.paths.length} 个阅读起点
+                  {draft.paths.length} {uiText("个阅读起点")}
                 </button>
               )}
             <button
-              title="仅本轮普通对话，不使用项目或联网工具"
-              aria-label="切换为普通对话"
+              title={uiText("仅本轮普通对话，不使用项目或联网工具")}
+              aria-label={uiText("切换为普通对话")}
               onClick={() => selectTool("")}
             >
               <X />
@@ -1675,10 +1750,10 @@ function App() {
         )}
         {explicitPlainChat(draft) && (
           <div className="row composerScope">
-            <small>本轮普通对话</small>
+            <small>{uiText("本轮普通对话")}</small>
             <button
               type="button"
-              title="恢复模型自动判断"
+              title={uiText("恢复模型自动判断")}
               onClick={() =>
                 write((value) => ({
                   ...value,
@@ -1688,7 +1763,7 @@ function App() {
                 }))
               }
             >
-              恢复自动
+              {uiText("恢复自动")}
             </button>
           </div>
         )}
@@ -1700,15 +1775,17 @@ function App() {
                 codeTaskSelected ? show("code") : show("control")
               }
             >
-              {codeTaskSelected ? "选定文件" : toolLabels[draft.tool || ""]}
+              {codeTaskSelected
+                ? uiText("选定文件")
+                : toolLabels[draft.tool || ""]}
               {codeTaskSelected &&
                 (draft.paths?.length
-                  ? ` · ${draft.paths.length} 个文件`
-                  : " · 自动推荐")}
+                  ? uiText(" · {0} 个文件", draft.paths.length)
+                  : uiText(" · 自动推荐"))}
             </button>
             <button
-              title="取消工具"
-              aria-label="取消工具"
+              title={uiText("取消工具")}
+              aria-label={uiText("取消工具")}
               onClick={() =>
                 write((value) => ({
                   ...value,
@@ -1730,10 +1807,10 @@ function App() {
               >
                 {taskMode === "selected"
                   ? activeFolder?.root
-                    ? "仅处理所选文件 · "
-                    : "请绑定项目目录 · "
-                  : "仅网页操作 · "}
-                由 {profile.name} 处理
+                    ? uiText("仅处理所选文件 · ")
+                    : uiText("请绑定项目目录 · ")
+                  : uiText("仅网页操作 · ")}
+                {uiText("由 {0} 处理", profile.name)}
               </small>
             )}
           </div>
@@ -1742,8 +1819,8 @@ function App() {
           <div className="row selection">
             <span className="choice">
               <FilePenLine />
-              {workflows[draft.workflow]}
-              <button onClick={() => workflow(null)} title="取消模板">
+              {uiText(workflows[draft.workflow])}
+              <button onClick={() => workflow(null)} title={uiText("取消模板")}>
                 <X />
               </button>
             </span>
@@ -1752,11 +1829,11 @@ function App() {
               onClick={() =>
                 write((v) => ({
                   ...v,
-                  body: examples[v.workflow ?? 0] || examples[0],
+                  body: uiText(examples[v.workflow ?? 0] || examples[0]),
                 }))
               }
             >
-              填入示例
+              {uiText("填入示例")}
             </button>
           </div>
         )}
@@ -1765,7 +1842,7 @@ function App() {
             {reading > 0 && (
               <span className="readingFiles" role="status">
                 <Paperclip aria-hidden="true" />
-                正在读取 {reading} 个附件…
+                {uiText("正在读取")} {reading} {uiText("个附件…")}
               </span>
             )}
             {draft.files.map((f, i) => (
@@ -1786,7 +1863,7 @@ function App() {
             {draft.images.map((f, i) => (
               <button
                 key={"img" + i}
-                title="移除图片"
+                title={uiText("移除图片")}
                 onClick={() =>
                   write((v) => ({
                     ...v,
@@ -1819,18 +1896,20 @@ function App() {
             busy && !followupBlocked
               ? canSteer
                 ? primary === "steer"
-                  ? `Enter 补充本轮，${mod}Enter 排队发送…`
-                  : `Enter 排队发送，${mod}Enter 补充本轮…`
-                : "补充要求，按 Enter 排队发送…"
+                  ? uiText("Enter 补充本轮，{0}Enter 排队发送…", mod)
+                  : uiText("Enter 排队发送，{0}Enter 补充本轮…", mod)
+                : uiText("补充要求，按 Enter 排队发送…")
               : draft.tool === "browser"
-                ? "输入网址或描述网页操作，例如：打开 http://localhost:5173/ 检查首页…"
+                ? uiText(
+                    "输入网址或描述网页操作，例如：打开 http://localhost:5173/ 检查首页…",
+                  )
                 : draft.workflow !== null
-                  ? "输入要求或添加资料…"
+                  ? uiText("输入要求或添加资料…")
                   : draft.tool && draft.tool !== "code"
                     ? toolLabels[draft.tool] + "…"
                     : activeFolder?.root && draft.codeAgent !== false
-                      ? "想在这个项目里做什么？"
-                      : "给 LeysenaAI 发消息…"
+                      ? uiText("想在这个项目里做什么？")
+                      : uiText("给 LeysenaAI 发消息…")
           }
           onPaste={(e) => {
             const files = Array.from(e.clipboardData.files);
@@ -1882,8 +1961,8 @@ function App() {
           {autoProject && !activeFolder?.root && (
             <button
               type="button"
-              title="仅本轮普通对话，不使用自动工具"
-              aria-label="切换为普通对话"
+              title={uiText("仅本轮普通对话，不使用自动工具")}
+              aria-label={uiText("切换为普通对话")}
               onClick={() => selectTool("")}
             >
               <MessageSquare />
@@ -1904,13 +1983,15 @@ function App() {
               title={profile?.url}
             >
               <select
-                aria-label="选择连接"
+                aria-label={uiText("选择连接")}
                 value={model}
                 disabled={sending || busy}
                 onChange={(e) => {
                   if (e.target.value === "manage") show("settings");
                   else if (e.target.value === "reset")
-                    void resetGeneration().catch((e) => info(String(e)));
+                    void resetGeneration().catch((e) =>
+                      info(feedback(String(e))),
+                    );
                   else choose(e.target.value);
                 }}
               >
@@ -1923,14 +2004,14 @@ function App() {
                   </option>
                 ))}
                 {chat?.fixedModel && chat.profile === model && (
-                  <option value="reset">恢复连接默认模型</option>
+                  <option value="reset">{uiText("恢复连接默认模型")}</option>
                 )}
-                <option value="manage">管理连接…</option>
+                <option value="manage">{uiText("管理连接…")}</option>
               </select>
               <ChevronDown aria-hidden="true" />
             </label>
           ) : (
-            <span className="offlineLabel">尚未连接</span>
+            <span className="offlineLabel">{uiText("尚未连接")}</span>
           )}
           {profile && (
             <ModelOptions
@@ -1951,11 +2032,11 @@ function App() {
               title={
                 generating?.tool === "agent"
                   ? paused
-                    ? "继续后续步骤"
-                    : "暂停后续步骤"
+                    ? uiText("继续后续步骤")
+                    : uiText("暂停后续步骤")
                   : paused
-                    ? "继续接收"
-                    : "暂停接收"
+                    ? uiText("继续接收")
+                    : uiText("暂停接收")
               }
               onClick={() =>
                 api(paused ? "resume" : "pause", { id, mid: activeMid })
@@ -1967,7 +2048,11 @@ function App() {
           <button
             id="send"
             title={
-              busy ? "停止生成" : reading ? "正在读取附件…" : "发送 · Enter"
+              busy
+                ? uiText("停止生成")
+                : reading
+                  ? uiText("正在读取附件…")
+                  : uiText("发送 · Enter")
             }
             disabled={
               sending ||
@@ -2001,13 +2086,13 @@ function App() {
             <img src={logo} />
             LeysenaAI
             <div className="grow" />
-            <button title="收起侧栏" onClick={toggleSidebar}>
+            <button title={uiText("收起侧栏")} onClick={toggleSidebar}>
               <PanelLeft />
             </button>
           </div>
           <button className="new" onClick={() => home()}>
             <SquarePen />
-            新建对话
+            {uiText("新建对话")}
             <div className="grow" />
             <kbd>{mod}N</kbd>
           </button>
@@ -2019,28 +2104,28 @@ function App() {
                 onClick={() => go(i)}
               >
                 <Icon />
-                {label}
+                {uiText(label)}
               </button>
             ))}
           </nav>
           <div className="finder">
             <Search />
             <input
-              placeholder="搜索项目、分组和会话"
+              placeholder={uiText("搜索项目、分组和会话")}
               value={q}
               onChange={(e) => {
                 search(e.target.value);
               }}
             />
             {q ? (
-              <button title="清空搜索" onClick={() => search("")}>
+              <button title={uiText("清空搜索")} onClick={() => search("")}>
                 <X />
               </button>
             ) : (
               <button
                 className="openCommands"
-                title="搜索与命令"
-                aria-label="搜索与命令"
+                title={uiText("搜索与命令")}
+                aria-label={uiText("搜索与命令")}
                 onClick={() => show("commands")}
               >
                 <kbd>{mod}K</kbd>
@@ -2052,10 +2137,14 @@ function App() {
               (["project", "group"] as const).map((kind) => (
                 <React.Fragment key={kind}>
                   <div className="heading">
-                    {kind === "project" ? "项目" : "分组"}
+                    {kind === "project" ? uiText("项目") : uiText("分组")}
                     <div className="grow" />
                     <button
-                      title={kind === "project" ? "新建项目" : "新建分组"}
+                      title={
+                        kind === "project"
+                          ? uiText("新建项目")
+                          : uiText("新建分组")
+                      }
                       onClick={() =>
                         show({
                           folder: { id: "", name: "", instructions: "", kind },
@@ -2108,13 +2197,13 @@ function App() {
                             )}
                           </button>
                           <button
-                            title="在这里新建对话"
+                            title={uiText("在这里新建对话")}
                             onClick={() => home(f.id)}
                           >
                             <Plus />
                           </button>
                           <button
-                            title="编辑"
+                            title={uiText("编辑")}
                             onClick={() => show({ folder: f })}
                           >
                             <MoreHorizontal />
@@ -2135,7 +2224,7 @@ function App() {
                 </React.Fragment>
               ))}
             <div className="heading recent">
-              {q.trim() ? "搜索结果" : "最近会话"}
+              {q.trim() ? uiText("搜索结果") : uiText("最近会话")}
             </div>
             {rows.map((c) => (
               <SidebarEntry
@@ -2150,32 +2239,34 @@ function App() {
             {chatListError ? (
               <>
                 <small className="hint" role="alert" title={chatListError}>
-                  {rows.length ? "更多会话加载失败" : "会话加载失败"}
+                  {rows.length
+                    ? uiText("更多会话加载失败")
+                    : uiText("会话加载失败")}
                 </small>
                 <button type="button" onClick={retryChatList}>
-                  重新加载会话
+                  {uiText("重新加载会话")}
                 </button>
               </>
             ) : searching ? (
               <small className="hint" role="status">
-                {q.trim() ? "正在搜索…" : "加载中…"}
+                {q.trim() ? uiText("正在搜索…") : uiText("加载中…")}
               </small>
             ) : !rows.length ? (
               <small className="hint">
-                {q.trim() ? "没有匹配的会话" : "暂无会话"}
+                {q.trim() ? uiText("没有匹配的会话") : uiText("暂无会话")}
               </small>
             ) : (
-              more && <button onClick={load}>更多会话</button>
+              more && <button onClick={load}>{uiText("更多会话")}</button>
             )}
           </div>
           <footer>
             <button
               className="connectionsEntry"
-              title="模型连接"
+              title={uiText("模型连接")}
               onClick={() => show("settings")}
             >
               <Plug />
-              模型连接
+              {uiText("模型连接")}
             </button>
             <div className="grow" />
             <UsageQuick
@@ -2186,11 +2277,11 @@ function App() {
             />
             <button
               className="settingsEntry"
-              title="设置"
+              title={uiText("设置")}
               onClick={() => show("preferences")}
             >
               <SettingsIcon />
-              设置
+              {uiText("设置")}
             </button>
           </footer>
         </aside>
@@ -2199,13 +2290,16 @@ function App() {
         <div className="top">
           {fold && (
             <>
-              <button title="展开侧栏" onClick={toggleSidebar}>
+              <button title={uiText("展开侧栏")} onClick={toggleSidebar}>
                 <PanelLeft />
               </button>
-              <button onClick={() => home()} title="新建对话">
+              <button onClick={() => home()} title={uiText("新建对话")}>
                 <SquarePen />
               </button>
-              <button title="搜索与命令" onClick={() => show("commands")}>
+              <button
+                title={uiText("搜索与命令")}
+                onClick={() => show("commands")}
+              >
                 <Search />
               </button>
             </>
@@ -2220,12 +2314,23 @@ function App() {
               <span>{activeFolder.name}</span>
             </button>
           )}
-          <strong>{page ? nav[page][0] : chat?.title || "工作台"}</strong>
+          <strong>
+            {page ? uiText(nav[page][0]) : chat?.title || uiText("工作台")}
+          </strong>
           <div className="grow" />
+          {updateVersion && (
+            <button
+              type="button"
+              className="updateAvailable"
+              onClick={() => show("support")}
+            >
+              {tr("可更新至", "Update to")} {updateVersion}
+            </button>
+          )}
           {page === 0 && !!messages.length && !fold && (
             <button
-              aria-label="在当前会话中查找"
-              title={"在当前会话中查找 · " + mod + "F"}
+              aria-label={uiText("在当前会话中查找")}
+              title={uiText("在当前会话中查找 · ") + mod + "F"}
               onClick={() => show("find")}
             >
               <Search />
@@ -2233,7 +2338,9 @@ function App() {
           )}
           {!browser.visible && (
             <button
-              title={browser.hidden ? "恢复浏览器" : "打开浏览器"}
+              title={
+                browser.hidden ? uiText("恢复浏览器") : uiText("打开浏览器")
+              }
               className={browser.hidden ? "resumeBrowser" : ""}
               onClick={() => {
                 if (!browser.hidden) return focusBrowser();
@@ -2247,23 +2354,23 @@ function App() {
           {page === 0 && activeFolder?.kind === "project" && (
             <button
               className="chatHeaderAction"
-              title="代码工作区"
-              aria-label="代码工作区"
+              title={uiText("代码工作区")}
+              aria-label={uiText("代码工作区")}
               onClick={() => show("code")}
             >
               <Braces />
-              <span>代码工作区</span>
+              <span>{uiText("代码工作区")}</span>
             </button>
           )}
           {page === 0 && (
             <button
               className="chatHeaderAction"
-              title="实时语音"
-              aria-label="实时语音"
+              title={uiText("实时语音")}
+              aria-label={uiText("实时语音")}
               onClick={() => show("voice")}
             >
               <Mic />
-              <span>语音</span>
+              <span>{uiText("语音")}</span>
             </button>
           )}
           {fold && (
@@ -2274,13 +2381,16 @@ function App() {
                 onManage={() => show("usage")}
                 onConnect={() => show("settings")}
               />
-              <button title="设置" onClick={() => show("preferences")}>
+              <button
+                title={uiText("设置")}
+                onClick={() => show("preferences")}
+              >
                 <SettingsIcon />
               </button>
             </>
           )}
           {page === 0 && chat && (
-            <button title="会话管理" onClick={() => show({ chat })}>
+            <button title={uiText("会话管理")} onClick={() => show({ chat })}>
               <MoreHorizontal />
             </button>
           )}
@@ -2288,7 +2398,7 @@ function App() {
           {page !== 0 && (
             <button onClick={() => go(0)}>
               <MessageSquare />
-              返回对话
+              {uiText("返回对话")}
             </button>
           )}
         </div>
@@ -2298,8 +2408,8 @@ function App() {
               <div className="chatReadError" role="alert">
                 <span title={feed.error}>
                   {messages.length
-                    ? "会话更新失败，已保留原消息"
-                    : "会话加载失败"}
+                    ? uiText("会话更新失败，已保留原消息")
+                    : uiText("会话加载失败")}
                 </span>
                 <button
                   type="button"
@@ -2307,7 +2417,8 @@ function App() {
                   disabled={feed.loading}
                   onClick={() => void reload(id)}
                 >
-                  <RefreshCw /> {feed.loading ? "正在重试…" : "重新加载消息"}
+                  <RefreshCw />{" "}
+                  {feed.loading ? uiText("正在重试…") : uiText("重新加载消息")}
                 </button>
               </div>
             )}
@@ -2327,7 +2438,7 @@ function App() {
                 <div className="messages" aria-busy={!!feed.loading}>
                   {feed.loading && !feed.error && (
                     <div className="commandStatus" role="status">
-                      正在加载会话…
+                      {uiText("正在加载会话…")}
                     </div>
                   )}
                 </div>
@@ -2349,7 +2460,7 @@ function App() {
             initial={quick}
             consumed={() => plan(null)}
             saved={() => {
-              info("已创建定时任务");
+              info(uiText("已创建定时任务"));
             }}
           />
         )}
@@ -2373,8 +2484,8 @@ function App() {
             ...(page === 0 && messages.length
               ? [
                   {
-                    label: "在当前会话中查找",
-                    keywords: "搜索消息 find",
+                    label: uiText("在当前会话中查找"),
+                    keywords: uiText("搜索消息 find"),
                     icon: Search,
                     shortcut: mod + "F",
                     run: () => show("find"),
@@ -2382,26 +2493,26 @@ function App() {
                 ]
               : []),
             {
-              label: "新建对话",
-              keywords: "新建会话 new chat",
+              label: uiText("新建对话"),
+              keywords: uiText("新建会话 new chat"),
               icon: SquarePen,
               shortcut: mod + "N",
               run: () => home(),
             },
             {
               label: browser.visible
-                ? "聚焦网页地址"
+                ? uiText("聚焦网页地址")
                 : browser.hidden
-                  ? "恢复浏览器"
-                  : "打开浏览器",
-              keywords: "浏览器 网址 网页 地址栏 browser url",
+                  ? uiText("恢复浏览器")
+                  : uiText("打开浏览器"),
+              keywords: uiText("浏览器 网址 网页 地址栏 browser url"),
               icon: Globe,
               shortcut: mod + "L",
               run: focusBrowser,
             },
             {
-              label: "新建浏览器标签页",
-              keywords: "新建网页 tab browser",
+              label: uiText("新建浏览器标签页"),
+              keywords: uiText("新建网页 tab browser"),
               icon: Plus,
               shortcut: mod + "T",
               run: () => {
@@ -2410,27 +2521,27 @@ function App() {
               },
             },
             {
-              label: "设置",
-              keywords: "偏好设置 settings preferences",
+              label: uiText("设置"),
+              keywords: uiText("偏好设置 settings preferences"),
               icon: SettingsIcon,
               shortcut: mod + ",",
               run: () => show("preferences"),
             },
             {
-              label: fold ? "展开侧栏" : "收起侧栏",
-              keywords: "侧边栏 sidebar",
+              label: fold ? uiText("展开侧栏") : uiText("收起侧栏"),
+              keywords: uiText("侧边栏 sidebar"),
               icon: PanelLeft,
               shortcut: mod + "B",
               run: toggleSidebar,
             },
             {
-              label: "模型连接",
-              keywords: "模型设置 models connections",
+              label: uiText("模型连接"),
+              keywords: uiText("模型设置 models connections"),
               icon: Plug,
               run: () => show("settings"),
             },
             ...nav.map(([label, icon], i) => ({
-              label,
+              label: uiText(label),
               icon,
               run: () => {
                 browser.shrink();
@@ -2440,6 +2551,8 @@ function App() {
           ]}
         />
       ) : pop === "settings" ||
+        pop === "privacy" ||
+        pop === "support" ||
         pop === "preferences" ||
         pop === "usage" ||
         pop === "control" ? (
@@ -2447,15 +2560,38 @@ function App() {
           key={pop}
           {...shared}
           initial={
-            pop === "usage"
-              ? "usage"
-              : pop === "settings"
-                ? "models"
-                : pop === "control"
-                  ? "tools"
-                  : "general"
+            pop === "privacy" || pop === "support"
+              ? pop
+              : pop === "usage"
+                ? "usage"
+                : pop === "settings"
+                  ? "models"
+                  : pop === "control"
+                    ? "tools"
+                    : "general"
           }
           model={model}
+          replay={() => {
+            savePreference("welcome", "started");
+            resetGuide((v) => v + 1);
+            close();
+            if (
+              id ||
+              folder ||
+              page ||
+              draft.body ||
+              draft.files.length ||
+              draft.images.length ||
+              draft.tool ||
+              draft.workflow !== null
+            )
+              info(
+                tr(
+                  "在空白新对话中查看引导。",
+                  "Open a blank chat to see the guide.",
+                ),
+              );
+          }}
           choose={choose}
           signIn={signIn}
           appearance={appearance}
@@ -2509,7 +2645,7 @@ function App() {
                 const [next] = await api<Chat[]>("chat", { id: k });
                 if (next && idRef.current === id) switchTo(next);
               }
-              info("已更新计划");
+              info(uiText("已更新计划"));
             }}
           />
         ) : "folder" in pop ? (
@@ -2532,7 +2668,7 @@ function App() {
         ) : "mid" in pop ? (
           <Result {...shared} mid={pop.mid} />
         ) : (
-          <Modal title="本轮附件" close={close} wide>
+          <Modal title={uiText("本轮附件")} close={close} wide>
             <div className="preview">
               {pop.pictures.map((p, i) => (
                 <img
@@ -2552,17 +2688,20 @@ function App() {
         ))
       )}
       {(connecting || loginError) && (
-        <Modal title="使用 ChatGPT 登录" close={close}>
+        <Modal title={uiText("使用 ChatGPT 登录")} close={close}>
           {connecting ? (
             <>
               <p role="status">
                 {cancelling
-                  ? "正在取消登录…"
-                  : "正在连接 Codex。如浏览器打开了登录页，请在页面上完成授权。"}
+                  ? uiText("正在取消登录…")
+                  : uiText(
+                      "正在连接 Codex。如浏览器打开了登录页，请在页面上完成授权。",
+                    )}
               </p>
               <small>
-                授权后自动选择可用模型，仅使用 ChatGPT 额度。此登录与本机其他
-                Codex 账号分开保存。
+                {uiText(
+                  "授权后自动选择可用模型，仅使用 ChatGPT 额度。此登录与本机其他 Codex 账号分开保存。",
+                )}
               </small>
               <div className="bar loginActions">
                 <button
@@ -2570,7 +2709,7 @@ function App() {
                   disabled={cancelling}
                   onClick={close}
                 >
-                  取消登录
+                  {uiText("取消登录")}
                 </button>
               </div>
             </>
@@ -2581,9 +2720,9 @@ function App() {
               </p>
               <div className="bar loginActions">
                 <button className="primary" onClick={() => void signIn()}>
-                  重新登录
+                  {uiText("重新登录")}
                 </button>
-                <button onClick={close}>返回模型中心</button>
+                <button onClick={close}>{uiText("返回模型中心")}</button>
               </div>
             </>
           )}

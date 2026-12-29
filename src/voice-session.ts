@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 export type VoiceConnection = {
   answer: (sdp: string) => Promise<string>;
   message: (event: VoiceEvent) => void;
@@ -39,10 +40,16 @@ export function parseVoiceEvent(data: unknown): VoiceEvent | null {
     const value = JSON.parse(data);
     if (!value || typeof value !== "object" || typeof value.type !== "string")
       return null;
-    if (value.type === "response.output_audio_transcript.delta" &&
-        typeof value.delta !== "string") return null;
-    if (value.type === "conversation.item.input_audio_transcription.completed" &&
-        typeof value.transcript !== "string") return null;
+    if (
+      value.type === "response.output_audio_transcript.delta" &&
+      typeof value.delta !== "string"
+    )
+      return null;
+    if (
+      value.type === "conversation.item.input_audio_transcription.completed" &&
+      typeof value.transcript !== "string"
+    )
+      return null;
     return value;
   } catch {
     return null;
@@ -114,7 +121,7 @@ export class VoiceSession {
     return call;
   }
 
-  stop(message = "通话已结束"): void {
+  stop(message = uiText("通话已结束")): void {
     const call = this.release();
     if (!call) return;
     call.live(false);
@@ -132,19 +139,22 @@ export class VoiceSession {
     const call: Call = { ...options, muted: false, talking: false };
     this.current = call;
     call.live(true);
-    call.status("正在读取语音设置…");
+    call.status(uiText("正在读取语音设置…"));
     try {
       const connection = await call.prepare();
       if (!this.valid(call)) return;
       if (!navigator.mediaDevices?.getUserMedia)
-        throw Error("当前 WebView 不支持麦克风，请检查系统权限");
-      if (typeof RTCPeerConnection === "undefined" || typeof Audio === "undefined")
-        throw Error("当前 WebView 不支持实时语音连接");
+        throw Error(uiText("当前 WebView 不支持麦克风，请检查系统权限"));
+      if (
+        typeof RTCPeerConnection === "undefined" ||
+        typeof Audio === "undefined"
+      )
+        throw Error(uiText("当前 WebView 不支持实时语音连接"));
       const pc = new RTCPeerConnection();
       call.pc = pc;
       const audio = new Audio();
       call.audio = audio;
-      call.status("等待麦克风授权…");
+      call.status(uiText("等待麦克风授权…"));
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true },
       });
@@ -154,17 +164,20 @@ export class VoiceSession {
       }
       call.stream = stream;
       const tracks = stream.getTracks();
-      if (!tracks.length || tracks.every((track) => track.readyState === "ended"))
-        throw Error("麦克风不可用，请检查设备和系统权限");
+      if (
+        !tracks.length ||
+        tracks.every((track) => track.readyState === "ended")
+      )
+        throw Error(uiText("麦克风不可用，请检查设备和系统权限"));
       // Include connection setup in the microphone time limit.
       call.timer = window.setTimeout(() => {
-        if (this.current === call) this.stop("已达到 30 分钟通话时限");
+        if (this.current === call) this.stop(uiText("已达到 30 分钟通话时限"));
       }, 1_800_000);
       this.sync(call);
-      call.status("正在连接…");
+      call.status(uiText("正在连接…"));
       for (const track of tracks) {
         track.onended = () => {
-          if (this.current === call) this.stop("麦克风已断开");
+          if (this.current === call) this.stop(uiText("麦克风已断开"));
         };
         pc.addTrack(track, stream);
       }
@@ -173,19 +186,21 @@ export class VoiceSession {
         try {
           audio.srcObject = event.streams[0] ?? new MediaStream([event.track]);
           void audio.play().catch(() => {
-            if (this.current === call) this.stop("无法播放语音，请检查音频输出设备和播放权限");
+            if (this.current === call)
+              this.stop(uiText("无法播放语音，请检查音频输出设备和播放权限"));
           });
         } catch {
-          if (this.current === call) this.stop("无法播放语音，请检查音频输出设备和播放权限");
+          if (this.current === call)
+            this.stop(uiText("无法播放语音，请检查音频输出设备和播放权限"));
         }
       };
       const events = pc.createDataChannel("oai-events");
       call.events = events;
       events.onopen = () => {
-        if (this.valid(call)) call.status("等待说话");
+        if (this.valid(call)) call.status(uiText("等待说话"));
       };
       events.onclose = events.onerror = () => {
-        if (this.current === call) this.stop("语音连接已断开");
+        if (this.current === call) this.stop(uiText("语音连接已断开"));
       };
       events.onmessage = (event) => {
         if (!this.valid(call)) return;
@@ -193,25 +208,27 @@ export class VoiceSession {
         if (value) connection.message(value);
       };
       pc.onconnectionstatechange = () => {
-        if (this.current === call &&
-            ["disconnected", "failed", "closed"].includes(pc.connectionState))
-          this.stop("语音连接已断开");
+        if (
+          this.current === call &&
+          ["disconnected", "failed", "closed"].includes(pc.connectionState)
+        )
+          this.stop(uiText("语音连接已断开"));
       };
       const offer = await pc.createOffer();
       if (!this.valid(call)) return;
-      if (!offer.sdp) throw Error("未能创建语音连接请求");
+      if (!offer.sdp) throw Error(uiText("未能创建语音连接请求"));
       await pc.setLocalDescription(offer);
       if (!this.valid(call)) return;
       const answer = await connection.answer(offer.sdp);
       if (!this.valid(call)) return;
       if (typeof answer !== "string" || !answer.trim())
-        throw Error("语音服务没有返回有效的连接信息");
+        throw Error(uiText("语音服务没有返回有效的连接信息"));
       await pc.setRemoteDescription({ type: "answer", sdp: answer });
       this.valid(call);
     } catch (error) {
       if (this.current !== call) return;
       const message = error instanceof Error ? error.message : String(error);
-      this.stop(message || "语音连接失败，请重试");
+      this.stop(message || uiText("语音连接失败，请重试"));
     }
   }
 }

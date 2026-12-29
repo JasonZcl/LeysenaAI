@@ -83,7 +83,7 @@ fn checked_root(root: &Path) -> Result<PathBuf> {
 
 // Enforce the same portable spelling on every host, including ZIPs that will
 // eventually be opened on Windows. A colon can address an NTFS data stream.
-fn validate(name: &str) -> Result<()> {
+pub(crate) fn validate(name: &str) -> Result<()> {
     if name.len() > 512 || name.split('/').count() > 24 {
         return Err("文件路径过长或层级过深".into());
     }

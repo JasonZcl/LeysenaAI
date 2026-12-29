@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 import Papa from "papaparse";
 export type Sheet = { name: string; cells: string[][] };
 export function unwrap(text: string) {
@@ -115,12 +116,14 @@ function validate(book: Sheet[]) {
       name.length > 31 ||
       /[:\\/?*\[\]]|^'|'$/.test(name)
     )
-      throw Error("工作表名称重复或无效，请修改后再导出");
+      throw Error(uiText("工作表名称重复或无效，请修改后再导出"));
     if (
       cells.length > 1048576 ||
       cells.some((r) => r.length > 256 || r.some((c) => c.length > 32767))
     )
-      throw Error("工作表超限，最多 256 列，每个单元格最多 32767 个字符");
+      throw Error(
+        uiText("工作表超限，最多 256 列，每个单元格最多 32767 个字符"),
+      );
     seen.add(key);
   }
 }
@@ -128,7 +131,7 @@ export function csvBytes(raw: string) {
   const all = sheets(raw);
   validate(all);
   if (all.length !== 1)
-    throw Error("CSV 仅支持一个工作表，多表内容请选择 XLSX");
+    throw Error(uiText("CSV 仅支持一个工作表，多表内容请选择 XLSX"));
   const safe = all[0].cells.map((row) =>
     row.map((v) =>
       /^[\s\u0000-\u001F]*[=+@-]/.test(v) && typeof numberCell(v) !== "number"
@@ -200,7 +203,7 @@ export async function readSheets(data: ArrayBuffer) {
         cells.length >= 20000 ||
         (count += row.cellCount) > 250000
       )
-        throw Error("工作表较大，请拆分后再读取");
+        throw Error(uiText("工作表较大，请拆分后再读取"));
       cells.push(
         Array.from({ length: row.cellCount }, (_, i) => {
           const c = row.getCell(i + 1);
@@ -210,7 +213,8 @@ export async function readSheets(data: ArrayBuffer) {
               ? (c.value * 100).toFixed(Math.min(15, pct[1]?.length || 0)) + "%"
               : c.text;
           chars += value.length;
-          if (chars > 4000000) throw Error("工作表文字过多，请拆分后再读取");
+          if (chars > 4000000)
+            throw Error(uiText("工作表文字过多，请拆分后再读取"));
           return value;
         }),
       );

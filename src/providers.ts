@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 import type { Profile } from "./core";
 import { toolVendor } from "./tool-services.ts";
 export const providers = [
@@ -15,31 +16,41 @@ export const providers = [
   },
   {
     id: "qwen",
-    name: "通义千问 · 百炼",
+    get name() {
+      return uiText("通义千问 · 百炼");
+    },
     protocol: "chat",
     url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
   },
   {
     id: "kimi",
-    name: "Kimi · 月之暗面",
+    get name() {
+      return uiText("Kimi · 月之暗面");
+    },
     protocol: "chat",
     url: "https://api.moonshot.cn/v1",
   },
   {
     id: "tencent",
-    name: "混元 · 腾讯云",
+    get name() {
+      return uiText("混元 · 腾讯云");
+    },
     protocol: "chat",
     url: "https://tokenhub.tencentmaas.com/v1",
   },
   {
     id: "glm",
-    name: "智谱 GLM",
+    get name() {
+      return uiText("智谱 GLM");
+    },
     protocol: "chat",
     url: "https://open.bigmodel.cn/api/paas/v4",
   },
   {
     id: "bytedance",
-    name: "豆包 · 火山方舟",
+    get name() {
+      return uiText("豆包 · 火山方舟");
+    },
     protocol: "chat",
     url: "https://ark.cn-beijing.volces.com/api/v3",
   },
@@ -51,7 +62,9 @@ export const providers = [
   },
   {
     id: "siliconflow",
-    name: "硅基流动",
+    get name() {
+      return uiText("硅基流动");
+    },
     protocol: "chat",
     url: "https://api.siliconflow.cn/v1",
   },
@@ -97,7 +110,14 @@ export const providers = [
     protocol: "chat",
     url: "http://localhost:1234/v1",
   },
-  { id: "custom", name: "自定义 API", protocol: "chat", url: "" },
+  {
+    id: "custom",
+    get name() {
+      return uiText("自定义 API");
+    },
+    protocol: "chat",
+    url: "",
+  },
 ] as const;
 export const presets = providers.map(({ name, protocol, url }) => [
   name,
@@ -118,22 +138,32 @@ export const loginNames: Record<Login, string> = {
 export const agentInfo = {
   gemini: {
     command: "agy acp",
-    help: "使用 Google 账号授权。首次使用请安装 Antigravity CLI。",
+    get help() {
+      return uiText("使用 Google 账号授权。首次使用请安装 Antigravity CLI。");
+    },
     docs: "https://antigravity.google/docs/ide/extensions/acp/",
   },
   qwen: {
     command: "qwen --acp",
-    help: "先在终端运行 qwen，通过 /auth 选择 Qwen 账号，再连接。",
+    get help() {
+      return uiText("先在终端运行 qwen，通过 /auth 选择 Qwen 账号，再连接。");
+    },
     docs: "https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/",
   },
   kimi: {
     command: "kimi acp",
-    help: "先在终端运行 kimi login，完成设备授权后再连接。",
+    get help() {
+      return uiText("先在终端运行 kimi login，完成设备授权后再连接。");
+    },
     docs: "https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/reference/kimi-command.md",
   },
   mistral: {
     command: "vibe-acp",
-    help: "使用 Mistral AI Studio 账号授权。首次使用请安装 Mistral Vibe。",
+    get help() {
+      return uiText(
+        "使用 Mistral AI Studio 账号授权。首次使用请安装 Mistral Vibe。",
+      );
+    },
     docs: "https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides",
   },
 };
@@ -179,5 +209,5 @@ export function fresh(provider: Provider): Profile {
 export function connectionLabel(p: Profile) {
   if (p.member) return "ChatGPT";
   if (p.access) return loginNames[p.access];
-  return localService(serviceOf(p)) ? "本地" : "API";
+  return localService(serviceOf(p)) ? uiText("本地") : "API";
 }

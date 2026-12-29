@@ -1,3 +1,5 @@
+import { feedback } from "./native-feedback";
+import { uiText } from "./language";
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { Check, ShieldCheck, ShieldAlert, ShieldQuestion } from "lucide-react";
@@ -13,9 +15,9 @@ import { useComposerPopover } from "./use-composer-popover";
 import "./approval-menu.css";
 
 export function authorizeFullAccess() {
-  return confirm(fullAccessWarning, {
-    title: "启用完全访问权限？",
-    confirmLabel: "启用完全访问",
+  return confirm(fullAccessWarning(), {
+    title: uiText("启用完全访问权限？"),
+    confirmLabel: uiText("启用完全访问"),
     tone: "danger",
   });
 }
@@ -43,7 +45,8 @@ export function useApprovalMode(onError: Props["onError"]) {
         if (active) setMode(approvalMode(value));
       })
       .catch((error) => {
-        if (active) onError("无法读取操作权限，" + String(error));
+        if (active)
+          onError(uiText("无法读取操作权限，") + feedback(String(error)));
       });
     return () => {
       active = false;
@@ -87,7 +90,7 @@ export function ApprovalMenu({
       onSaving(true);
       await api("savePref", { id: "approval", value: next });
     } catch (error) {
-      onError("权限未更改，" + String(error));
+      onError(uiText("权限未更改，") + feedback(String(error)));
     } finally {
       pending.current = false;
       onSaving(false);
@@ -114,10 +117,10 @@ export function ApprovalMenu({
   const current = approvalChoices.find((item) => item.id === mode);
   const label =
     mode === "fullAccess"
-      ? "完全访问"
+      ? uiText("完全访问")
       : mode === "full"
-        ? "自动修改"
-        : current?.label || "操作权限";
+        ? uiText("自动修改")
+        : current?.label || uiText("操作权限");
   const Icon =
     mode === "fullAccess"
       ? ShieldAlert
@@ -133,9 +136,11 @@ export function ApprovalMenu({
         data-mode={mode}
         title={
           current?.hint ||
-          (mode === "full" ? "旧版自动修改，终端命令仍需批准" : "操作权限")
+          (mode === "full"
+            ? uiText("旧版自动修改，终端命令仍需批准")
+            : uiText("操作权限"))
         }
-        aria-label="操作权限"
+        aria-label={uiText("操作权限")}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
@@ -156,7 +161,7 @@ export function ApprovalMenu({
         createPortal(
           <div className="approvalPopover" ref={panel} style={position}>
             <header>
-              <span>如何批准操作？</span>
+              <span>{uiText("如何批准操作？")}</span>
               <button
                 type="button"
                 onClick={() => {
@@ -164,13 +169,13 @@ export function ApprovalMenu({
                   onSettings();
                 }}
               >
-                权限设置
+                {uiText("权限设置")}
               </button>
             </header>
             <div
               id={menuId}
               role="menu"
-              aria-label="操作权限"
+              aria-label={uiText("操作权限")}
               onKeyDown={navigate}
             >
               {approvalChoices.map((item) => (
@@ -190,8 +195,12 @@ export function ApprovalMenu({
                 </button>
               ))}
             </div>
-            {mode === "full" && <p>当前沿用旧版自动修改，运行命令仍需批准。</p>}
-            {running && <p>放宽权限从下一轮生效，收紧权限对后续步骤生效。</p>}
+            {mode === "full" && (
+              <p>{uiText("当前沿用旧版自动修改，运行命令仍需批准。")}</p>
+            )}
+            {running && (
+              <p>{uiText("放宽权限从下一轮生效，收紧权限对后续步骤生效。")}</p>
+            )}
           </div>,
           document.body,
         )}

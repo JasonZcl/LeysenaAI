@@ -1,3 +1,5 @@
+import { feedback } from "./native-feedback";
+import { uiText } from "./language";
 import {
   useEffect,
   useImperativeHandle,
@@ -101,7 +103,7 @@ export function ChatTimeline({
         : await api<Msg[]>("messages", { id, around: point.mid });
       if (token !== request.current) return;
       if (page && !page.some((m) => m.id === point.mid)) {
-        if (highlight) info("这条消息已移除");
+        if (highlight) info(uiText("这条消息已移除"));
         else latest();
         return;
       }
@@ -115,7 +117,7 @@ export function ChatTimeline({
     } catch (e) {
       if (token !== request.current) return;
       if (!highlight) latest();
-      info("消息定位失败 · " + String(e));
+      info(uiText("消息定位失败 · ") + feedback(String(e)));
     }
   }
 
@@ -156,7 +158,8 @@ export function ChatTimeline({
             : [{ ...rows[0], hasOlder: false }, ...rows.slice(1)],
       }));
     } catch (e) {
-      if (token === request.current) info("消息加载失败 · " + String(e));
+      if (token === request.current)
+        info(uiText("消息加载失败 · ") + feedback(String(e)));
     } finally {
       if (token === request.current) paging.current = false;
     }
@@ -183,7 +186,7 @@ export function ChatTimeline({
     <div className="messages">
       {anchor && target < 0 ? (
         <div className="commandStatus" role="status">
-          正在恢复阅读位置…
+          {uiText("正在恢复阅读位置…")}
         </div>
       ) : (
         <Virtuoso
@@ -215,7 +218,7 @@ export function ChatTimeline({
       {(newer || showLatest) && (
         <button className="latest" onClick={latest}>
           <ChevronDown />
-          {waiting ? "查看待批准操作" : "回到最新"}
+          {waiting ? uiText("查看待批准操作") : uiText("回到最新")}
         </button>
       )}
     </div>

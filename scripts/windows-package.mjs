@@ -2,6 +2,29 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
+import { win32 } from "node:path";
+
+// Rust embeds absolute source locations (including Cargo's registry) in panic
+// messages even with stripped debug symbols. Use Cargo's unit separator so
+// Windows build directories containing spaces remain a single argument.
+export function releaseRustflags(root, env) {
+  const flags =
+    env.CARGO_ENCODED_RUSTFLAGS?.split("\x1f") ??
+    (env.RUSTFLAGS ?? "").split(" ").filter(Boolean);
+  const cargo =
+    env.CARGO_HOME ||
+    (env.USERPROFILE && win32.join(env.USERPROFILE, ".cargo"));
+  for (const [from, to] of [
+    [root, "/source"],
+    [cargo, "/cargo"],
+  ]) {
+    if (!from || !win32.isAbsolute(from)) continue;
+    const dir = win32.resolve(from);
+    if (dir !== win32.parse(dir).root)
+      flags.push(`--remap-path-prefix=${dir}=${to}`);
+  }
+  return flags.filter(Boolean).join("\x1f");
+}
 
 // Only the default Windows builds can be reproduced by the bundle command
 // below. Leave custom targets, features, signing options and dev runs alone.

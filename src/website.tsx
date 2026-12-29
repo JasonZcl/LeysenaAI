@@ -1,3 +1,5 @@
+import { feedback } from "./native-feedback";
+import { uiText } from "./language";
 import { useState, useEffect, useRef, useLayoutEffect } from "react";
 import { api } from "./core";
 import { browserBounds } from "./browser-tabs";
@@ -22,11 +24,11 @@ function Meters({ windows }: { windows: Snapshot["windows"] }) {
       {windows.map((w, i) => {
         const period =
           w.minutes === 300
-            ? "5 小时"
+            ? uiText("5 小时")
             : w.minutes === 10080
-              ? "每周"
+              ? uiText("每周")
               : w.minutes
-                ? w.minutes + " 分钟"
+                ? w.minutes + uiText(" 分钟")
                 : "";
         const title = w.label
           ? w.label + (period ? " · " + period : "")
@@ -35,32 +37,37 @@ function Meters({ windows }: { windows: Snapshot["windows"] }) {
         const remaining =
           seconds >= 3600
             ? Math.floor(seconds / 3600) +
-              " 小时 " +
+              uiText(" 小时 ") +
               Math.floor((seconds % 3600) / 60) +
-              " 分钟"
+              uiText(" 分钟")
             : seconds >= 60
-              ? Math.floor(seconds / 60) + " 分钟"
-              : seconds + " 秒";
+              ? Math.floor(seconds / 60) + uiText(" 分钟")
+              : seconds + uiText(" 秒");
         return (
           <div key={i}>
             <div className="usageHeading">
               <strong>{title}</strong>
               <span>
-                剩余 {+(100 - w.used).toFixed(2)}% · 已用 {+w.used.toFixed(2)}%
+                {uiText("剩余")} {+(100 - w.used).toFixed(2)}
+                {uiText("% · 已用")} {+w.used.toFixed(2)}%
               </span>
             </div>
-            <progress aria-label={title + " 已用"} value={w.used} max={100} />
+            <progress
+              aria-label={title + uiText(" 已用")}
+              value={w.used}
+              max={100}
+            />
             {w.maximum && (
               <small>
-                剩余 {w.left} / {w.maximum}
+                {uiText("剩余")} {w.left} / {w.maximum}
               </small>
             )}
             {!!w.reset && (
               <small>
                 {clock(w.reset)}{" "}
                 {seconds > 0
-                  ? "重置 · 还有 " + remaining
-                  : "已到重置时间，请重新读取"}
+                  ? uiText("重置 · 还有 ") + remaining
+                  : uiText("已到重置时间，请重新读取")}
               </small>
             )}
           </div>
@@ -87,9 +94,12 @@ export function ApiLimits({ id, tick }: { id: string; tick: number }) {
   if (!value) return null;
   return (
     <>
-      <h3>{value.source === "gateway" ? "网关用量" : "API 限流"}</h3>
+      <h3>
+        {value.source === "gateway" ? uiText("网关用量") : uiText("API 限流")}
+      </h3>
       <small>
-        上次请求返回于 {clock(value.at)}，仅供查看。会员额度请在下方单独查询。
+        {uiText("上次请求返回于")} {clock(value.at)}
+        {uiText("，仅供查看。会员额度请在下方单独查询。")}
       </small>
       <Meters windows={value.windows} />
     </>
@@ -140,7 +150,7 @@ function UsageViewport({
           if (live) ready(true);
         },
         (e) => {
-          if (live) note(String(e));
+          if (live) note(feedback(String(e)));
         },
       );
     };
@@ -175,7 +185,9 @@ export function WebsiteUsage({ expected }: { expected: string }) {
     const data = parseUsage(s, Date.now(), expected);
     if (!data)
       throw Error(
-        "没有识别到一致的额度。请包含 5 小时或每周限额、已用或剩余百分比。",
+        uiText(
+          "没有识别到一致的额度。请包含 5 小时或每周限额、已用或剩余百分比。",
+        ),
       );
     show(data);
     edit(false);
@@ -211,7 +223,7 @@ export function WebsiteUsage({ expected }: { expected: string }) {
           set("");
           edit(false);
           show(undefined);
-          note("已清空本次读取。");
+          note(uiText("已清空本次读取。"));
           return;
         case "back":
           await site("back");
@@ -221,7 +233,8 @@ export function WebsiteUsage({ expected }: { expected: string }) {
           return;
       }
     } catch (e) {
-      if (target === session.current) note(String(e).replace(/^Error: /, ""));
+      if (target === session.current)
+        note(feedback(String(e)).replace(/^Error: /, ""));
     } finally {
       busy(false);
     }
@@ -241,34 +254,40 @@ export function WebsiteUsage({ expected }: { expected: string }) {
   );
   return (
     <>
-      <h3>ChatGPT 官网用量</h3>
+      <h3>{uiText("ChatGPT 官网用量")}</h3>
       <small>
         {expected
-          ? "请核对网页账号为 " + expected + "。"
-          : "请先核对网页账号。"}
-        只在点击读取时识别页面上显示的用量，关闭面板会清空结果。读取不会切换对话账号或消耗重置次数。
+          ? uiText("请核对网页账号为 ") + expected + "。"
+          : uiText("请先核对网页账号。")}
+        {uiText(
+          "只在点击读取时识别页面上显示的用量，关闭面板会清空结果。读取不会切换对话账号或消耗重置次数。",
+        )}
       </small>
       <div className="bar">
-        {action("open", "打开官网")}
-        {action("close", "清空读取结果")}
+        {action("open", uiText("打开官网"))}
+        {action("close", uiText("清空读取结果"))}
       </div>
       {visible && (
-        <Modal title="ChatGPT 官网用量" className="usageDialog" close={dismiss}>
+        <Modal
+          title={uiText("ChatGPT 官网用量")}
+          className="usageDialog"
+          close={dismiss}
+        >
           <div className="bar">
             <small role="status">
               {notice ||
                 (ready
-                  ? "请在下方登录，核对账号和用量后再读取。"
-                  : "正在打开官网…")}
+                  ? uiText("请在下方登录，核对账号和用量后再读取。")
+                  : uiText("正在打开官网…"))}
             </small>
-            {action("back", "回到用量页")}
-            {action("read", "读取当前页")}
+            {action("back", uiText("回到用量页"))}
+            {action("read", uiText("读取当前页"))}
           </div>
           <UsageViewport ready={setReady} note={note} />
         </Modal>
       )}
       <div className="bar">
-        {action("external", "用系统浏览器打开")}
+        {action("external", uiText("用系统浏览器打开"))}
         <button
           disabled={pending}
           onClick={() => {
@@ -277,21 +296,23 @@ export function WebsiteUsage({ expected }: { expected: string }) {
             note("");
           }}
         >
-          {paste ? "取消粘贴" : "粘贴额度"}
+          {paste ? uiText("取消粘贴") : uiText("粘贴额度")}
         </button>
       </div>
       {paste && (
         <>
           <textarea
             rows={4}
-            aria-label="官网额度文字"
+            aria-label={uiText("官网额度文字")}
             spellCheck={false}
             maxLength={65537}
             value={value}
             onChange={(e) => set(e.target.value)}
-            placeholder="只粘贴额度文字，例如「每周限额 剩余 92%」。请勿粘贴密码或令牌。"
+            placeholder={uiText(
+              "只粘贴额度文字，例如「每周限额 剩余 92%」。请勿粘贴密码或令牌。",
+            )}
           />
-          <div className="bar">{action("paste", "识别额度")}</div>
+          <div className="bar">{action("paste", uiText("识别额度"))}</div>
         </>
       )}
       {!visible && notice && <small role="status">{notice}</small>}
@@ -301,12 +322,20 @@ export function WebsiteUsage({ expected }: { expected: string }) {
             <strong>
               {usage.plan} {usage.price}
             </strong>
-            <small>{clock(usage.at)} 读取</small>
+            <small>
+              {clock(usage.at)} {uiText("读取")}
+            </small>
           </div>
           <Meters windows={usage.windows} />
-          {usage.balance != null && <small>积分余额 {usage.balance}</small>}
+          {usage.balance != null && (
+            <small>
+              {uiText("积分余额")} {usage.balance}
+            </small>
+          )}
           {usage.resetCredits != null && (
-            <small>可重置 {usage.resetCredits} 次，仅供查看</small>
+            <small>
+              {uiText("可重置")} {usage.resetCredits} {uiText("次，仅供查看")}
+            </small>
           )}
         </section>
       )}

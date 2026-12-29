@@ -1,3 +1,5 @@
+import { feedback } from "./native-feedback";
+import { uiText } from "./language";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -103,7 +105,7 @@ export function FollowupQueue({
           if (value.length < 2) setFolded(false);
         },
         (error) => {
-          if (active && current === version) info(String(error));
+          if (active && current === version) info(feedback(String(error)));
         },
       );
     };
@@ -111,7 +113,7 @@ export function FollowupQueue({
     const unlisten = listen<string>("outbox-changed", (event) => {
       if (active && event.payload === id) refresh();
     }).catch((error) => {
-      if (active) info(String(error));
+      if (active) info(feedback(String(error)));
     });
     void unlisten.then(() => {
       if (active) refresh();
@@ -160,7 +162,7 @@ export function FollowupQueue({
       } else await api(op, { id, mid, item, next });
     } catch (error) {
       moving.current = null;
-      info(String(error));
+      info(feedback(String(error)));
       reload.current();
     } finally {
       submitting.current = false;
@@ -168,7 +170,11 @@ export function FollowupQueue({
     }
   }
   return (
-    <section className="followupPanel" aria-label="待发消息" aria-live="polite">
+    <section
+      className="followupPanel"
+      aria-label={uiText("待发消息")}
+      aria-live="polite"
+    >
       {rows.length > 1 && (
         <button
           type="button"
@@ -178,9 +184,19 @@ export function FollowupQueue({
           onClick={() => setFolded(!folded)}
         >
           <ListEnd />
-          <span>待发消息 · {rows.length}</span>
-          {!!applying && <span>{applying} 条补充本轮</span>}
-          {!!held && <span className="followupHeld">{held} 条未发送</span>}
+          <span>
+            {uiText("待发消息 ·")} {rows.length}
+          </span>
+          {!!applying && (
+            <span>
+              {applying} {uiText("条补充本轮")}
+            </span>
+          )}
+          {!!held && (
+            <span className="followupHeld">
+              {held} {uiText("条未发送")}
+            </span>
+          )}
           {folded ? <ChevronDown /> : <ChevronUp />}
         </button>
       )}
@@ -194,15 +210,15 @@ export function FollowupQueue({
           const index = queue.indexOf(row);
           const current = !row.reason && row.target === "current";
           const label = row.reason
-            ? "未发送"
+            ? uiText("未发送")
             : current
-              ? "本轮补充"
+              ? uiText("本轮补充")
               : row.interrupt
-                ? "优先发送"
+                ? uiText("优先发送")
                 : index < 0
-                  ? "待发送"
-                  : "排队 " + (index + 1);
-          const title = row.body || "仅附件";
+                  ? uiText("待发送")
+                  : uiText("排队 ") + (index + 1);
+          const title = row.body || uiText("仅附件");
           return (
             <div
               key={row.id}
@@ -214,38 +230,49 @@ export function FollowupQueue({
                 <button
                   type="button"
                   className="followupText"
-                  title="查看或编辑待发消息"
-                  aria-label={"编辑待发消息 " + title}
+                  title={uiText("查看或编辑待发消息")}
+                  aria-label={uiText("编辑待发消息 ") + title}
                   disabled={locked}
                   onClick={() => void update("openQueuedText", row.id)}
                 >
                   <span>{title}</span>
-                  {row.reason && <small>{row.reason}，可取回后发送</small>}
+                  {row.reason && (
+                    <small>
+                      {feedback(row.reason)}
+                      {uiText("，可取回后发送")}
+                    </small>
+                  )}
                 </button>
               ) : (
                 <div className="followupText" title={title}>
                   <span>{title}</span>
                   {current && (
                     <small>
-                      {paused ? "继续任务后加入" : "等待加入下一次模型请求"}
+                      {paused
+                        ? uiText("继续任务后加入")
+                        : uiText("等待加入下一次模型请求")}
                     </small>
                   )}
                 </div>
               )}
-              {!!row.attachments && <small>{row.attachments} 个附件</small>}
+              {!!row.attachments && (
+                <small>
+                  {row.attachments} {uiText("个附件")}
+                </small>
+              )}
               {index >= 0 && queue.length > 1 && (
                 <div className="followupMove">
                   <button
-                    title="上移"
-                    aria-label={"上移 " + title}
+                    title={uiText("上移")}
+                    aria-label={uiText("上移 ") + title}
                     disabled={locked || index === 0}
                     onClick={() => move(index, -1)}
                   >
                     <ChevronUp />
                   </button>
                   <button
-                    title="下移"
-                    aria-label={"下移 " + title}
+                    title={uiText("下移")}
+                    aria-label={uiText("下移 ") + title}
                     disabled={locked || index === queue.length - 1}
                     onClick={() => move(index, 1)}
                   >
@@ -256,40 +283,40 @@ export function FollowupQueue({
               {index >= 0 && steerable && row.target === "either" && (
                 <button
                   className="steerQueued"
-                  title={"补充本轮 · " + steerHint}
-                  aria-label={"补充本轮 " + title}
+                  title={uiText("补充本轮 · ") + uiText(steerHint)}
+                  aria-label={uiText("补充本轮 ") + title}
                   disabled={locked}
                   onClick={() => void update("steer", row.id)}
                 >
                   <CornerUpLeft />
-                  <span>补充本轮</span>
+                  <span>{uiText("补充本轮")}</span>
                 </button>
               )}
               {index >= 0 && (
                 <button
                   className="prioritizeQueued"
-                  title={interruptHint}
-                  aria-label={"停止并发送 " + title}
+                  title={uiText(interruptHint)}
+                  aria-label={uiText("停止并发送 ") + title}
                   disabled={locked}
                   onClick={() => void update("prioritizeQueued", row.id)}
                 >
                   <SquareArrowUp />
-                  <span>停止并发送</span>
+                  <span>{uiText("停止并发送")}</span>
                 </button>
               )}
               {!current && (
                 <>
                   <button
-                    title="取回编辑"
-                    aria-label={"取回编辑 " + title}
+                    title={uiText("取回编辑")}
+                    aria-label={uiText("取回编辑 ") + title}
                     disabled={locked}
                     onClick={() => void edit(row.id)}
                   >
                     <Pencil />
                   </button>
                   <button
-                    title="移除待发消息"
-                    aria-label={"移除待发消息 " + title}
+                    title={uiText("移除待发消息")}
+                    aria-label={uiText("移除待发消息 ") + title}
                     disabled={locked}
                     onClick={() => void update("removeQueued", row.id)}
                   >
@@ -347,16 +374,20 @@ export function FollowupActions({
           <button
             id="interrupt-send"
             disabled={disabled}
-            title={interruptHint}
+            title={uiText(interruptHint)}
             onClick={() => void send("interrupt")}
           >
-            停止并发送
+            {uiText("停止并发送")}
           </button>
           {modes.map((mode) => {
             const selected = mode === primary;
             const Icon = mode === "steer" ? CornerUpLeft : ListEnd;
-            const label = mode === "steer" ? "补充本轮" : "排队发送";
-            const hint = mode === "steer" ? steerHint : "本轮成功后按顺序发送";
+            const label =
+              mode === "steer" ? uiText("补充本轮") : uiText("排队发送");
+            const hint =
+              mode === "steer"
+                ? uiText(steerHint)
+                : uiText("本轮成功后按顺序发送");
             const key = selected ? "Enter" : modifier + "Enter";
             return (
               <button

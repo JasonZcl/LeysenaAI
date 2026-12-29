@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 import type { Profile } from "./core";
 import type { ConnectionUsage, localSummary } from "./usage-summary";
 
@@ -102,7 +103,9 @@ export function createUsageCache(load: {
           if (entry.epoch !== epoch) return;
           entry.remoteAt = clock();
           // A transient failure keeps the clearly dated previous observation.
-          publish(entry, { remoteError: "暂时无法读取服务额度，请刷新重试。" });
+          publish(entry, {
+            remoteError: uiText("暂时无法读取服务额度，请刷新重试。"),
+          });
         },
       )
       .finally(() => {

@@ -362,11 +362,24 @@ export async function checkWebExport({
       if (run.steps.length < 4) return false;
       if (/private-fixture|fixture-stitch-key/.test(JSON.stringify(run.steps)))
         throw Error("Stitch response in history");
-      return (
-        !!document.querySelector(".webFiles")?.textContent?.includes("2 / 2") &&
-        pane()?.getAttribute("aria-busy") === "false"
-      );
+      return !!document
+        .querySelector(".webFiles")
+        ?.textContent?.includes("2 / 2");
     }, "stitch-v1-recovery");
+    // Publishing the verified files and loading a native WebView are distinct
+    // operations. A second checkpoint makes a slow renderer distinguishable
+    // from a failed retry or missing import.
+    await wait(() => {
+      const error = pane()?.querySelector(".browserError");
+      if (error) throw Error("Stitch reader: " + error.textContent);
+      return pane()?.getAttribute("aria-busy") === "false";
+    }, "stitch-v1-preview");
+    const recovered = await api<typeof reader>("browserPane", {
+      modal: false,
+      mode: "testReader",
+      tabId: Number(pane()!.dataset.tabId),
+    });
+    if (recovered.count !== 2) throw Error("Stale Stitch preview after retry");
     const modern = await stitch("exportStitch");
     if (modern.pageCount !== 3 || modern.loaded !== 3)
       throw Error("modern Stitch export failed");

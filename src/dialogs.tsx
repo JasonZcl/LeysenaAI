@@ -1,3 +1,4 @@
+import { uiText } from "./language";
 import {
   useEffect,
   useId,
@@ -97,8 +98,8 @@ export function FeedbackToast({
           <span>{message}</span>
           <button
             type="button"
-            aria-label="关闭提示"
-            title="关闭提示"
+            aria-label={uiText("关闭提示")}
+            title={uiText("关闭提示")}
             onClick={onDismiss}
           >
             <X aria-hidden="true" />
@@ -229,7 +230,12 @@ export function Modal({
       >
         <header>
           <h2>{title}</h2>
-          <button type="button" onClick={close} title="关闭" aria-label="关闭">
+          <button
+            type="button"
+            onClick={close}
+            title={uiText("关闭")}
+            aria-label={uiText("关闭")}
+          >
             <X />
           </button>
         </header>
@@ -308,7 +314,7 @@ function ConfirmationDialog({ item }: { item: Confirmation }) {
   const Icon = danger ? TriangleAlert : CircleHelp;
   return (
     <Modal
-      title={item.options.title || "请确认"}
+      title={item.options.title || uiText("请确认")}
       close={() => settle(item.id, false)}
       role="alertdialog"
       className={`appConfirm${danger ? " appConfirmDanger" : ""}`}
@@ -327,7 +333,7 @@ function ConfirmationDialog({ item }: { item: Confirmation }) {
           <span>
             {item.field.label}
             <small aria-live="polite">
-              {count} / {item.field.limit} 字
+              {count} / {item.field.limit} {uiText("字")}
             </small>
           </span>
           <textarea
@@ -338,7 +344,10 @@ function ConfirmationDialog({ item }: { item: Confirmation }) {
             onChange={(e) => setValue(e.target.value)}
           />
           {invalid && (
-            <small>请输入 1 至 {item.field.limit} 个字，原问题会保留。</small>
+            <small>
+              {uiText("请输入 1 至")} {item.field.limit}{" "}
+              {uiText("个字，原问题会保留。")}
+            </small>
           )}
         </label>
       )}
@@ -350,7 +359,7 @@ function ConfirmationDialog({ item }: { item: Confirmation }) {
           data-confirm-action="cancel"
           onClick={() => settle(item.id, false)}
         >
-          {item.options.cancelLabel || "取消"}
+          {item.options.cancelLabel || uiText("取消")}
         </button>
         <button
           type="button"
@@ -359,7 +368,7 @@ function ConfirmationDialog({ item }: { item: Confirmation }) {
           disabled={invalid}
           onClick={() => settle(item.id, true, value.trim())}
         >
-          {item.options.confirmLabel || "确认继续"}
+          {item.options.confirmLabel || uiText("确认继续")}
         </button>
       </footer>
     </Modal>

@@ -24,7 +24,28 @@ import {
 let deliveryReply;
 // Only a boolean from a synthetic HttpOnly cookie is retained by this probe.
 let manualSession;
+let pilotGenerationAttempts = 0;
 const server = http.createServer((req, res) => {
+  if (req.url?.startsWith("/pilot-health/")) {
+    if (req.method === "POST") pilotGenerationAttempts++;
+    res.writeHead(400);
+    return res.end();
+  }
+  if (req.url === "/pilot-health") {
+    const anonymous =
+      pilotGenerationAttempts === 0 &&
+      req.method === "HEAD" &&
+      ![
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "x-goog-api-key",
+        "cookie",
+      ].some((name) => req.headers[name]) &&
+      !Number(req.headers["content-length"]);
+    res.writeHead(anonymous ? 204 : 400);
+    return res.end();
+  }
   if (req.method === "HEAD" && req.url === "/browser-session") {
     const status =
       manualSession === undefined ? 409 : manualSession ? 200 : 204;
@@ -32,7 +53,8 @@ const server = http.createServer((req, res) => {
     res.writeHead(status);
     return res.end();
   }
-  if (req.method === "HEAD" && req.url === "/finish-reads") return finishReads(res);
+  if (req.method === "HEAD" && req.url === "/finish-reads")
+    return finishReads(res);
   if (req.method === "HEAD" && req.url.startsWith("/delivery/")) {
     const pending = deliveryReply;
     if (pending && req.url === "/delivery/finish") {
@@ -79,7 +101,8 @@ const server = http.createServer((req, res) => {
         : {}),
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
-      "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'",
+      "Content-Security-Policy":
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'",
     });
     return res.end(`<!doctype html>
 <html lang="zh-CN">
@@ -301,7 +324,8 @@ const server = http.createServer((req, res) => {
     if (data.model === "followups") return mockFollowups(data, res);
     if (data.model === "project-steer") return mockSteering(data, res);
     if (data.model === "subagents") return mockSubagents(data, res);
-    if (data.model === "external-browser-test") return mockExternalBrowser(data, res);
+    if (data.model === "external-browser-test")
+      return mockExternalBrowser(data, res);
     if (mockProjectDecision(data, res)) return;
     if (data.model === "agent-tabs") return mockAgentTabs(data, res);
     if (data.model === "web-exports") return webExportModel(data, res);
@@ -352,8 +376,12 @@ const server = http.createServer((req, res) => {
             m.role === "user" &&
             m.content === "上一轮代码任务：" + interrupted + "\n本次要求：继续",
         ) ||
-          (data.messages.some((m) => m.role === "user" && m.content === interrupted) &&
-            data.messages.some((m) => m.role === "user" && m.content === "继续")))
+          (data.messages.some(
+            (m) => m.role === "user" && m.content === interrupted,
+          ) &&
+            data.messages.some(
+              (m) => m.role === "user" && m.content === "继续",
+            )))
       ) {
         reply = [
           read,
@@ -535,7 +563,9 @@ const server = http.createServer((req, res) => {
       };
       const direct = matchedTask === directTask;
       let action = scenarios[agentMarker]?.[actions.length];
-      if ([packageTask, repackageTask, boundBuild, delivery].includes(agentMarker)) {
+      if (
+        [packageTask, repackageTask, boundBuild, delivery].includes(agentMarker)
+      ) {
         const repeat = agentMarker === repackageTask;
         // The follow-up contains no path. Require the previous user's actual
         // versioning instruction, not just an assistant summary or a guess.
@@ -566,7 +596,9 @@ const server = http.createServer((req, res) => {
                   ? "已核对上文的 Windows 产物目录"
                   : agentMarker === boundBuild
                     ? "已在当前项目核对打包目录"
-                    : repeat ? "已沿用上一轮的打包目录" : "已核对打包目录",
+                    : repeat
+                      ? "已沿用上一轮的打包目录"
+                      : "已核对打包目录",
             };
           }
         }
@@ -633,7 +665,8 @@ const server = http.createServer((req, res) => {
             }
             if (index === 4) {
               valid &&= result.elements.some(
-                (item) => item.id === 2 && item.label === "验证输入" && !item.editable,
+                (item) =>
+                  item.id === 2 && item.label === "验证输入" && !item.editable,
               );
             }
           } else {
@@ -642,7 +675,10 @@ const server = http.createServer((req, res) => {
         }
         action = valid
           ? steps[index]
-          : { action: "finish", message: `浏览器测试失败：第 ${index} 步返回内容不符合预期` };
+          : {
+              action: "finish",
+              message: `浏览器测试失败：第 ${index} 步返回内容不符合预期`,
+            };
       } else if (agentMarker === "项目代理连续写入验证") {
         // Use the latest write as a cursor even if older context was trimmed.
         const previous = actions.at(-1);
@@ -695,8 +731,7 @@ const server = http.createServer((req, res) => {
             ]),
           ];
           action = { ...checks[index - 10], title: "核对测试结果 " + index };
-        }
-        else if (index === 29)
+        } else if (index === 29)
           action = {
             action: "finish",
             message: "已修复测试文件，第二次验证通过。",

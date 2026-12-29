@@ -1,3 +1,4 @@
+import { uiText } from "./language";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
 import { copy } from "./core";
@@ -45,7 +46,7 @@ function ChatCodeBlock({
     <div className="chatCodeBlock">
       <div className="chatCodeBar">
         <span className="chatCodeLanguage" title={language || undefined}>
-          {language || "代码"}
+          {language || uiText("代码")}
         </span>
         <button
           type="button"
@@ -61,12 +62,12 @@ function ChatCodeBlock({
           )}
           <span aria-live="polite">
             {status === "copied"
-              ? "已复制"
+              ? uiText("已复制")
               : status === "failed"
-                ? "复制失败，重试"
+                ? uiText("复制失败，重试")
                 : status === "copying"
-                  ? "复制中…"
-                  : "复制代码"}
+                  ? uiText("复制中…")
+                  : uiText("复制代码")}
           </span>
         </button>
       </div>
@@ -74,7 +75,7 @@ function ChatCodeBlock({
         ref={block}
         tabIndex={0}
         role="region"
-        aria-label={language || "代码"}
+        aria-label={language || uiText("代码")}
       >
         {children}
       </pre>
@@ -89,7 +90,7 @@ const chatBlocks: Components = {
       className="chatTableScroll"
       tabIndex={0}
       role="region"
-      aria-label="表格"
+      aria-label={uiText("表格")}
     >
       <table>{children}</table>
     </div>
@@ -109,7 +110,7 @@ export function MarkdownBody({
         remarkPlugins={[remarkGfm, remarkReplyLabels, remarkWebLinks]}
         components={{
           ...(chat && chatBlocks),
-          img: ({ alt }) => <span>{alt || "图片"}</span>,
+          img: ({ alt }) => <span>{alt || uiText("图片")}</span>,
           a: WebLink,
         }}
       >

@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 import type { Attachment, Draft, Msg, Picture } from "./core";
 
 export function slashQuery(body: string) {
@@ -30,7 +31,11 @@ type Recall = {
   pending?: symbol;
 };
 
-function appendPrompts(state: Recall, rows: readonly PromptRow[], more: boolean) {
+function appendPrompts(
+  state: Recall,
+  rows: readonly PromptRow[],
+  more: boolean,
+) {
   for (let i = rows.length - 1; i >= 0; i--) {
     const { user, body } = rows[i];
     if (user === 1 && body?.trim()) state.prompts.push(body);
@@ -65,7 +70,8 @@ export class PromptHistory {
   ) {
     this.sync(draft);
     const { selectionStart: start, selectionEnd: end, value } = input;
-    if (draft.images.length || draft.files.length || start !== end) return false;
+    if (draft.images.length || draft.files.length || start !== end)
+      return false;
     if (this.state) return start === 0 || end === value.length;
     if (direction === "newer") return false;
     if (start === 0) return true;
@@ -141,19 +147,19 @@ export async function readAttachments(
     if (!draft) return;
     if (file.type.startsWith("image/")) {
       if (draft.images.length + images.length >= 4)
-        throw Error("每轮最多添加 4 张图片");
+        throw Error(uiText("每轮最多添加 4 张图片"));
       images.push(await picture(file));
     } else {
       if (draft.files.length + docs.length >= 4)
-        throw Error("每轮最多添加 4 份资料");
+        throw Error(uiText("每轮最多添加 4 份资料"));
       docs.push(await readFile(file));
     }
   }
   const draft = current();
   if (!draft) return;
   if (draft.files.length + docs.length > 4)
-    throw Error("每轮最多添加 4 份资料");
+    throw Error(uiText("每轮最多添加 4 份资料"));
   if (draft.images.length + images.length > 4)
-    throw Error("每轮最多添加 4 张图片");
+    throw Error(uiText("每轮最多添加 4 张图片"));
   return { files: docs, images };
 }

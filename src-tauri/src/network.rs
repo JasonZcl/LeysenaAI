@@ -520,6 +520,13 @@ fn only_exact_model_selections_can_request_sources_or_services() {
 pub async fn handle(app: &AppHandle, a: &V) -> Result<V> {
     let ws = app.state::<Workspace>();
     let op = text(a, "op");
+    if op == "probeEndpoint" {
+        let base = model::valid_url(text(a, "url"))?;
+        let proxy = store::pref(&store::connect(&ws.path)?, "proxy")?;
+        let password = proxy_password(&proxy)?;
+        let response = proxy_probe(&proxy, &password, &base).await?;
+        return Ok(json!({"status":response["status"]}));
+    }
     if op == "publicModels" {
         let base = model::valid_url(text(a, "url"))?;
         let vendor = source(&base);

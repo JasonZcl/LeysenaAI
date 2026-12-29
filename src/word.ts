@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 import * as d from "docx";
 import { unwrap, divider, markdownTable, pipeRow } from "./sheets.ts";
 const pageWidth = 11906,
@@ -46,7 +47,7 @@ function rich(s: string, bold = false) {
 function wordTable(rows: string[][], align: string[]) {
   const n = rows.reduce((max, r) => Math.max(max, r.length), 0);
   if (n > 63 || n * rows.length > 50000)
-    throw Error("Word 表格过大，请减少列数或单元格数量");
+    throw Error(uiText("Word 表格过大，请减少列数或单元格数量"));
   const weights = Array.from({ length: n }, (_, i) =>
     Math.max(
       4,

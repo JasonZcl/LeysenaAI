@@ -1,3 +1,5 @@
+import { feedback } from "./native-feedback";
+import { uiText } from "./language";
 import { useEffect, useRef, useState } from "react";
 import { Check, LogIn, Trash2, BookOpen, UserRound } from "lucide-react";
 import { api, type Profile } from "./core";
@@ -56,7 +58,7 @@ export function AccountLogin({
       list(result.models);
       if (!profile) select(gateway ? "" : result.models[0]);
     } catch (e) {
-      if (ticket.current === current) fail(String(e));
+      if (ticket.current === current) fail(feedback(String(e)));
     } finally {
       if (ticket.current === current) wait(false);
     }
@@ -76,46 +78,55 @@ export function AccountLogin({
       ticket.current = "";
       onSaved(id);
     } catch (e) {
-      fail(String(e));
+      fail(feedback(String(e)));
     } finally {
       save(false);
     }
   }
   const unavailable = models.length > 0 && !models.includes(model);
   return (
-    <section className="memberConnection" aria-label={title + " 账号"}>
+    <section className="memberConnection" aria-label={title + uiText(" 账号")}>
       <div className="memberIntro">
         <div className="memberIcon">
           <UserRound />
         </div>
         <h3>
           {profile?.name ||
-            (gateway ? "使用 OpenRouter 账号" : "连接 " + title)}
+            (gateway
+              ? uiText("使用 OpenRouter 账号")
+              : uiText("连接 ") + title)}
         </h3>
         {gateway ? (
           <p>
             {provider.id === "openrouter"
-              ? "授权后选择可用的文字模型。"
-              : "只列出 OpenRouter 提供的 " + provider.name + " 系列文字模型。"}
-            请求发给 OpenRouter，使用其账户余额，原厂会员额度不适用。
+              ? uiText("授权后选择可用的文字模型。")
+              : uiText("只列出 OpenRouter 提供的 ") +
+                provider.name +
+                uiText(" 系列文字模型。")}
+            {uiText(
+              "请求发给 OpenRouter，使用其账户余额，原厂会员额度不适用。",
+            )}
           </p>
         ) : (
-          <p>{agent?.help} 使用客户端当前账号和配置，实际扣费以客户端为准。</p>
+          <p>
+            {agent?.help}{" "}
+            {uiText("使用客户端当前账号和配置，实际扣费以客户端为准。")}
+          </p>
         )}
         {!profile && !pending && !models.length && (
           <button className="primary" onClick={connect}>
             <LogIn />
-            {gateway ? "使用 OpenRouter 登录" : "连接 " + title}
+            {gateway ? uiText("使用 OpenRouter 登录") : uiText("连接 ") + title}
           </button>
         )}
         {pending && (
           <div className="bar">
             <small role="status">
               {profile
-                ? "正在检查所选连接…"
+                ? uiText("正在检查所选连接…")
                 : gateway
-                  ? "请在浏览器中完成授权…"
-                  : "正在连接客户端，请按授权提示操作…"}
+                  ? uiText("请在浏览器中完成授权…")
+                  : uiText("正在连接客户端，请按授权提示操作…")}
             </small>
             {!profile && (
               <button
@@ -124,7 +135,7 @@ export function AccountLogin({
                   wait(false);
                 }}
               >
-                取消登录
+                {uiText("取消登录")}
               </button>
             )}
           </div>
@@ -137,26 +148,31 @@ export function AccountLogin({
       )}
       {agent && (
         <div className="memberDetails">
-          <b>通过 {agent.command} 连接</b>
+          <b>
+            {uiText("通过")} {agent.command} {uiText("连接")}
+          </b>
           <small>
-            仅支持文字和文字资料。当前账号、历史记录和工具权限由本机客户端管理，请先检查客户端的自动授权设置。切换账号后请重新核对。
+            {uiText(
+              "仅支持文字和文字资料。当前账号、历史记录和工具权限由本机客户端管理，请先检查客户端的自动授权设置。切换账号后请重新核对。",
+            )}
           </small>
           <WebLink href={agent.docs}>
             <BookOpen aria-hidden="true" />
-            安装与登录说明
+            {uiText("安装与登录说明")}
           </WebLink>
         </div>
       )}
       {gateway && !profile && (
         <small>
-          浏览器授权会生成专用密钥，请在授权页核对额度和有效期。放弃保存或移除连接后，可在
-          OpenRouter 的 Keys 页面撤销授权。
+          {uiText(
+            "浏览器授权会生成专用密钥，请在授权页核对额度和有效期。放弃保存或移除连接后，可在 OpenRouter 的 Keys 页面撤销授权。",
+          )}
         </small>
       )}
       {(profile || models.length > 0) && (
         <>
           <label>
-            连接名称
+            {uiText("连接名称")}
             <input
               maxLength={120}
               value={name}
@@ -164,24 +180,25 @@ export function AccountLogin({
             />
           </label>
           <label>
-            账号模型
+            {uiText("账号模型")}
             {models.length > 0 ? (
               <select
-                aria-label="账号模型"
+                aria-label={uiText("账号模型")}
                 value={model}
                 onChange={(e) => select(e.target.value)}
               >
                 <option value="" disabled>
-                  请选择模型 · {models.length} 个可选
+                  {uiText("请选择模型 ·")} {models.length} {uiText("个可选")}
                 </option>
                 {unavailable && model && (
                   <option value={model} disabled>
-                    {model}（不可用）
+                    {model}
+                    {uiText("（不可用）")}
                   </option>
                 )}
                 {models.map((m) => (
                   <option key={m} value={m}>
-                    {m === "default" ? "客户端默认模型" : m}
+                    {m === "default" ? uiText("客户端默认模型") : m}
                   </option>
                 ))}
               </select>
@@ -191,7 +208,8 @@ export function AccountLogin({
           </label>
           {models.length > 0 && (
             <small className="feedback" role="status">
-              已读取 {models.length} 个可选模型，未发送对话消息。
+              {uiText("已读取")} {models.length}{" "}
+              {uiText("个可选模型，未发送对话消息。")}
             </small>
           )}
           {gateway && !profile && (
@@ -201,7 +219,7 @@ export function AccountLogin({
                 checked={remember}
                 onChange={(e) => keep(e.target.checked)}
               />
-              在系统凭据库保存授权，取消勾选则仅本次运行有效
+              {uiText("在系统凭据库保存授权，取消勾选则仅本次运行有效")}
             </label>
           )}
           <div className="bar">
@@ -212,7 +230,7 @@ export function AccountLogin({
                   className="outline"
                   onClick={connect}
                 >
-                  测试连接
+                  {uiText("测试连接")}
                 </button>
                 <button
                   disabled={saving || pending}
@@ -220,7 +238,7 @@ export function AccountLogin({
                   onClick={() => remove(profile)}
                 >
                   <Trash2 />
-                  移除连接
+                  {uiText("移除连接")}
                 </button>
               </>
             )}
@@ -233,7 +251,7 @@ export function AccountLogin({
               }
             >
               <Check />
-              保存并使用
+              {uiText("保存并使用")}
             </button>
           </div>
         </>

@@ -1,15 +1,34 @@
+import { uiText } from "./language.ts";
 import type { Attachment, Draft, Msg, Picture } from "./core.ts";
 
 const labels = {
-  project: "选择项目",
-  "schedule-new": "创建定时任务",
-  "schedule-list": "查看定时任务",
-  "schedule-bind": "绑定已有任务",
-  "schedule-remove": "管理待删除计划",
-  search: "使用联网搜索",
-  compute: "使用数据分析",
-  image: "使用绘图与编辑",
-  auto: "使用智能工具",
+  get project() {
+    return uiText("选择项目");
+  },
+  get "schedule-new"() {
+    return uiText("创建定时任务");
+  },
+  get "schedule-list"() {
+    return uiText("查看定时任务");
+  },
+  get "schedule-bind"() {
+    return uiText("绑定已有任务");
+  },
+  get "schedule-remove"() {
+    return uiText("管理待删除计划");
+  },
+  get search() {
+    return uiText("使用联网搜索");
+  },
+  get compute() {
+    return uiText("使用数据分析");
+  },
+  get image() {
+    return uiText("使用绘图与编辑");
+  },
+  get auto() {
+    return uiText("使用智能工具");
+  },
 } as const;
 export type ModelSuggestion = keyof typeof labels;
 

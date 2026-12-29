@@ -1,3 +1,5 @@
+import { feedback } from "./native-feedback";
+import { uiText } from "./language";
 import {
   createContext,
   useCallback,
@@ -51,7 +53,7 @@ type OpenLink = (url: string) => void;
 const WebLinks = createContext<OpenLink | null>(null);
 export function useOpenWebLink() {
   const open = useContext(WebLinks);
-  if (!open) throw Error("缺少应用内浏览器");
+  if (!open) throw Error(uiText("缺少应用内浏览器"));
   return open;
 }
 
@@ -290,7 +292,11 @@ export function useBrowserPane(chat: string) {
           />
         )}
         {preview && (
-          <Modal title="浏览器" close={closePreview} className="browserDialog">
+          <Modal
+            title={uiText("浏览器")}
+            close={closePreview}
+            className="browserDialog"
+          >
             <BrowserPane group={dialog} close={closePreview} />
           </Modal>
         )}
@@ -312,7 +318,9 @@ function queueCommand(modal: boolean, mode: string, params: object = {}) {
 
 function previewName(preview: WebPreview) {
   if (preview.mid !== 0) return preview.path;
-  return preview.canvas ? "Stitch · 全景画布" : "Stitch · 页面总览";
+  return preview.canvas
+    ? uiText("Stitch · 全景画布")
+    : uiText("Stitch · 页面总览");
 }
 
 function tabLabels(tabs: Tab[]) {
@@ -331,11 +339,11 @@ function tabLabels(tabs: Tab[]) {
           {preview.mid === 0
             ? previewName(preview)
             : preview.gallery
-              ? "页面总览"
+              ? uiText("页面总览")
               : preview.path.split("/").pop()}
         </span>
       );
-    if (!url) return "新标签页";
+    if (!url) return uiText("新标签页");
     const title = titles[index];
     if (title && titles.indexOf(title) === titles.lastIndexOf(title))
       return <span dir="auto">{title}</span>;
@@ -373,7 +381,8 @@ function BrowserPane({
   const desktopLayout = group.current!.desktop ?? task?.desktop;
   const [panelWidth, setPanelWidth] = useState<number>();
   const displayAddress = offline
-    ? "离线预览 / " + (request.preview ? previewName(request.preview) : address)
+    ? uiText("离线预览 / ") +
+      (request.preview ? previewName(request.preview) : address)
     : address;
   const labels = useMemo(() => tabLabels(group.tabs), [group.tabs]);
   const command = (mode: string, params?: object) =>
@@ -418,11 +427,15 @@ function BrowserPane({
   const [ready, setReady] = useState(false);
   const opened = useRef(new Map<number, Request>());
   const fail = (reason: unknown) =>
-    group.update(id, { error: String(reason) }, request);
+    group.update(id, { error: feedback(String(reason)) }, request);
   const failNavigation = (reason: unknown) =>
     group.update(
       id,
-      { loading: false, navigationFailed: true, error: String(reason) },
+      {
+        loading: false,
+        navigationFailed: true,
+        error: feedback(String(reason)),
+      },
       request,
     );
   const popup = useRef<((source: number, url: string) => void) | null>(null);
@@ -537,7 +550,10 @@ function BrowserPane({
   useEffect(() => {
     if (!loading || request.localFile) return;
     const timer = window.setTimeout(
-      () => failNavigation("网页加载时间较长，可以刷新或用系统浏览器打开。"),
+      () =>
+        failNavigation(
+          uiText("网页加载时间较长，可以刷新或用系统浏览器打开。"),
+        ),
       20000,
     );
     return () => window.clearTimeout(timer);
@@ -579,7 +595,7 @@ function BrowserPane({
               );
             else reset();
           })
-          .catch((e) => reset(String(e)));
+          .catch((e) => reset(feedback(String(e))));
       } else if (request.preview) {
         void command("preview", { ...request.preview, bounds: previous })
           .then(() => group.update(id, { loading: false, error: "" }, request))
@@ -632,7 +648,7 @@ function BrowserPane({
     <section
       className="browserPane"
       hidden={hidden}
-      aria-label="应用内浏览器"
+      aria-label={uiText("应用内浏览器")}
       aria-busy={loading}
       data-full={full}
       data-tab-id={id}
@@ -649,9 +665,9 @@ function BrowserPane({
         <div
           className="browserDivider"
           role="separator"
-          aria-label="调整浏览器宽度"
+          aria-label={uiText("调整浏览器宽度")}
           aria-orientation="vertical"
-          title="拖动调整宽度，双击还原"
+          title={uiText("拖动调整宽度，双击还原")}
           tabIndex={0}
           onPointerDown={(event) => {
             if (event.button !== 0) return;
@@ -675,7 +691,11 @@ function BrowserPane({
           }}
         />
       )}
-      <div className="browserTabs" role="group" aria-label="浏览器标签页">
+      <div
+        className="browserTabs"
+        role="group"
+        aria-label={uiText("浏览器标签页")}
+      >
         <div className="browserTabStrip">
           {group.tabs.map((t, i) => (
             <div
@@ -689,23 +709,25 @@ function BrowserPane({
                 aria-pressed={id === t.id}
                 aria-label={
                   t.request.preview
-                    ? "离线预览 " + previewName(t.request.preview)
-                    : t.address || "新标签页"
+                    ? uiText("离线预览 ") + previewName(t.request.preview)
+                    : t.address || uiText("新标签页")
                 }
                 title={
                   t.task
-                    ? (t.task.running ? "任务执行中" : "已保留的任务页") +
+                    ? (t.task.running
+                        ? uiText("任务执行中")
+                        : uiText("已保留的任务页")) +
                       " · " +
                       t.address
                     : t.request.preview
                       ? previewName(t.request.preview)
-                      : t.address || "新标签页"
+                      : t.address || uiText("新标签页")
                 }
                 onClick={() => group.select(t.id)}
               >
                 {t.task && (
                   <small className="taskTabBadge" data-running={t.task.running}>
-                    任务 {t.task.tabId}
+                    {uiText("任务")} {t.task.tabId}
                   </small>
                 )}
                 {!t.task &&
@@ -717,7 +739,7 @@ function BrowserPane({
                   ))}
                 {labels[i]}
               </button>
-              {button("关闭标签页", <X />, () => {
+              {button(uiText("关闭标签页"), <X />, () => {
                 if (t.task) {
                   void queueCommand(false, "close", {
                     tabId: t.id,
@@ -731,7 +753,7 @@ function BrowserPane({
             </div>
           ))}
         </div>
-        {button("新建标签页", <Plus />, () => {
+        {button(uiText("新建标签页"), <Plus />, () => {
           group.open("");
           if (manualTabsFull(group.tabs)) return;
           requestAnimationFrame(() =>
@@ -744,19 +766,19 @@ function BrowserPane({
       </div>
       <div className="browserToolbar">
         {button(
-          "后退",
+          uiText("后退"),
           <ArrowLeft />,
           () => void command("back").catch(fail),
           !address || !!offline,
         )}
         {button(
-          "前进",
+          uiText("前进"),
           <ArrowRight />,
           () => void command("forward").catch(fail),
           !address || !!offline,
         )}
         {button(
-          "刷新",
+          uiText("刷新"),
           <RotateCw />,
           () =>
             offline || (error && !task)
@@ -776,16 +798,20 @@ function BrowserPane({
           <Globe aria-hidden="true" />
           <input
             ref={workspace?.input}
-            aria-label="网页地址"
+            aria-label={uiText("网页地址")}
             readOnly={!!task || !!offline}
-            placeholder="输入网址"
+            placeholder={uiText("输入网址")}
             aria-invalid={invalid}
             data-escape-editing={draft !== undefined || invalid || undefined}
             dir="ltr"
             autoComplete="off"
             spellCheck={false}
             value={draft ?? displayAddress}
-            title={task ? "任务页地址 · 点击 + 新建普通标签页" : displayAddress}
+            title={
+              task
+                ? uiText("任务页地址 · 点击 + 新建普通标签页")
+                : displayAddress
+            }
             onFocus={(e) => e.target.select()}
             onChange={(e) => {
               edit(e.target.value);
@@ -808,8 +834,12 @@ function BrowserPane({
         {!offline && (
           <button
             type="button"
-            aria-label="桌面版布局"
-            title={desktopLayout ? "恢复网页原始比例" : "按桌面宽度显示网页"}
+            aria-label={uiText("桌面版布局")}
+            title={
+              desktopLayout
+                ? uiText("恢复网页原始比例")
+                : uiText("按桌面宽度显示网页")
+            }
             aria-pressed={!!desktopLayout}
             disabled={!address}
             onClick={() =>
@@ -820,7 +850,7 @@ function BrowserPane({
           </button>
         )}
         {button(
-          "用系统浏览器打开",
+          uiText("用系统浏览器打开"),
           <ExternalLink />,
           () => handoff(false),
           invalid || !!offline || !webUrl(address),
@@ -829,8 +859,8 @@ function BrowserPane({
           <button
             type="button"
             data-chrome-action
-            aria-label="用已登录的 Chrome 打开"
-            title="用已登录的 Chrome 打开"
+            aria-label={uiText("用已登录的 Chrome 打开")}
+            title={uiText("用已登录的 Chrome 打开")}
             disabled={
               openingChrome ||
               (draft !== undefined ? !typedUrl : !webUrl(address))
@@ -843,18 +873,19 @@ function BrowserPane({
         )}
         {workspace &&
           button(
-            full ? "还原浏览器" : "放大浏览器",
+            full ? uiText("还原浏览器") : uiText("放大浏览器"),
             full ? <Minimize2 /> : <Maximize2 />,
             () => workspace.expand(!full),
           )}
-        {workspace && button("收起浏览器", <PanelRightClose />, workspace.hide)}
+        {workspace &&
+          button(uiText("收起浏览器"), <PanelRightClose />, workspace.hide)}
       </div>
       {stitch && (
         <button
           type="button"
           data-chrome-action
           className="browserStitch"
-          title={"全选导出 Stitch 项目 " + stitch}
+          title={uiText("全选导出 Stitch 项目 ") + stitch}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
             window.dispatchEvent(
@@ -864,15 +895,15 @@ function BrowserPane({
             resetDraft();
           }}
         >
-          <Download /> 用 Chrome 导出全部页面
+          <Download /> {uiText("用 Chrome 导出全部页面")}
         </button>
       )}
       {(invalid || group.limitReached || error) && (
         <div className="browserError" role="alert">
           {invalid
-            ? "请输入有效的网页地址"
+            ? uiText("请输入有效的网页地址")
             : group.limitReached
-              ? `最多打开 ${maxTabs} 个普通标签页，请先关闭一个再试。`
+              ? uiText("最多打开 {0} 个普通标签页，请先关闭一个再试。", maxTabs)
               : error}
         </div>
       )}
@@ -880,8 +911,8 @@ function BrowserPane({
         {!address && (
           <div className="browserEmpty">
             <Globe aria-hidden="true" />
-            <strong>在应用内浏览网页</strong>
-            <span>在上方输入网址，或点击对话中的链接。</span>
+            <strong>{uiText("在应用内浏览网页")}</strong>
+            <span>{uiText("在上方输入网址，或点击对话中的链接。")}</span>
             {!modal && (
               <button
                 type="button"
@@ -891,7 +922,7 @@ function BrowserPane({
                 }
               >
                 <FolderOpen />
-                打开本地 HTML 或 ZIP
+                {uiText("打开本地 HTML 或 ZIP")}
               </button>
             )}
           </div>

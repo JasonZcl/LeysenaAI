@@ -1,3 +1,4 @@
+import { uiText } from "./language";
 import {
   useCallback,
   useImperativeHandle,
@@ -45,7 +46,7 @@ export const chatListComponents = {
     context.hasOld ? (
       <div className="historyHeader">
         <button className="older" onClick={context.previous}>
-          加载更早的消息
+          {uiText("加载更早的消息")}
         </button>
       </div>
     ) : (
@@ -55,7 +56,7 @@ export const chatListComponents = {
     context.next ? (
       <div className="historyFooter">
         <button className="older" onClick={context.next}>
-          加载较新的消息
+          {uiText("加载较新的消息")}
         </button>
       </div>
     ) : (

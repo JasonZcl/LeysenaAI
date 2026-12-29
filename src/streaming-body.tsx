@@ -1,3 +1,4 @@
+import { uiText } from "./language";
 import { useCallback, useSyncExternalStore } from "react";
 import type { ChatStreams } from "./chat-stream";
 import type { Msg } from "./core";
@@ -27,12 +28,14 @@ export function StreamingBody({
 
   return (
     <div className="plain">
-      {body || message.body || (message.user || agent ? "" : "正在思考…")}
+      {body ||
+        message.body ||
+        (message.user || agent ? "" : uiText("正在思考…"))}
       {paused ? (
         <small>
           {agent
-            ? "已暂停后续步骤 · 已启动的命令仍会继续运行"
-            : "已暂停接收 · 服务商可能仍在生成和计费"}
+            ? uiText("已暂停后续步骤 · 已启动的命令仍会继续运行")
+            : uiText("已暂停接收 · 服务商可能仍在生成和计费")}
         </small>
       ) : (
         !agent && <i className="cursor" />
@@ -40,9 +43,9 @@ export function StreamingBody({
       {quiet > 0 && (
         <small className="quietStream">
           {body || message.body
-            ? `已连续 ${elapsedTime(quiet)} 没有新内容`
-            : `已等待 ${elapsedTime(quiet)}，尚未收到回复`}
-          。可以继续等待，或停止后调整要求。
+            ? uiText("已连续 {0} 没有新内容", elapsedTime(quiet))
+            : uiText("已等待 {0}，尚未收到回复", elapsedTime(quiet))}
+          {uiText("。可以继续等待，或停止后调整要求。")}
         </small>
       )}
     </div>

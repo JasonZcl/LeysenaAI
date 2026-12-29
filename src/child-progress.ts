@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 import { elapsedTime, type ProjectProgress } from "./project-progress.ts";
 
 export type ChildCounters = Record<number, ProjectProgress>;
@@ -71,13 +72,14 @@ export class ChildProgressStore {
 export function childProgressLabel(progress?: ProjectProgress) {
   if (!progress?.call || progress.paused || progress.phase === "processing")
     return "";
-  const count = "第 " + progress.call + " 次调用";
+  const count = uiText("第 {0} 次调用", progress.call);
   const waiting = elapsedTime(progress.idleMs ?? progress.elapsedMs);
   if (progress.phase === "receiving") {
-    const chars = progress.receivedChars.toLocaleString("zh-CN") + " 字符";
+    const chars =
+      progress.receivedChars.toLocaleString("zh-CN") + uiText(" 字符");
     return (progress.idleMs ?? 0) >= 30_000
-      ? `已收 ${chars} · ${waiting} 无新内容`
-      : `接收中 · ${chars} · ${count}`;
+      ? uiText("已收 {0} · {1} 无新内容", chars, waiting)
+      : uiText("接收中 · {0} · {1}", chars, count);
   }
-  return `等待模型 ${waiting} · ${count}`;
+  return uiText("等待模型 {0} · {1}", waiting, count);
 }

@@ -1,3 +1,5 @@
+import { feedback } from "./native-feedback";
+import { uiText } from "./language";
 import papa from "papaparse";
 import { useState, useEffect, useRef } from "react";
 import { api, slideText, copy, type Task } from "./core";
@@ -10,7 +12,7 @@ function Grid({ sheets }: { sheets: Sheet[] }) {
   const [index, set] = useState(0),
     [limit, more] = useState(100);
   const sheet = sheets[index] || sheets[0];
-  if (!sheet) return <p>没有工作表</p>;
+  if (!sheet) return <p>{uiText("没有工作表")}</p>;
   return (
     <>
       <div className="bar wrap noPrint">
@@ -26,7 +28,7 @@ function Grid({ sheets }: { sheets: Sheet[] }) {
             {s.name}
           </button>
         ))}
-        <small>点击单元格复制</small>
+        <small>{uiText("点击单元格复制")}</small>
       </div>
       <div className="gridScroll">
         <table>
@@ -44,7 +46,7 @@ function Grid({ sheets }: { sheets: Sheet[] }) {
         </table>
       </div>
       {sheet.cells.length > limit && (
-        <button onClick={() => more(limit + 100)}>更多行</button>
+        <button onClick={() => more(limit + 100)}>{uiText("更多行")}</button>
       )}
     </>
   );
@@ -70,13 +72,13 @@ function Pager({
   return (
     <div className="bar noPrint">
       <button disabled={!i} onClick={() => go(i - 1)}>
-        上一页
+        {uiText("上一页")}
       </button>
       <small>
         {i + 1} / {n}
       </small>
       <button disabled={i >= n - 1} onClick={() => go(i + 1)}>
-        下一页
+        {uiText("下一页")}
       </button>
     </div>
   );
@@ -190,7 +192,7 @@ function Original({ task }: { task: Task }) {
         return picture(
           "data:image/" + (ext === "jpg" ? "jpeg" : ext) + ";base64," + data,
         );
-      if (ext === "zip") return text("压缩文件请导出后查看");
+      if (ext === "zip") return text(uiText("压缩文件请导出后查看"));
       if (ext === "pdf") return setPdf(bytes);
       if (ext === "xlsx") return grid(await readSheets(bytes.buffer));
       if (ext === "docx") {
@@ -235,14 +237,18 @@ function Original({ task }: { task: Task }) {
         ]);
       }
       text(raw);
-    })().catch((e) => fail(String(e)));
+    })().catch((e) => fail(feedback(String(e))));
     return () => {
       gone = true;
     };
   }, [task.id]);
   return (
     <>
-      {error && <small className="danger">{error} · 可导出原件</small>}
+      {error && (
+        <small className="danger">
+          {error} {uiText("· 可导出原件")}
+        </small>
+      )}
       <div className="md imported" ref={word} />
       {image && (
         <img style={{ maxWidth: "100%" }} src={image} alt={task.original} />

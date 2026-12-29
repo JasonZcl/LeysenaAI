@@ -1,3 +1,5 @@
+import { feedback } from "./native-feedback";
+import { uiText } from "./language";
 import { toolBindingOption, toolVendor } from "./tool-services";
 import { useState, useEffect, useMemo } from "react";
 import { WebsiteUsage, ApiLimits } from "./website";
@@ -116,9 +118,9 @@ export function QuotaRing({
   return (
     <button
       title={
-        "上次读取的" +
-        (windows.length ? "会员额度" : "API 限额") +
-        "剩余 " +
+        uiText("上次读取的") +
+        (windows.length ? uiText("会员额度") : uiText("API 限额")) +
+        uiText("剩余 ") +
         left +
         "%"
       }
@@ -207,20 +209,24 @@ export function Catalog({
           try {
             const a = await api<string[]>("catalog", { ...p, key: secret });
             list(a);
-            if (!a.length) throw Error("网关没有返回可用模型");
+            if (!a.length) throw Error(uiText("网关没有返回可用模型"));
           } finally {
             wait(false);
           }
         }}
       >
-        {loading ? "正在读取…" : secret || p.id ? "查账号模型" : "拉取模型"}
+        {loading
+          ? uiText("正在读取…")
+          : secret || p.id
+            ? uiText("查账号模型")
+            : uiText("拉取模型")}
       </button>
       {official && (
         <button
           type="button"
           className="outline"
           disabled={loading}
-          title="不发送密钥，从服务商的公开文档提取型号"
+          title={uiText("不发送密钥，从服务商的公开文档提取型号")}
           onClick={async () => {
             wait(true);
             try {
@@ -230,29 +236,33 @@ export function Catalog({
               list(values);
               if (!values.length)
                 throw Error(
-                  "公开文档未提供能识别的型号，请查询连接目录或手动填写",
+                  uiText(
+                    "公开文档未提供能识别的型号，请查询连接目录或手动填写",
+                  ),
                 );
             } finally {
               wait(false);
             }
           }}
         >
-          官网型号
+          {uiText("官网型号")}
         </button>
       )}
       {names.length > 0 ? (
         <select
-          aria-label="模型目录"
+          aria-label={uiText("模型目录")}
           value={p.model}
           onChange={(e) => onSelect(e.target.value)}
         >
-          <option value="">选择型号 · {names.length}</option>
+          <option value="">
+            {uiText("选择型号 ·")} {names.length}
+          </option>
           {names.map((n) => (
             <option key={n}>{n}</option>
           ))}
         </select>
       ) : (
-        <small>从当前连接的模型目录获取</small>
+        <small>{uiText("从当前连接的模型目录获取")}</small>
       )}
     </div>
   );
@@ -276,15 +286,15 @@ function Provider({
 }) {
   return (
     <select
-      aria-label={tool ? toolLabels[tool] + "连接" : undefined}
+      aria-label={tool ? toolLabels[tool] + uiText("连接") : undefined}
       value={id}
       disabled={disabled}
       onChange={(e) => choose(e.target.value)}
     >
-      {follow && <option value="">跟随聊天连接</option>}
+      {follow && <option value="">{uiText("跟随聊天连接")}</option>}
       {id && !profiles.some((p) => p.id === id) && (
         <option value={id} disabled>
-          连接已移除，请重新选择
+          {uiText("连接已移除，请重新选择")}
         </option>
       )}
       {profiles.map((p) => {
@@ -451,8 +461,9 @@ export function Control({
         enable(true);
       } catch (error) {
         if (!active) return;
-        const message = error instanceof Error ? error.message : String(error);
-        setSettingsError(message || "无法读取本机设置");
+        const message =
+          error instanceof Error ? error.message : feedback(String(error));
+        setSettingsError(message || uiText("无法读取本机设置"));
       }
     }
     void loadSettings();
@@ -475,8 +486,13 @@ export function Control({
         setLedger({ query, rows });
       } catch (error) {
         if (!active) return;
-        const message = error instanceof Error ? error.message : String(error);
-        setLedger({ query, rows: [], error: message || "无法读取用量记录" });
+        const message =
+          error instanceof Error ? error.message : feedback(String(error));
+        setLedger({
+          query,
+          rows: [],
+          error: message || uiText("无法读取用量记录"),
+        });
       }
     }
     void loadLedger();
@@ -501,14 +517,14 @@ export function Control({
     try {
       await fn();
     } catch (e) {
-      note(String(e));
+      note(feedback(String(e)));
     } finally {
       wait(false);
     }
   }
   const saved = () => {
     refresh();
-    note("已保存并应用");
+    note(uiText("已保存并应用"));
   };
   const modelIssue = (key: string) => {
     const route = tools[key];
@@ -532,7 +548,7 @@ export function Control({
       }}
     />
   );
-  const button = (fn: () => Promise<void>, s = "保存并应用") => (
+  const button = (fn: () => Promise<void>, s = uiText("保存并应用")) => (
     <button className="primary" disabled={pending} onClick={() => void run(fn)}>
       {s}
     </button>
@@ -540,17 +556,17 @@ export function Control({
   const changeUnit = (
     <div className="row">
       <select
-        aria-label="币种"
+        aria-label={uiText("币种")}
         value={currency.unit}
         onChange={(e) => convert({ ...currency, unit: e.target.value })}
       >
-        <option value="USD">美元</option>
-        <option value="CNY">人民币</option>
+        <option value="USD">{uiText("美元")}</option>
+        <option value="CNY">{uiText("人民币")}</option>
       </select>
       <small>1 USD =</small>
       <input
         className="short"
-        aria-label="参考汇率"
+        aria-label={uiText("参考汇率")}
         type="number"
         min=".01"
         step=".01"
@@ -576,34 +592,36 @@ export function Control({
                 note("");
               }}
             >
-              {t}
+              {uiText(t)}
             </button>
           ))}
         </div>
       )}
       {settingsError ? (
         <div className="feedback" role="alert">
-          <p>读取设置失败：{settingsError}</p>
+          <p>
+            {uiText("读取设置失败：")}
+            {settingsError}
+          </p>
           <button
             type="button"
             className="outline"
             onClick={() => setSettingsError("")}
           >
-            重新读取设置
+            {uiText("重新读取设置")}
           </button>
         </div>
       ) : !ready ? (
-        <small role="status">读取设置中…</small>
+        <small role="status">{uiText("读取设置中…")}</small>
       ) : (
         <div className="panel">
           {tab === 0 && (
             <>
-              <h3>工具服务</h3>
+              <h3>{uiText("工具服务")}</h3>
               <small>
-                独立工具接收本轮问题和附件。组合调用时，数据分析还会收到搜索结果。
-                绘图只发送提示词与图片，Kimi 检索只发送确认的检索词。
-                智能工具选择“跟随聊天连接”并留空模型 ID
-                时，可分别绑定搜索和数据分析。
+                {uiText(
+                  "独立工具接收本轮问题和附件。组合调用时，数据分析还会收到搜索结果。 绘图只发送提示词与图片，Kimi 检索只发送确认的检索词。 智能工具选择“跟随聊天连接”并留空模型 ID 时，可分别绑定搜索和数据分析。",
+                )}
               </small>
               {["search", "compute", "auto", "image", "voice"].map((k) => (
                 <div className="route" key={k}>
@@ -620,11 +638,11 @@ export function Control({
                     }
                   />
                   <input
-                    aria-label={toolLabels[k] + "模型 ID"}
+                    aria-label={toolLabels[k] + uiText("模型 ID")}
                     aria-invalid={!!modelIssue(k)}
                     disabled={pending}
                     value={tools[k]?.model || ""}
-                    placeholder={modelIssue(k) || "模型 ID（可选）"}
+                    placeholder={modelIssue(k) || uiText("模型 ID（可选）")}
                     onChange={(e) =>
                       routes({
                         ...tools,
@@ -634,9 +652,9 @@ export function Control({
                   />
                 </div>
               ))}
-              <h3>操作权限</h3>
+              <h3>{uiText("操作权限")}</h3>
               <select
-                aria-label="默认操作权限"
+                aria-label={uiText("默认操作权限")}
                 disabled={pending}
                 value={approval}
                 onChange={(e) => approve(approvalMode(e.target.value))}
@@ -647,31 +665,41 @@ export function Control({
                   </option>
                 ))}
                 {savedApproval === "full" && (
-                  <option value="full">自动修改（旧版）</option>
+                  <option value="full">{uiText("自动修改（旧版）")}</option>
                 )}
               </select>
               <small>
                 {approval === "ask"
-                  ? "项目编程直接开始，改动文件、运行命令或使用联网工具前询问。"
+                  ? uiText(
+                      "项目编程直接开始，改动文件、运行命令或使用联网工具前询问。",
+                    )
                   : approval === "assist"
-                    ? "自动处理普通文件。删除、移动、清空文件，修改脚本和配置，或执行终端命令前询问。"
+                    ? uiText(
+                        "自动处理普通文件。删除、移动、清空文件，修改脚本和配置，或执行终端命令前询问。",
+                      )
                     : approval === "fullAccess"
-                      ? "在项目编程里直接描述故障或需求即可修改文件、运行命令和联网。命令可访问项目外的文件，造成的改动无法一键撤销。"
-                      : "沿用旧版自动修改，允许自动写入和删除项目文件，终端命令仍需逐条批准。"}
-                权限适用于所有项目和连接，可在输入框旁切换。只读和预览任务仍保留限制。
+                      ? uiText(
+                          "在项目编程里直接描述故障或需求即可修改文件、运行命令和联网。命令可访问项目外的文件，造成的改动无法一键撤销。",
+                        )
+                      : uiText(
+                          "沿用旧版自动修改，允许自动写入和删除项目文件，终端命令仍需逐条批准。",
+                        )}
+                {uiText(
+                  "权限适用于所有项目和连接，可在输入框旁切换。只读和预览任务仍保留限制。",
+                )}
               </small>
-              <h3>子智能体并发数</h3>
+              <h3>{uiText("子智能体并发数")}</h3>
               <div className="row subagentConcurrencySetting">
                 <input
                   data-subagent-concurrency
-                  aria-label="子智能体并发数"
+                  aria-label={uiText("子智能体并发数")}
                   aria-describedby={
                     "subagent-concurrency-help" +
                     (concurrency.error ? " subagent-concurrency-error" : "")
                   }
                   aria-invalid={!!concurrency.error}
                   inputMode="numeric"
-                  placeholder="自动"
+                  placeholder={uiText("自动")}
                   value={concurrencyText}
                   disabled={pending}
                   onChange={(event) => {
@@ -688,7 +716,7 @@ export function Control({
                     note("");
                   }}
                 >
-                  恢复自动
+                  {uiText("恢复自动")}
                 </button>
               </div>
               {concurrency.error && (
@@ -701,9 +729,13 @@ export function Control({
                 </small>
               )}
               <small id="subagent-concurrency-help">
-                自动按本机可用逻辑处理器数安排并发，也可填写正整数。此设置限制每个会话同时运行的数量，超出时排队，不限制任务总数。保存后从下一批分工生效。
+                {uiText(
+                  "自动按本机可用逻辑处理器数安排并发，也可填写正整数。此设置限制每个会话同时运行的数量，超出时排队，不限制任务总数。保存后从下一批分工生效。",
+                )}
               </small>
-              <small>每个子任务都会消耗模型额度；API 按服务商规则计费。</small>
+              <small>
+                {uiText("每个子任务都会消耗模型额度；API 按服务商规则计费。")}
+              </small>
               <div className="bar">
                 {button(async () => {
                   if (concurrency.value === undefined) {
@@ -734,8 +766,13 @@ export function Control({
                     approval === "assist" &&
                     savedApproval === "ask" &&
                     !(await confirm(
-                      "允许自动执行部分工具并修改项目普通文件？敏感改动和终端命令仍会先询问。",
-                      { title: "更改操作权限", confirmLabel: "允许并保存" },
+                      uiText(
+                        "允许自动执行部分工具并修改项目普通文件？敏感改动和终端命令仍会先询问。",
+                      ),
+                      {
+                        title: uiText("更改操作权限"),
+                        confirmLabel: uiText("允许并保存"),
+                      },
                     ))
                   )
                     return;
@@ -764,17 +801,17 @@ export function Control({
               <div className="bar">
                 <input
                   type="month"
-                  aria-label="统计月份"
+                  aria-label={uiText("统计月份")}
                   max={month()}
                   value={date}
                   onChange={(e) => setDate(e.target.value || month())}
                 />
                 <select
-                  aria-label="统计范围"
+                  aria-label={uiText("统计范围")}
                   value={scope}
                   onChange={(e) => scopeSet(e.target.value)}
                 >
-                  <option value="all">全部服务商</option>
+                  <option value="all">{uiText("全部服务商")}</option>
                   {Array.from(
                     new Set([
                       ...ps.map((p) => providerHost(p.url)),
@@ -790,7 +827,7 @@ export function Control({
                     ))}
                   {ps.map((p) => (
                     <option key={p.id} value={p.id}>
-                      连接 · {p.name}
+                      {uiText("连接 ·")} {p.name}
                     </option>
                   ))}
                 </select>
@@ -798,54 +835,59 @@ export function Control({
               </div>
               <div className="bar">
                 <select
-                  aria-label="统计指标"
+                  aria-label={uiText("统计指标")}
                   value={metric}
                   onChange={(e) => metricSet(e.target.value as UsageMetric)}
                 >
-                  <option value="calls">调用次数</option>
-                  <option value="tokens">Token 总量</option>
-                  <option value="cost">费用</option>
+                  <option value="calls">{uiText("调用次数")}</option>
+                  <option value="tokens">{uiText("Token 总量")}</option>
+                  <option value="cost">{uiText("费用")}</option>
                 </select>
                 <select
-                  aria-label="统计周期"
+                  aria-label={uiText("统计周期")}
                   value={unit}
                   onChange={(e) => period(e.target.value as UsagePeriod)}
                 >
-                  <option value="day">每天</option>
-                  <option value="week">每周</option>
-                  <option value="month">近 12 个月</option>
+                  <option value="day">{uiText("每天")}</option>
+                  <option value="week">{uiText("每周")}</option>
+                  <option value="month">{uiText("近 12 个月")}</option>
                 </select>
               </div>
               {!currentLedger ? (
-                <small role="status">正在读取用量记录…</small>
+                <small role="status">{uiText("正在读取用量记录…")}</small>
               ) : currentLedger.error ? (
                 <div className="feedback" role="alert">
-                  <p>读取用量失败：{currentLedger.error}</p>
+                  <p>
+                    {uiText("读取用量失败：")}
+                    {currentLedger.error}
+                  </p>
                   <button
                     type="button"
                     className="outline"
                     onClick={() => retryLedger((attempt) => attempt + 1)}
                   >
-                    重新读取用量
+                    {uiText("重新读取用量")}
                   </button>
                 </div>
               ) : (
                 <>
                   <div className="metrics">
                     {[
-                      ["调用次数", stats.calls],
+                      [uiText("调用次数"), stats.calls],
                       [
-                        stats.unreported ? "已上报 Token" : "Token 总量",
+                        stats.unreported
+                          ? uiText("已上报 Token")
+                          : uiText("Token 总量"),
                         stats.calls && !stats.reported && !stats.partial
-                          ? "未返回"
+                          ? uiText("未返回")
                           : stats.tokens.toLocaleString(),
                       ],
                       [
-                        "API 预估费用",
+                        uiText("API 预估费用"),
                         stats.calls && !stats.priced && !stats.feeOnly
                           ? stats.members === stats.calls
-                            ? "会员额度"
-                            : "未估价"
+                            ? uiText("会员额度")
+                            : uiText("未估价")
                           : symbol + (stats.cost * scale).toFixed(5),
                       ],
                     ].map(([t, v]) => (
@@ -856,27 +898,36 @@ export function Control({
                     ))}
                   </div>
                   <small>
-                    缓存读取 {stats.cached} · Token 未完整返回{" "}
-                    {stats.unreported} 次 · 未估价{" "}
-                    {stats.unknown - stats.feeOnly} 次
+                    {uiText("缓存读取")} {stats.cached}{" "}
+                    {uiText("· Token 未完整返回")} {stats.unreported}{" "}
+                    {uiText("次 · 未估价")} {stats.unknown - stats.feeOnly}{" "}
+                    {uiText("次")}
                     {stats.toolCost > 0 &&
-                      ` · 含工具费 ${symbol}${(stats.toolCost * scale).toFixed(5)}`}
-                    {stats.feeOnly > 0 && ` · ${stats.feeOnly} 次仅计工具费`}
+                      uiText(
+                        " · 含工具费 {0}{1}",
+                        symbol,
+                        (stats.toolCost * scale).toFixed(5),
+                      )}
+                    {stats.feeOnly > 0 &&
+                      uiText(" · {0} 次仅计工具费", stats.feeOnly)}
                     {stats.members > 0 &&
-                      ` · 会员 ${stats.members} 次（不计入 API 费用）`}
+                      uiText(
+                        " · 会员 {0} 次（不计入 API 费用）",
+                        stats.members,
+                      )}
                   </small>
                   <small>
                     {stats.chart.length
                       ? `${stats.chart[0].start} – ${stats.chart.at(-1)!.end}`
-                      : "此范围暂无调用记录"}
+                      : uiText("此范围暂无调用记录")}
                     {metric !== "calls" &&
-                      " · — 表示无可用统计值，斜纹表示部分数据缺失"}
+                      uiText(" · — 表示无可用统计值，斜纹表示部分数据缺失")}
                   </small>
                   {stats.chart.length > 0 && (
                     <div
                       className="chart usageChart"
                       role="list"
-                      aria-label="用量趋势"
+                      aria-label={uiText("用量趋势")}
                     >
                       {stats.chart.map((point) => {
                         const detail = usageDetail(point, symbol, scale);
@@ -912,28 +963,33 @@ export function Control({
                     </div>
                   )}
                   {!stats.calls && stats.chart.length > 0 && (
-                    <small>此范围暂无调用记录</small>
+                    <small>{uiText("此范围暂无调用记录")}</small>
                   )}
                   {Object.entries(stats.models).map(([m, n]) => (
                     <div key={m} className="row">
                       <span>{m}</span>
                       <div className="grow" />
-                      <small>{n} 次</small>
+                      <small>
+                        {n} {uiText("次")}
+                      </small>
                     </div>
                   ))}
                 </>
               )}
-              <h3>每月预算 · {symbol}</h3>
+              <h3>
+                {uiText("每月预算 ·")} {symbol}
+              </h3>
               <small>
-                按所选范围设置。达到 80% 和 100%
-                提醒，留空关闭。仅统计本机有单价的调用，不会阻止发送。
+                {uiText(
+                  "按所选范围设置。达到 80% 和 100% 提醒，留空关闭。仅统计本机有单价的调用，不会阻止发送。",
+                )}
               </small>
               <div className="bar">
                 <input
                   type="number"
                   min="0"
                   value={amount}
-                  placeholder="未设置"
+                  placeholder={uiText("未设置")}
                   onChange={(e) => input(e.target.value)}
                 />
                 {button(async () => {
@@ -948,15 +1004,16 @@ export function Control({
                   limit(next);
                   await save("currency", currency);
                   saved();
-                }, "保存预算")}
+                }, uiText("保存预算"))}
               </div>
             </>
           )}
           {tab === 2 && (
             <>
               <small>
-                按每百万 Token
-                计价。对部分官方模型沿用旧版静态费率，手动填写优先。单价保留填写时的币种，每次调用按当时设置的汇率折算为美元。修改单价不会改变已有账目。
+                {uiText(
+                  "按每百万 Token 计价。对部分官方模型沿用旧版静态费率，手动填写优先。单价保留填写时的币种，每次调用按当时设置的汇率折算为美元。修改单价不会改变已有账目。",
+                )}
               </small>
               {changeUnit}
               <button
@@ -966,15 +1023,15 @@ export function Control({
                   void run(async () => {
                     const rate = await api<number>("exchange");
                     convert({ ...currency, rate: +rate.toFixed(6) });
-                    note("汇率来自欧洲央行最近一份日表，保存后生效。");
+                    note(uiText("汇率来自欧洲央行最近一份日表，保存后生效。"));
                   })
                 }
               >
-                从欧洲央行更新参考汇率
+                {uiText("从欧洲央行更新参考汇率")}
               </button>
               {provider}
               <label>
-                模型 ID
+                {uiText("模型 ID")}
                 <input
                   value={priceModel}
                   onChange={(e) => name(e.target.value)}
@@ -983,7 +1040,8 @@ export function Control({
               <div className="metrics">
                 {(["input", "cached", "output"] as const).map((key, i) => (
                   <label key={key}>
-                    {["输入", "缓存读取", "输出"][i]} · {symbol}
+                    {[uiText("输入"), uiText("缓存读取"), uiText("输出")][i]} ·{" "}
+                    {symbol}
                     <input
                       type="number"
                       step="any"
@@ -1012,20 +1070,20 @@ export function Control({
                     prices[priceKey]?.input == null ||
                     prices[priceKey]?.output == null
                   )
-                    throw Error("请填写输入和输出单价");
+                    throw Error(uiText("请填写输入和输出单价"));
                   await save("prices", prices);
                   await save("currency", currency);
                   saved();
-                }, "保存单价")}
+                }, uiText("保存单价"))}
               </div>
             </>
           )}
 
           {tab === 3 && (
             <>
-              <h3>API 与官网用量窗口的代理</h3>
+              <h3>{uiText("API 与官网用量窗口的代理")}</h3>
               <select
-                aria-label="代理方式"
+                aria-label={uiText("代理方式")}
                 value={proxy.mode}
                 disabled={pending}
                 onChange={(e) => {
@@ -1033,14 +1091,16 @@ export function Control({
                   note("");
                 }}
               >
-                <option value="system">跟随系统</option>
-                <option value="direct">直接连接</option>
-                <option value="custom">自定义代理</option>
+                <option value="system">{uiText("跟随系统")}</option>
+                <option value="direct">{uiText("直接连接")}</option>
+                <option value="custom">{uiText("自定义代理")}</option>
               </select>
               {proxy.mode === "custom" && (
                 <>
                   <input
-                    placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
+                    placeholder={uiText(
+                      "http://127.0.0.1:7890 或 socks5://127.0.0.1:1080",
+                    )}
                     value={proxy.url}
                     disabled={pending}
                     onChange={(e) => {
@@ -1051,7 +1111,7 @@ export function Control({
                   />
                   <div className="two">
                     <input
-                      placeholder="用户名（可选）"
+                      placeholder={uiText("用户名（可选）")}
                       value={proxy.user}
                       disabled={pending}
                       onChange={(e) => {
@@ -1064,8 +1124,8 @@ export function Control({
                       type="password"
                       placeholder={
                         proxy.saved
-                          ? "保存时请重填密码，留空会清除"
-                          : "代理密码"
+                          ? uiText("保存时请重填密码，留空会清除")
+                          : uiText("代理密码")
                       }
                       value={password}
                       disabled={pending}
@@ -1085,40 +1145,49 @@ export function Control({
                         note("");
                       }}
                     />
-                    国内模型直连
+                    {uiText("国内模型直连")}
                   </label>
                 </>
               )}
               <small>
-                设置用于新的 API 请求及支持当前配置的官网用量窗口，不影响
-                ChatGPT 的 Codex 通道、其他官方客户端、外部浏览器或实时音频。
+                {uiText(
+                  "设置用于新的 API 请求及支持当前配置的官网用量窗口，不影响 ChatGPT 的 Codex 通道、其他官方客户端、外部浏览器或实时音频。",
+                )}
               </small>
               {provider}
               {p?.member ? (
                 <div className="feedback" data-proxy-route="codex">
-                  <b>当前连接通过 Codex 使用 ChatGPT 授权</b>
+                  <b>{uiText("当前连接通过 Codex 使用 ChatGPT 授权")}</b>
                   <p>
-                    此连接的网络由 Codex
-                    管理，上面的代理设置不用于这条聊天连接。
+                    {uiText(
+                      "此连接的网络由 Codex 管理，上面的代理设置不用于这条聊天连接。",
+                    )}
                   </p>
                   <small>
-                    下方只读取授权账号与模型目录，不发送对话，也不验证生成服务是否连通。
+                    {uiText(
+                      "下方只读取授权账号与模型目录，不发送对话，也不验证生成服务是否连通。",
+                    )}
                   </small>
                 </div>
               ) : p?.protocol === "acp" ? (
                 <div className="feedback" data-proxy-route="client">
-                  <b>当前连接使用官方客户端</b>
+                  <b>{uiText("当前连接使用官方客户端")}</b>
                   <p>
-                    此连接不使用上面的 API
-                    代理。请到模型中心检查账号及可用模型。
+                    {uiText(
+                      "此连接不使用上面的 API 代理。请到模型中心检查账号及可用模型。",
+                    )}
                   </p>
                 </div>
               ) : (
                 <>
-                  <small>探测地址：{p?.url || "https://api.openai.com"}</small>
                   <small>
-                    按上方配置发送不带 API 密钥的 HEAD
-                    请求，不自动跟随重定向。收到 HTTP 响应不等于模型调用成功。
+                    {uiText("探测地址：")}
+                    {p?.url || "https://api.openai.com"}
+                  </small>
+                  <small>
+                    {uiText(
+                      "按上方配置发送不带 API 密钥的 HEAD 请求，不自动跟随重定向。收到 HTTP 响应不等于模型调用成功。",
+                    )}
                   </small>
                 </>
               )}
@@ -1134,7 +1203,10 @@ export function Control({
                             models: string[];
                           }>("checkMember", { id: p.id });
                           note(
-                            `ChatGPT 授权账号与模型目录可读取 · ${checked.models.length} 个模型。未发送对话，尚未验证生成服务连通性。`,
+                            uiText(
+                              "ChatGPT 授权账号与模型目录可读取 · {0} 个模型。未发送对话，尚未验证生成服务连通性。",
+                              checked.models.length,
+                            ),
                           );
                         } else {
                           const checked = await api<{
@@ -1148,13 +1220,15 @@ export function Control({
                             endpoint: p?.url || "https://api.openai.com",
                           });
                           note(
-                            `${checked.method} ${checked.endpoint} · ${checked.message}`,
+                            `${checked.method} ${checked.endpoint} · ${feedback(checked.message)}`,
                           );
                         }
                       })
                     }
                   >
-                    {p?.member ? "检查 ChatGPT 授权" : "测试网络可达性"}
+                    {p?.member
+                      ? uiText("检查 ChatGPT 授权")
+                      : uiText("测试网络可达性")}
                   </button>
                 )}
                 {button(async () => {
@@ -1165,7 +1239,7 @@ export function Control({
                   });
                   secret("");
                   saved();
-                }, "保存 API 代理")}
+                }, uiText("保存 API 代理"))}
               </div>
             </>
           )}
@@ -1174,13 +1248,15 @@ export function Control({
               {provider}
               {p?.protocol === "acp" && (
                 <small>
-                  当前连接的账号、权限和额度由官方客户端管理。请在模型中心测试连接，或在客户端查看余额。
+                  {uiText(
+                    "当前连接的账号、权限和额度由官方客户端管理。请在模型中心测试连接，或在客户端查看余额。",
+                  )}
                 </small>
               )}
               {p && p.protocol !== "acp" && !memberOnly && (
                 <>
                   <ApiLimits key={id} id={id} tick={tick} />
-                  <h3>账户余额</h3>
+                  <h3>{uiText("账户余额")}</h3>
                   {[
                     "open.bigmodel.cn",
                     "bigmodel.cn",
@@ -1193,20 +1269,20 @@ export function Control({
                       <div className="bar">
                         {button(async () => {
                           planWindows(await api("providerPlan", { id }));
-                        }, "查询服务商套餐")}
+                        }, uiText("查询服务商套餐"))}
                       </div>
                       {windows.map((w, i) => (
                         <div key={i}>
                           {w.title} ·{" "}
                           {w.used != null
-                            ? "已用 " + w.used.toFixed(1) + "%"
+                            ? uiText("已用 ") + w.used.toFixed(1) + "%"
                             : w.value}
                           {w.used != null && (
                             <progress value={w.used} max={100} />
                           )}
                           {w.reset && (
                             <small>
-                              重置时间{" "}
+                              {uiText("重置时间")}{" "}
                               {new Date(
                                 w.reset > 1e11 ? w.reset : w.reset * 1000,
                               ).toLocaleString()}
@@ -1217,12 +1293,14 @@ export function Control({
                     </>
                   )}
                   <small>
-                    仅对 {host} 发起带此连接密钥的 GET
-                    请求。请按服务商说明填写路径和返回字段，不要填密钥。
+                    {uiText("仅对")} {host}{" "}
+                    {uiText(
+                      "发起带此连接密钥的 GET 请求。请按服务商说明填写路径和返回字段，不要填密钥。",
+                    )}
                   </small>
                   <div className="two">
                     <input
-                      aria-label="余额路径"
+                      aria-label={uiText("余额路径")}
                       value={f.path}
                       onChange={(e) =>
                         services({
@@ -1232,7 +1310,7 @@ export function Control({
                       }
                     />
                     <input
-                      aria-label="数值字段"
+                      aria-label={uiText("数值字段")}
                       value={f.field}
                       onChange={(e) =>
                         services({
@@ -1244,7 +1322,7 @@ export function Control({
                   </div>
                   <div className="two">
                     <label>
-                      余额单位
+                      {uiText("余额单位")}
                       <input
                         maxLength={12}
                         value={f.unit || ""}
@@ -1257,7 +1335,7 @@ export function Control({
                       />
                     </label>
                     <label>
-                      换算乘数
+                      {uiText("换算乘数")}
                       <input
                         type="number"
                         step="any"
@@ -1274,16 +1352,16 @@ export function Control({
                   <div className="bar">
                     {button(async () => {
                       if ((f.multiplier ?? 1) <= 0)
-                        throw Error("请填写正的换算乘数");
+                        throw Error(uiText("请填写正的换算乘数"));
                       const value = await api<number>("balance", { id, ...f });
                       await save("services", { ...service, [id]: f });
                       note(
-                        "余额 " +
+                        uiText("余额 ") +
                           (+value * (f.multiplier ?? 1)).toLocaleString() +
                           " " +
                           (f.unit || ""),
                       );
-                    }, "查询并保存")}
+                    }, uiText("查询并保存"))}
                   </div>
                 </>
               )}
@@ -1304,7 +1382,7 @@ export function Control({
                   )}
                   {(!p || p.url === "https://api.openai.com/v1") && (
                     <>
-                      <h3>ChatGPT 会员 · Codex</h3>
+                      <h3>{uiText("ChatGPT 会员 · Codex")}</h3>
                       {p?.url === "https://api.openai.com/v1" && (
                         <label className="check">
                           <input
@@ -1316,30 +1394,34 @@ export function Control({
                               setSeparate(e.target.checked);
                             }}
                           />
-                          此连接使用独立的 Codex 登录目录，便于切换账号
+                          {uiText(
+                            "此连接使用独立的 Codex 登录目录，便于切换账号",
+                          )}
                         </label>
                       )}
                       {localProfile ? (
                         <small>
-                          只影响当前连接的独立登录。移除连接前可在下方退出。
+                          {uiText(
+                            "只影响当前连接的独立登录。移除连接前可在下方退出。",
+                          )}
                         </small>
                       ) : (
                         <small>
-                          当前使用本机默认 Codex 账号。登录会改变本机 CLI
-                          的登录状态。
+                          {uiText(
+                            "当前使用本机默认 Codex 账号。登录会改变本机 CLI 的登录状态。",
+                          )}
                         </small>
                       )}
                       <small>
-                        使用本机 Codex CLI
-                        登录。请在官方浏览器页面完成授权。会员会话通过 Codex
-                        发送，使用独立的临时线程。单独搜索可使用会员连接。绘图、语音和跨连接工具按
-                        API 服务计费。
+                        {uiText(
+                          "使用本机 Codex CLI 登录。请在官方浏览器页面完成授权。会员会话通过 Codex 发送，使用独立的临时线程。单独搜索可使用会员连接。绘图、语音和跨连接工具按 API 服务计费。",
+                        )}
                       </small>
                       <div className="bar">
                         {button(async () => {
                           account(await api<Quota>("login", { localProfile }));
                           rekey(crypto.randomUUID());
-                        }, "使用 ChatGPT 继续")}
+                        }, uiText("使用 ChatGPT 继续"))}
                         <button
                           disabled={pending}
                           onClick={() =>
@@ -1351,7 +1433,7 @@ export function Control({
                             })
                           }
                         >
-                          读取当前账号额度
+                          {uiText("读取当前账号额度")}
                         </button>
                         {localProfile && (
                           <button
@@ -1360,10 +1442,10 @@ export function Control({
                               void run(async () => {
                                 if (
                                   await confirm(
-                                    "仅退出当前连接的独立 Codex 登录？",
+                                    uiText("仅退出当前连接的独立 Codex 登录？"),
                                     {
-                                      title: "退出当前账号",
-                                      confirmLabel: "退出登录",
+                                      title: uiText("退出当前账号"),
+                                      confirmLabel: uiText("退出登录"),
                                     },
                                   )
                                 ) {
@@ -1376,12 +1458,12 @@ export function Control({
                                   window.dispatchEvent(
                                     new Event("quota-updated"),
                                   );
-                                  note("已退出此连接的独立登录");
+                                  note(uiText("已退出此连接的独立登录"));
                                 }
                               })
                             }
                           >
-                            退出独立登录
+                            {uiText("退出独立登录")}
                           </button>
                         )}
                       </div>
@@ -1396,11 +1478,11 @@ export function Control({
                                     account: quota.account,
                                   }),
                                 ),
-                              "读取会员模型",
+                              uiText("读取会员模型"),
                             )}
                             {!!memberModels.length && (
                               <select
-                                aria-label="会员模型"
+                                aria-label={uiText("会员模型")}
                                 value=""
                                 onChange={async (e) => {
                                   const model = e.target.value;
@@ -1408,14 +1490,14 @@ export function Control({
                                     model &&
                                     p &&
                                     (await confirm(
-                                      "将连接 " +
+                                      uiText("将连接 ") +
                                         p.name +
-                                        " 的默认模型改为 " +
+                                        uiText(" 的默认模型改为 ") +
                                         model +
                                         "？",
                                       {
-                                        title: "更改默认模型",
-                                        confirmLabel: "更改模型",
+                                        title: uiText("更改默认模型"),
+                                        confirmLabel: uiText("更改模型"),
                                       },
                                     ))
                                   ) {
@@ -1428,7 +1510,9 @@ export function Control({
                                   }
                                 }}
                               >
-                                <option value="">选择会员模型</option>
+                                <option value="">
+                                  {uiText("选择会员模型")}
+                                </option>
                                 {memberModels.map((m) => (
                                   <option key={m}>{m}</option>
                                 ))}
@@ -1447,15 +1531,16 @@ export function Control({
                                 <div key={i}>
                                   <small>
                                     {x.windowDurationMins
-                                      ? x.windowDurationMins + " 分钟周期"
-                                      : "额度"}{" "}
-                                    · 已用 {x.usedPercent}%{" "}
+                                      ? x.windowDurationMins +
+                                        uiText(" 分钟周期")
+                                      : uiText("额度")}{" "}
+                                    {uiText("· 已用")} {x.usedPercent}%{" "}
                                     {x.resetsAt
                                       ? " · " +
                                         new Date(
                                           1000 * x.resetsAt,
                                         ).toLocaleString() +
-                                        " 重置"
+                                        uiText(" 重置")
                                       : ""}
                                   </small>
                                   <progress value={x.usedPercent} max={100} />
@@ -1466,12 +1551,12 @@ export function Control({
                             ?.availableCount && (
                             <div className="bar">
                               <small>
-                                可用重置{" "}
+                                {uiText("可用重置")}{" "}
                                 {
                                   quota.limits.rateLimitResetCredits
                                     .availableCount
                                 }{" "}
-                                次
+                                {uiText("次")}
                               </small>
                               <button
                                 disabled={pending}
@@ -1479,12 +1564,15 @@ export function Control({
                                   void run(async () => {
                                     if (
                                       await confirm(
-                                        "确定为 " +
+                                        uiText("确定为 ") +
                                           quota.account.email +
-                                          " 消耗 1 次重置额度？此操作无法撤回。",
+                                          uiText(
+                                            " 消耗 1 次重置额度？此操作无法撤回。",
+                                          ),
                                         {
-                                          title: "重置使用额度",
-                                          confirmLabel: "消耗次数并重置",
+                                          title: uiText("重置使用额度"),
+                                          confirmLabel:
+                                            uiText("消耗次数并重置"),
                                           tone: "danger",
                                         },
                                       )
@@ -1497,12 +1585,14 @@ export function Control({
                                         confirm: true,
                                       });
                                       account(undefined);
-                                      note("已申请重置，请重新读取额度");
+                                      note(
+                                        uiText("已申请重置，请重新读取额度"),
+                                      );
                                     }
                                   })
                                 }
                               >
-                                使用 1 次重置
+                                {uiText("使用 1 次重置")}
                               </button>
                             </div>
                           )}
@@ -1511,8 +1601,9 @@ export function Control({
                       {p?.url === "https://api.openai.com/v1" && (
                         <>
                           <small>
-                            已绑定账号 {billing[id]?.email || "无"}
-                            。切换会员前先读取当前账号额度。
+                            {uiText("已绑定账号")}{" "}
+                            {billing[id]?.email || uiText("无")}
+                            {uiText("。切换会员前先读取当前账号额度。")}
                           </small>
                           <select
                             value={billing[id]?.mode || "api"}
@@ -1527,17 +1618,19 @@ export function Control({
                               })
                             }
                           >
-                            <option value="api">仅 API</option>
-                            <option value="member">仅使用会员对话</option>
+                            <option value="api">{uiText("仅 API")}</option>
+                            <option value="member">
+                              {uiText("仅使用会员对话")}
+                            </option>
                             <option value="fallback">
-                              API 余额用尽后使用会员
+                              {uiText("API 余额用尽后使用会员")}
                             </option>
                           </select>
                           <div className="bar">
                             {button(async () => {
                               const mode = billing[id]?.mode || "api";
                               if (mode !== "api" && !quota)
-                                throw Error("请先读取当前会员账号");
+                                throw Error(uiText("请先读取当前会员账号"));
                               const b = {
                                 ...billing,
                                 [id]: {
@@ -1550,7 +1643,7 @@ export function Control({
                               await save("billing", b);
                               bill(b);
                               saved();
-                            }, "保存额度来源")}
+                            }, uiText("保存额度来源"))}
                           </div>
                         </>
                       )}
@@ -1564,7 +1657,7 @@ export function Control({
       )}
       {(pending || result) && (
         <div role="status" className="feedback">
-          {pending ? "处理中…" : result}
+          {pending ? uiText("处理中…") : result}
         </div>
       )}
     </>
@@ -1572,7 +1665,7 @@ export function Control({
   return embedded ? (
     <div className="controlEmbedded">{content}</div>
   ) : (
-    <Modal title="工具与计价" close={close} wide>
+    <Modal title={uiText("工具与计价")} close={close} wide>
       {content}
     </Modal>
   );

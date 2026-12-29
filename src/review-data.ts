@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 export type ReviewScope = "workspace" | "conversation";
 export type ReviewFile = {
   path: string;
@@ -31,12 +32,12 @@ export function reviewCounts(files: ReviewFile[], truncated = false) {
 export function changeLabel(status?: string) {
   if (!status) return "";
   const tag = status.trim();
-  if (tag === "??" || tag === "A" || tag === "AM") return "新增";
-  if (tag.includes("U") || tag === "AA" || tag === "DD") return "冲突";
-  if (tag.includes("R")) return "重命名";
-  if (tag.includes("C")) return "复制";
-  if (tag.endsWith("D")) return "删除";
-  return "修改";
+  if (tag === "??" || tag === "A" || tag === "AM") return uiText("新增");
+  if (tag.includes("U") || tag === "AA" || tag === "DD") return uiText("冲突");
+  if (tag.includes("R")) return uiText("重命名");
+  if (tag.includes("C")) return uiText("复制");
+  if (tag.endsWith("D")) return uiText("删除");
+  return uiText("修改");
 }
 
 export function filterFiles(files: ReviewFile[], query: string) {

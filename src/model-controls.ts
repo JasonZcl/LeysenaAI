@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 import type { ModelChoice } from "./model-catalog-cache";
 
 export type Selection = {
@@ -48,11 +49,12 @@ export function modelControls(
   // The slider is also the way to clear an override. Keep the implicit
   // default distinct from explicitly sending the provider's default level.
   const canClearEffort =
-    levels.length > 1 || (levels.length === 1 && (!knownDefault || explicitOnlyLevel));
+    levels.length > 1 ||
+    (levels.length === 1 && (!knownDefault || explicitOnlyLevel));
   const effortValues = canClearEffort ? ["", ...levels] : levels;
   const defaultTier = options?.defaultServiceTier || "default";
   const speeds = [
-    { value: "", label: "Default", description: "使用默认速度" },
+    { value: "", label: "Default", description: uiText("使用默认速度") },
     ...(options?.serviceTiers || [])
       .filter((tier) => tier.id !== defaultTier)
       .map((tier) => ({

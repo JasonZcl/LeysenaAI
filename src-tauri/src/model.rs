@@ -33,8 +33,13 @@ pub struct Profile {
     pub key: String,
     pub options: V,
 }
+pub(crate) static CREDENTIAL_SCOPE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 pub fn vault(k: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new("com.leysenaai.desktop2", k)
+    let service = CREDENTIAL_SCOPE
+        .get()
+        .map(String::as_str)
+        .unwrap_or("com.leysenaai.desktop2");
+    keyring::Entry::new(service, k)
         .map_err(|_| "系统凭据库不可用，可选择仅本次使用密钥".to_string())
 }
 pub fn valid_url(input: &str) -> Result<String> {

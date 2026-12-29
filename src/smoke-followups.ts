@@ -37,6 +37,39 @@ export async function checkFollowups({
   const prompt = () => document.querySelector<HTMLTextAreaElement>("#prompt")!;
   const click = (selector: string) =>
     document.querySelector<HTMLButtonElement>(selector)!.click();
+  // The held row can appear before the priority item disappears. Verify
+  // identity against the native outbox and never click the item in transit.
+  const discard = async (remaining: number, point: string) => {
+    const before = await pending();
+    const held = before.find((row) => row.reason);
+    if (before.length !== remaining + 1 || !held)
+      throw Error("Unexpected held queue before " + point);
+    const remove =
+      '.followupItem.held[data-item="' +
+      held.id +
+      '"] button[title="移除待发消息"]:enabled';
+    await wait(
+      () =>
+        document.querySelectorAll(".followupItem").length === before.length &&
+        !!document.querySelector(remove),
+      point + "-ready",
+    );
+    click(remove);
+    await wait(async () => {
+      const after = await pending();
+      if (after.length !== remaining || after.some((row) => row.id === held.id))
+        return false;
+      return (
+        document.querySelectorAll(".followupItem").length === remaining &&
+        after.every(
+          (row) =>
+            !!document.querySelector(
+              '.followupItem[data-item="' + row.id + '"]',
+            ),
+        )
+      );
+    }, point);
+  };
   const enter = () =>
     prompt().dispatchEvent(
       new KeyboardEvent("keydown", {
@@ -135,8 +168,7 @@ export async function checkFollowups({
   );
   if ((await messages()).length !== 8)
     throw Error("manual stop started another turn");
-  click('.followupItem button[title="移除待发消息"]');
-  await wait(() => !document.querySelector(".followupItem"), "discard-held");
+  await discard(0, "discard-held");
   const previous = await begin("E");
   await queue("X", 1);
   await queue("G", 2);
@@ -159,8 +191,7 @@ export async function checkFollowups({
   if (prompt().value !== "仍在编辑")
     throw Error("prioritizing destroyed the draft");
   set(prompt(), "");
-  click('.followupItem button[title="移除待发消息"]');
-  await wait(() => !document.querySelector(".followupItem"), "remove-obsolete");
+  await discard(0, "remove-obsolete");
   await begin("F");
   await queue("FAIL", 1);
   await queue("X", 2);
@@ -225,11 +256,7 @@ export async function checkFollowups({
     "saved-held-queue-not-sent",
   );
   for (const remaining of [1, 0]) {
-    click('.followupItem button[title="移除待发消息"]');
-    await wait(
-      () => document.querySelectorAll(".followupItem").length === remaining,
-      "held-drafts-remaining-" + remaining,
-    );
+    await discard(remaining, "held-drafts-remaining-" + remaining);
   }
   await begin("Q");
   const png = await (await fetch("/logo.png")).blob();

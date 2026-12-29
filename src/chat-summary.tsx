@@ -1,3 +1,4 @@
+import { uiText } from "./language";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
@@ -169,8 +170,8 @@ export function useChatSummary(props: SummaryProps) {
           ref={trigger}
           className="chatSummaryTrigger"
           type="button"
-          aria-label={open ? "收起摘要" : "展开摘要"}
-          title="会话摘要与更改"
+          aria-label={open ? uiText("收起摘要") : uiText("展开摘要")}
+          title={uiText("会话摘要与更改")}
           aria-expanded={open}
           aria-haspopup="dialog"
           aria-controls={open ? "chat-summary" : undefined}
@@ -246,7 +247,9 @@ function SmallList<T>({
           onClick={() => expand(!all)}
         >
           <ChevronRight />
-          {all ? "收起" : "查看全部 " + items.length + " 项"}
+          {all
+            ? uiText("收起")
+            : uiText("查看全部 ") + items.length + uiText(" 项")}
         </button>
       )}
     </>
@@ -269,13 +272,13 @@ function SourcePath({
   return (
     <button
       className="summaryRow summaryReference"
-      title={onOpen ? "查看更改 " + path : "复制路径 " + path}
+      title={onOpen ? uiText("查看更改 ") + path : uiText("复制路径 ") + path}
       onClick={() =>
         onOpen
           ? onOpen(path)
           : void copy(path).then(
-              () => mark("已复制"),
-              () => mark("复制失败"),
+              () => mark(uiText("已复制")),
+              () => mark(uiText("复制失败")),
             )
       }
     >
@@ -294,26 +297,27 @@ function SourcePath({
 function TaskRow({ run, paused }: { run: ProjectTask; paused: boolean }) {
   const waiting = run.state === "running" && run.stepState === "waiting";
   const state = paused ? "paused" : waiting ? "waiting" : run.state;
-  const status = waiting && !paused ? "等待审批" : labels[state] || state;
+  const status =
+    waiting && !paused ? uiText("等待审批") : labels[state] || state;
   return (
     <div className="chatSummaryTask" data-state={state}>
       <div className="chatSummaryTaskTitle">
         <span className="chatSummaryDot" />
-        <span title={run.title}>{run.title || "项目任务"}</span>
+        <span title={run.title}>{run.title || uiText("项目任务")}</span>
         <small>{status}</small>
       </div>
       {run.currentStep && (
         <div className="chatSummaryStep" title={run.currentStep}>
-          {run.stepState === "superseded" && "已跳过 · "}
+          {run.stepState === "superseded" && uiText("已跳过 · ")}
           {run.currentStep}
         </div>
       )}
       <small className="chatSummaryStepCount">
         {run.steps
-          ? `已结束 ${run.finished} 步 · 已记录 ${run.steps} 步`
+          ? uiText("已结束 {0} 步 · 已记录 {1} 步", run.finished, run.steps)
           : run.state === "running"
-            ? "正在准备项目操作"
-            : "没有项目操作记录"}
+            ? uiText("正在准备项目操作")
+            : uiText("没有项目操作记录")}
       </small>
     </div>
   );
@@ -335,10 +339,10 @@ function ChildText({ text, kind }: { text: string; kind: "task" | "result" }) {
       {text.length > limit && (
         <button className="summaryMore" onClick={() => expand(!full)}>
           {full
-            ? "收起长内容"
+            ? uiText("收起长内容")
             : kind === "result"
-              ? "显示完整结果"
-              : "显示完整分工"}
+              ? uiText("显示完整结果")
+              : uiText("显示完整分工")}
         </button>
       )}
     </>
@@ -377,20 +381,25 @@ function ChildRow({
             <ChildProgress mid={child.mid} id={child.id} />
           )}
           <span title={child.currentStep || child.task}>
-            {child.currentStep || child.task || "暂无分工说明"}
+            {child.currentStep || child.task || uiText("暂无分工说明")}
           </span>
         </span>
         <span className="summaryChildMeta">
           <span>{status.label}</span>
-          <small>{child.steps} 步</small>
+          <small>
+            {child.steps} {uiText("步")}
+          </small>
         </span>
         <ChevronRight aria-hidden="true" />
       </summary>
       {open && (
         <div className="summaryChildBody">
-          <small>分工</small>
-          <ChildText text={child.task || "未记录分工描述。"} kind="task" />
-          <small>结果</small>
+          <small>{uiText("分工")}</small>
+          <ChildText
+            text={child.task || uiText("未记录分工描述。")}
+            kind="task"
+          />
+          <small>{uiText("结果")}</small>
           <ChildText
             text={child.result || subagentResultPlaceholder(child.state)}
             kind="result"
@@ -430,8 +439,8 @@ function ChildList({
           data-subagents-more
           onClick={() => show((n) => n + 20)}
         >
-          再显示 {Math.min(20, ordered.length - limit)} 项 · 共 {ordered.length}{" "}
-          项
+          {uiText("再显示")} {Math.min(20, ordered.length - limit)}{" "}
+          {uiText("项 · 共")} {ordered.length} {uiText("项")}
         </button>
       )}
       {limit > 6 && (
@@ -440,7 +449,7 @@ function ChildList({
           data-subagents-collapse
           onClick={() => show(6)}
         >
-          收起列表
+          {uiText("收起列表")}
         </button>
       )}
     </>
@@ -608,15 +617,15 @@ function ChatSummary({
         mid: source.mid,
       });
       if (token !== previewRequest.current) return;
-      if (!row) throw new Error("附件已不存在");
+      if (!row) throw new Error(uiText("附件已不存在"));
       if (source.kind === "image") {
         const picture = storedPictures(row.images).slots[source.ordinal];
-        if (!picture) throw new Error("图片已损坏或不存在");
+        if (!picture) throw new Error(uiText("图片已损坏或不存在"));
         close();
         onPreview({ pictures: [picture], files: [] });
       } else {
         const file = storedFiles(row.files).slots[source.ordinal];
-        if (!file) throw new Error("附件已损坏或不存在");
+        if (!file) throw new Error(uiText("附件已损坏或不存在"));
         close();
         onPreview({ pictures: [], files: [file] });
       }
@@ -639,14 +648,14 @@ function ChatSummary({
       id="chat-summary"
       role="dialog"
       tabIndex={-1}
-      aria-label="会话摘要"
+      aria-label={uiText("会话摘要")}
     >
       <div className="summaryBar">
-        <strong>{settings ? "显示内容" : "会话摘要"}</strong>
+        <strong>{settings ? uiText("显示内容") : uiText("会话摘要")}</strong>
         <div className="grow" />
         <button
-          aria-label="刷新摘要"
-          title="刷新摘要"
+          aria-label={uiText("刷新摘要")}
+          title={uiText("刷新摘要")}
           aria-busy={loading}
           disabled={loading}
           onClick={reload}
@@ -654,14 +663,18 @@ function ChatSummary({
           <RefreshCw />
         </button>
         <button
-          title="配置显示内容"
-          aria-label="配置显示内容"
+          title={uiText("配置显示内容")}
+          aria-label={uiText("配置显示内容")}
           aria-pressed={settings}
           onClick={() => setSettings(!settings)}
         >
           <Settings2 />
         </button>
-        <button title="收起摘要" aria-label="收起摘要" onClick={close}>
+        <button
+          title={uiText("收起摘要")}
+          aria-label={uiText("收起摘要")}
+          onClick={close}
+        >
           <X />
         </button>
       </div>
@@ -677,26 +690,26 @@ function ChatSummary({
                 aria-checked={visible(key)}
                 onClick={() => toggleSection(key)}
               >
-                <span>{label}</span>
+                <span>{uiText(label)}</span>
                 <span className="summaryCheck">
                   {visible(key) && <Check />}
                 </span>
               </button>
             ))}
             <button className="summaryMore" onClick={() => setSettings(false)}>
-              返回摘要
+              {uiText("返回摘要")}
             </button>
           </div>
         ) : (
           <>
             {!sections.some((s) => visible(s.id)) && (
               <button className="summaryMore" onClick={() => setSettings(true)}>
-                选择需要显示的内容
+                {uiText("选择需要显示的内容")}
               </button>
             )}
             {visible("changes") && project?.kind === "project" && (
               <div className="summaryGroup">
-                <div className="summaryGroupLabel">更改</div>
+                <div className="summaryGroupLabel">{uiText("更改")}</div>
                 {git.data && (
                   <button
                     className="summaryRow summaryRepo"
@@ -705,15 +718,15 @@ function ChatSummary({
                     title={
                       project.name +
                       " · " +
-                      (git.data.branch || "分离的 HEAD") +
-                      " · 查看工作区未提交的更改"
+                      (git.data.branch || uiText("分离的 HEAD")) +
+                      uiText(" · 查看工作区未提交的更改")
                     }
                   >
                     <GitBranch />
                     <span className="summaryRepoText">
                       <strong>{project.name}</strong>
                       <span>·</span>
-                      <span>{git.data.branch || "分离的 HEAD"}</span>
+                      <span>{git.data.branch || uiText("分离的 HEAD")}</span>
                     </span>
                     {git.data.files.length ? (
                       reviewCounts(git.data.files) ? (
@@ -722,11 +735,15 @@ function ChatSummary({
                           truncated={git.data.truncated}
                         />
                       ) : (
-                        <small>{git.data.files.length} 个文件</small>
+                        <small>
+                          {git.data.files.length} {uiText("个文件")}
+                        </small>
                       )
                     ) : (
                       <small>
-                        {git.data.truncated ? "部分已略过" : "无更改"}
+                        {git.data.truncated
+                          ? uiText("部分已略过")
+                          : uiText("无更改")}
                       </small>
                     )}
                     <ChevronRight />
@@ -736,35 +753,39 @@ function ChatSummary({
                   <p className="summaryHint isError">{git.error}</p>
                 )}
                 {showGit && git.loading && git.data === undefined && (
-                  <p className="summaryHint">正在读取工作区…</p>
+                  <p className="summaryHint">{uiText("正在读取工作区…")}</p>
                 )}
                 {changes.length > 0 && (
                   <button
                     className="summaryRow"
                     data-summary-scope="conversation"
-                    title="查看本会话内写入的文件"
+                    title={uiText("查看本会话内写入的文件")}
                     onClick={() => choose("conversation")}
                   >
                     <MessageSquareDiff />
-                    <span>本会话</span>
-                    <small>{changes.length} 个文件</small>
+                    <span>{uiText("本会话")}</span>
+                    <small>
+                      {changes.length} {uiText("个文件")}
+                    </small>
                     <ChevronRight />
                   </button>
                 )}
                 {!changes.length && !git.data && !git.loading && !git.error && (
                   <p className="summaryHint">
                     {bound
-                      ? "本会话尚未修改项目文件"
-                      : "绑定项目目录后可查看本地更改"}
+                      ? uiText("本会话尚未修改项目文件")
+                      : uiText("绑定项目目录后可查看本地更改")}
                   </p>
                 )}
               </div>
             )}
             {visible("agents") && (runs.length > 0 || activity.error) && (
               <div className="summaryGroup" data-summary-section="agents">
-                <div className="summaryGroupLabel">项目任务</div>
+                <div className="summaryGroupLabel">{uiText("项目任务")}</div>
                 {activity.error && (
-                  <p className="summaryHint isError">无法读取项目任务。</p>
+                  <p className="summaryHint isError">
+                    {uiText("无法读取项目任务。")}
+                  </p>
                 )}
                 {runs.length > 0 && (
                   <details className="summaryTasks">
@@ -777,14 +798,16 @@ function ChatSummary({
                       <span>
                         {[
                           working &&
-                            (paused ? "暂停 " + working : "进行中 " + working),
-                          completed && completed + " 已完成",
-                          failed && failed + " 失败",
+                            (paused
+                              ? uiText("暂停 ") + working
+                              : uiText("进行中 ") + working),
+                          completed && completed + uiText(" 已完成"),
+                          failed && failed + uiText(" 失败"),
                         ]
                           .filter(Boolean)
-                          .join(" · ") || "最近任务"}
+                          .join(" · ") || uiText("最近任务")}
                       </span>
-                      <small>{runs.length} 个</small>
+                      <small>{uiText("{0} 个", runs.length)}</small>
                       <ChevronRight />
                     </summary>
                     <SmallList
@@ -805,58 +828,62 @@ function ChatSummary({
               <div className="summaryGroup" data-summary-section="children">
                 <div className="summaryGroupLabel">
                   <UsersRound aria-hidden="true" />
-                  子智能体{" "}
+                  {uiText("子智能体")}{" "}
                   {childRounds.current.length > 0 && (
                     <span>{childRounds.current.length}</span>
                   )}
                 </div>
                 {activity.error && (
                   <p className="summaryHint isError">
-                    无法读取子智能体，请刷新。
+                    {uiText("无法读取子智能体，请刷新。")}
                   </p>
                 )}
                 {!children.length && !activity.error && (
                   <p className="summaryHint" data-children-empty>
                     {activity.loading
-                      ? "正在读取子智能体…"
-                      : "模型分派子任务后，可在这里查看分工、进度与结果。"}
+                      ? uiText("正在读取子智能体…")
+                      : uiText(
+                          "模型分派子任务后，可在这里查看分工、进度与结果。",
+                        )}
                   </p>
                 )}
                 {!!childRounds.current.length && (
                   <div
                     className="summaryChildCounts"
-                    aria-label="本轮子智能体状态统计"
+                    aria-label={uiText("本轮子智能体状态统计")}
                   >
-                    <span>{runningMid ? "本轮" : "最近一轮"}</span>
+                    <span>
+                      {runningMid ? uiText("本轮") : uiText("最近一轮")}
+                    </span>
                     <span data-subagent-count="running">
-                      运行中 {childCounts.running}
+                      {uiText("运行中")} {childCounts.running}
                     </span>
                     <span data-subagent-count="queued">
-                      排队中 {childCounts.queued}
+                      {uiText("排队中")} {childCounts.queued}
                     </span>
                     {childCounts.paused > 0 && (
                       <span data-subagent-count="paused">
-                        已暂停 {childCounts.paused}
+                        {uiText("已暂停")} {childCounts.paused}
                       </span>
                     )}
                     {childCounts.done > 0 && (
                       <span data-subagent-count="done">
-                        已完成 {childCounts.done}
+                        {uiText("已完成")} {childCounts.done}
                       </span>
                     )}
                     {childCounts.failed > 0 && (
                       <span data-subagent-count="failed">
-                        失败 {childCounts.failed}
+                        {uiText("失败")} {childCounts.failed}
                       </span>
                     )}
                     {childCounts.stopped > 0 && (
                       <span data-subagent-count="stopped">
-                        已停止 {childCounts.stopped}
+                        {uiText("已停止")} {childCounts.stopped}
                       </span>
                     )}
                     {childCounts.interrupted > 0 && (
                       <span data-subagent-count="interrupted">
-                        已中断 {childCounts.interrupted}
+                        {uiText("已中断")} {childCounts.interrupted}
                       </span>
                     )}
                   </div>
@@ -870,7 +897,9 @@ function ChatSummary({
                 {runningMid != null &&
                   !childRounds.current.length &&
                   children.length > 0 && (
-                    <p className="summaryHint">本轮尚未分派子任务。</p>
+                    <p className="summaryHint">
+                      {uiText("本轮尚未分派子任务。")}
+                    </p>
                   )}
                 {childRounds.history.length > 0 && (
                   <details
@@ -882,7 +911,8 @@ function ChatSummary({
                   >
                     <summary>
                       <ChevronRight aria-hidden="true" />
-                      历史分工 · {childRounds.history.length} 项
+                      {uiText("历史分工 ·")} {childRounds.history.length}{" "}
+                      {uiText("项")}
                     </summary>
                     {childHistory && (
                       <ChildList
@@ -897,11 +927,12 @@ function ChatSummary({
             {visible("sources") && (
               <div className="summaryGroup">
                 <div className="summaryGroupLabel">
-                  来源 {sourceCount > 0 && <span>{sourceCount}</span>}
+                  {uiText("来源")}{" "}
+                  {sourceCount > 0 && <span>{sourceCount}</span>}
                   <div className="grow" />
                   <button
-                    title="向输入框添加附件"
-                    aria-label="向输入框添加附件"
+                    title={uiText("向输入框添加附件")}
+                    aria-label={uiText("向输入框添加附件")}
                     onClick={() => {
                       close();
                       onAddSource();
@@ -912,19 +943,19 @@ function ChatSummary({
                 </div>
                 {(attachments.error || activity.error) && (
                   <p className="summaryHint isError">
-                    部分来源无法读取，请刷新。
+                    {uiText("部分来源无法读取，请刷新。")}
                   </p>
                 )}
                 {previewError && (
                   <p className="summaryHint isError">
-                    无法打开该附件，请刷新。
+                    {uiText("无法打开该附件，请刷新。")}
                   </p>
                 )}
                 {!sourceCount && !attachments.error && !activity.error && (
                   <p className="summaryHint">
                     {attachments.loading || activity.loading
-                      ? "正在读取来源…"
-                      : "暂无附件或引用文件"}
+                      ? uiText("正在读取来源…")
+                      : uiText("暂无附件或引用文件")}
                   </p>
                 )}
                 <SmallList
@@ -936,7 +967,7 @@ function ChatSummary({
                       <button
                         key={key}
                         className="summaryRow summaryAttachment"
-                        title={"预览 " + source.name}
+                        title={uiText("预览 ") + source.name}
                         disabled={opening === key}
                         onClick={() => void preview(source)}
                       >
@@ -948,7 +979,7 @@ function ChatSummary({
                   }}
                 />
                 {sources.length > 0 && paths.length > 0 && (
-                  <div className="summaryGroupLabel">项目引用</div>
+                  <div className="summaryGroupLabel">{uiText("项目引用")}</div>
                 )}
                 <SmallList
                   items={paths}
@@ -970,7 +1001,7 @@ function ChatSummary({
               </div>
             )}
             {project?.kind !== "project" && !visible("sources") && (
-              <p className="summaryHint">当前会话没有关联项目。</p>
+              <p className="summaryHint">{uiText("当前会话没有关联项目。")}</p>
             )}
           </>
         )}

@@ -1,3 +1,5 @@
+import { feedback } from "./native-feedback";
+import { uiText } from "./language";
 import { useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import {
   ArrowRight,
@@ -47,19 +49,24 @@ export function ChangeNumbers({
   );
   if (!totals) return null;
   const hint = totals.partial
-    ? "只统计已读取的文本文件"
-    : "相对于本地 HEAD 的工作区增删行数";
+    ? uiText("只统计已读取的文本文件")
+    : uiText("相对于本地 HEAD 的工作区增删行数");
   return (
     <span
       className="reviewNumbers"
       title={hint}
       aria-label={
-        hint + "，新增 " + totals.added + " 行，删除 " + totals.removed + " 行"
+        hint +
+        uiText("，新增 ") +
+        totals.added +
+        uiText(" 行，删除 ") +
+        totals.removed +
+        uiText(" 行")
       }
     >
       <span>+{totals.added.toLocaleString()}</span>
       <span>−{totals.removed.toLocaleString()}</span>
-      {totals.partial && <small>部分</small>}
+      {totals.partial && <small>{uiText("部分")}</small>}
     </span>
   );
 }
@@ -105,20 +112,25 @@ function CopyPath({ path }: { path: string }) {
     const timer = window.setTimeout(() => setResult(""), 1800);
     return () => window.clearTimeout(timer);
   }, [result]);
-  const name = result || "复制相对路径";
+  const name =
+    result === "ok"
+      ? uiText("已复制")
+      : result === "error"
+        ? uiText("复制失败")
+        : uiText("复制相对路径");
   return (
     <button
       title={name}
       aria-label={name}
       onClick={() => {
         void copy(path).then(
-          () => setResult("已复制"),
-          () => setResult("复制失败"),
+          () => setResult("ok"),
+          () => setResult("error"),
         );
       }}
     >
-      {result === "已复制" ? <Check /> : <Copy />}
-      {result === "复制失败" && <span role="alert">{result}</span>}
+      {result === "ok" ? <Check /> : <Copy />}
+      {result === "error" && <span role="alert">{name}</span>}
     </button>
   );
 }
@@ -147,7 +159,7 @@ function FileView({
         if (!current) return;
         if (!result || result.path !== file.path) {
           setSnapshot(undefined);
-          setError("文件状态已变化，请刷新更改。");
+          setError(uiText("文件状态已变化，请刷新更改。"));
           return;
         }
         setSnapshot(result);
@@ -156,7 +168,7 @@ function FileView({
       (err) => {
         if (current) {
           setSnapshot(undefined);
-          setError(String(err));
+          setError(feedback(String(err)));
         }
       },
     );
@@ -169,24 +181,29 @@ function FileView({
       <div className="reviewNotice" role="status">
         <FileDiff />
         {error}
-        <button onClick={onRefresh}>刷新更改</button>
+        <button onClick={onRefresh}>{uiText("刷新更改")}</button>
       </div>
     );
   if (!snapshot)
     return (
       <div className="reviewNotice" role="status">
-        正在读取差异…
+        {uiText("正在读取差异…")}
       </div>
     );
   return (
-    <div className="reviewContent" aria-label={file.path + " 的代码更改"}>
+    <div
+      className="reviewContent"
+      aria-label={file.path + uiText(" 的代码更改")}
+    >
       {file.oldPath && (
-        <div className="reviewCaption">原路径 {file.oldPath}</div>
+        <div className="reviewCaption">
+          {uiText("原路径")} {file.oldPath}
+        </div>
       )}
       {"patches" in snapshot ? (
         <>
           <div className="reviewCaption">
-            文件在两次写入之间有其他修改，以下分段显示会话内的改动。
+            {uiText("文件在两次写入之间有其他修改，以下分段显示会话内的改动。")}
           </div>
           {snapshot.patches.map((change, i) => (
             <FileDiffBody change={change} key={i} review />
@@ -259,13 +276,13 @@ export function ChangeReview({
     onScope(scope, path);
     closeFiles();
   };
-  const expandLabel = large ? "还原更改面板" : "放大更改面板";
-  const listLabel = listing ? "返回代码差异" : "查看文件列表";
-  const branch = git?.branch || "分离的 HEAD";
+  const expandLabel = large ? uiText("还原更改面板") : uiText("放大更改面板");
+  const listLabel = listing ? uiText("返回代码差异") : uiText("查看文件列表");
+  const branch = git?.branch || uiText("分离的 HEAD");
   const upstream = git?.upstream;
   const branchHint = isGit
-    ? "相对本地 HEAD 的未提交更改，包含已暂存和未跟踪的文件"
-    : "仅显示本会话中项目工具已写入的文件";
+    ? uiText("相对本地 HEAD 的未提交更改，包含已暂存和未跟踪的文件")
+    : uiText("仅显示本会话中项目工具已写入的文件");
   const resize = (value: number) => {
     const container = pane.current?.parentElement;
     const available =
@@ -289,14 +306,14 @@ export function ChangeReview({
     <>
       <button
         className="changeReviewBackdrop"
-        aria-label="关闭更改预览"
+        aria-label={uiText("关闭更改预览")}
         onClick={onClose}
         tabIndex={-1}
       />
       <aside
         ref={pane}
         tabIndex={-1}
-        aria-label="代码更改"
+        aria-label={uiText("代码更改")}
         className="changeReview"
         data-large={large}
         style={
@@ -315,7 +332,7 @@ export function ChangeReview({
         {!large && (
           <div
             role="separator"
-            aria-label="调整更改面板宽度"
+            aria-label={uiText("调整更改面板宽度")}
             aria-orientation="vertical"
             tabIndex={0}
             className="reviewResize"
@@ -342,12 +359,12 @@ export function ChangeReview({
         <div className="reviewTop">
           <div className="reviewTitle">
             <FileDiff />
-            更改
+            {uiText("更改")}
           </div>
           <div className="grow" />
           <button
-            title="刷新更改"
-            aria-label="刷新更改"
+            title={uiText("刷新更改")}
+            aria-label={uiText("刷新更改")}
             aria-busy={refreshing}
             disabled={refreshing}
             onClick={onRefresh}
@@ -361,34 +378,38 @@ export function ChangeReview({
           >
             {large ? <Minimize2 /> : <Maximize2 />}
           </button>
-          <button title="关闭更改" aria-label="关闭更改" onClick={onClose}>
+          <button
+            title={uiText("关闭更改")}
+            aria-label={uiText("关闭更改")}
+            onClick={onClose}
+          >
             <X />
           </button>
         </div>
         <div className="reviewScopes">
           {git && chat ? (
-            <div role="group" aria-label="更改范围">
+            <div role="group" aria-label={uiText("更改范围")}>
               <button
                 aria-pressed={isGit}
                 onClick={() => !isGit && onScope("workspace")}
               >
-                工作区
+                {uiText("工作区")}
               </button>
               <button
                 aria-pressed={!isGit}
                 onClick={() => isGit && onScope("conversation")}
               >
-                本会话
+                {uiText("本会话")}
               </button>
             </div>
           ) : (
-            <strong>{isGit ? "工作区" : "本会话"}</strong>
+            <strong>{isGit ? uiText("工作区") : uiText("本会话")}</strong>
           )}
           <div className="grow" />
           {files && (
             <span className="reviewFileCount">
               {length}
-              {isGit && git?.truncated ? "+" : ""} 个文件
+              {isGit && git?.truncated ? "+" : ""} {uiText("个文件")}
             </span>
           )}
           {isGit && git && (
@@ -426,8 +447,8 @@ export function ChangeReview({
             <List />
           </button>
           <button
-            title="自动换行"
-            aria-label="自动换行"
+            title={uiText("自动换行")}
+            aria-label={uiText("自动换行")}
             aria-pressed={wrap}
             disabled={listing || !file}
             onClick={() => setWrap(!wrap)}
@@ -437,8 +458,8 @@ export function ChangeReview({
           {length > 1 && !listing && (
             <>
               <button
-                title="上一个文件"
-                aria-label="上一个文件"
+                title={uiText("上一个文件")}
+                aria-label={uiText("上一个文件")}
                 disabled={!index}
                 onClick={() => choose(files![index - 1].path)}
               >
@@ -448,8 +469,8 @@ export function ChangeReview({
                 {index + 1} / {length}
               </span>
               <button
-                title="下一个文件"
-                aria-label="下一个文件"
+                title={uiText("下一个文件")}
+                aria-label={uiText("下一个文件")}
                 disabled={index === length - 1}
                 onClick={() => choose(files![index + 1].path)}
               >
@@ -461,20 +482,20 @@ export function ChangeReview({
         {error ? (
           <div role="alert" className="reviewNotice">
             {error}
-            <button onClick={onRefresh}>重新读取</button>
+            <button onClick={onRefresh}>{uiText("重新读取")}</button>
           </div>
         ) : !files && !(isGit && git === null) ? (
-          <div className="reviewNotice">正在读取更改…</div>
+          <div className="reviewNotice">{uiText("正在读取更改…")}</div>
         ) : !file ? (
           <div className="reviewNotice">
             <FileDiff />
             {isGit
               ? git === null
-                ? "当前项目未使用 Git"
+                ? uiText("当前项目未使用 Git")
                 : git?.truncated
-                  ? "部分路径已略过，没有可预览的更改"
-                  : "工作区没有未提交的更改"
-              : "本会话还没有写入文件"}
+                  ? uiText("部分路径已略过，没有可预览的更改")
+                  : uiText("工作区没有未提交的更改")
+              : uiText("本会话还没有写入文件")}
           </div>
         ) : (
           <>
@@ -499,8 +520,8 @@ export function ChangeReview({
                   <Search />
                   <input
                     autoFocus
-                    aria-label="筛选更改文件"
-                    placeholder="搜索文件名或路径"
+                    aria-label={uiText("筛选更改文件")}
+                    placeholder={uiText("搜索文件名或路径")}
                     value={filter}
                     onChange={(e) => search(e.target.value)}
                   />
@@ -519,11 +540,11 @@ export function ChangeReview({
                     </button>
                   ))}
                   {!filtered.length && (
-                    <p className="reviewNotice">没有匹配的文件</p>
+                    <p className="reviewNotice">{uiText("没有匹配的文件")}</p>
                   )}
                   {isGit && git?.truncated && (
                     <p className="reviewCaption">
-                      更改较多，当前仅显示部分文件。
+                      {uiText("更改较多，当前仅显示部分文件。")}
                     </p>
                   )}
                 </div>

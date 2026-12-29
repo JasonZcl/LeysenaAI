@@ -1,3 +1,5 @@
+import { feedback } from "./native-feedback";
+import { uiText } from "./language";
 import {
   useEffect,
   useRef,
@@ -61,8 +63,8 @@ function QuickModelOptions({
     () => peekModelCatalog(profile, value.model)?.value ?? { models: [] },
   );
   const [catalogModel, setCatalogModel] = useState(value.model);
-  const [activeModel, setActiveModel] = useState<ModelChoice | undefined>(
-    () => catalog.models.find((item) => item.model === value.model),
+  const [activeModel, setActiveModel] = useState<ModelChoice | undefined>(() =>
+    catalog.models.find((item) => item.model === value.model),
   );
   const [draft, setDraft] = useState(value);
   const draftRef = useRef(value),
@@ -218,7 +220,7 @@ function QuickModelOptions({
       ? activeModel
       : undefined);
   const label =
-    selected?.displayName || draft.model || profile.model || "选择模型";
+    selected?.displayName || draft.model || profile.model || uiText("选择模型");
   const {
     efforts,
     effortValues,
@@ -239,7 +241,7 @@ function QuickModelOptions({
     !!catalog.models.length &&
     (!catalog.refreshOnModelChange || catalogModel === draft.model);
   const triggerSummary =
-    hasCapabilities && incompatible ? "参数已变化" : summary;
+    hasCapabilities && incompatible ? uiText("参数已变化") : summary;
   const blocked =
     (loading && !hasCapabilities) || disabled || waitingForPrevious;
   const hasControls = (hasEffort || hasSpeed) && !incompatible;
@@ -308,7 +310,7 @@ function QuickModelOptions({
           choice,
         );
         setManualId("");
-      } else if (result) setError("模型 ID 无效，请检查后重试。");
+      } else if (result) setError(uiText("模型 ID 无效，请检查后重试。"));
     } finally {
       onPendingChange?.(false);
     }
@@ -317,8 +319,8 @@ function QuickModelOptions({
     <button
       type="button"
       className="modelQuickRefresh"
-      aria-label="刷新可用模型"
-      title="刷新模型和可用档位"
+      aria-label={uiText("刷新可用模型")}
+      title={uiText("刷新模型和可用档位")}
       disabled={blocked || loading || saving}
       onClick={() => void reload(draftRef.current.model, true)}
     >
@@ -328,7 +330,7 @@ function QuickModelOptions({
   const resetOptions = (
     <button
       type="button"
-      aria-label="恢复默认设置"
+      aria-label={uiText("恢复默认设置")}
       disabled={blocked || saving}
       onClick={() => {
         setView("controls");
@@ -338,7 +340,7 @@ function QuickModelOptions({
         );
       }}
     >
-      恢复默认
+      {uiText("恢复默认")}
     </button>
   );
 
@@ -348,7 +350,7 @@ function QuickModelOptions({
         ref={trigger}
         type="button"
         className="modelOptionsTrigger"
-        aria-label="模型与生成设置"
+        aria-label={uiText("模型与生成设置")}
         aria-expanded={open}
         data-model={draft.model}
         data-catalog-ready={hasCapabilities}
@@ -373,7 +375,7 @@ function QuickModelOptions({
             className="modelQuickPopover"
             style={position}
             role="group"
-            aria-label="模型快捷设置"
+            aria-label={uiText("模型快捷设置")}
             aria-busy={loading}
             data-saving={saving}
           >
@@ -383,14 +385,16 @@ function QuickModelOptions({
                   {hasControls && (
                     <button
                       type="button"
-                      aria-label="返回模型设置"
+                      aria-label={uiText("返回模型设置")}
                       onClick={() => setView("controls")}
                     >
                       <ArrowLeft />
                     </button>
                   )}
                   <span>
-                    {currentView === "models" ? "选择模型" : "生成速度"}
+                    {currentView === "models"
+                      ? uiText("选择模型")
+                      : uiText("生成速度")}
                   </span>
                   {refresh}
                 </header>
@@ -398,22 +402,22 @@ function QuickModelOptions({
                   <>
                     {!loading && incompatible && (
                       <div className="modelQuickConflict" role="status">
-                        <span>已保存的参数与当前模型不匹配</span>
+                        <span>{uiText("已保存的参数与当前模型不匹配")}</span>
                         {resetOptions}
                       </div>
                     )}
                     {canSearch && (
                       <input
                         className="modelQuickSearch"
-                        aria-label="搜索模型"
-                        placeholder="搜索模型"
+                        aria-label={uiText("搜索模型")}
+                        placeholder={uiText("搜索模型")}
                         value={search}
                         onChange={(event) => setSearch(event.target.value)}
                       />
                     )}
                     {query && !visibleModels.length && (
                       <div className="modelQuickStatus" role="status">
-                        没有匹配的模型
+                        {uiText("没有匹配的模型")}
                       </div>
                     )}
                     <div className="modelQuickList">
@@ -442,8 +446,8 @@ function QuickModelOptions({
                         }}
                       >
                         <input
-                          aria-label="自定义模型 ID"
-                          placeholder="输入模型 ID"
+                          aria-label={uiText("自定义模型 ID")}
+                          placeholder={uiText("输入模型 ID")}
                           value={manualId}
                           disabled={blocked || saving}
                           onChange={(event) => setManualId(event.target.value)}
@@ -452,18 +456,20 @@ function QuickModelOptions({
                           type="submit"
                           disabled={blocked || saving || !manualId.trim()}
                         >
-                          使用
+                          {uiText("使用")}
                         </button>
                       </form>
                     )}
                     {catalog.notice ? (
-                      <p className="modelQuickNotice">{catalog.notice}</p>
+                      <p className="modelQuickNotice">
+                        {feedback(catalog.notice)}
+                      </p>
                     ) : !hasControls &&
                       !loading &&
                       !incompatible &&
                       selected ? (
                       <p className="modelQuickNotice">
-                        当前模型使用服务商默认参数
+                        {uiText("当前模型使用服务商默认参数")}
                       </p>
                     ) : null}
                   </>
@@ -494,7 +500,7 @@ function QuickModelOptions({
                     <button
                       type="button"
                       className="modelQuickSpeed"
-                      aria-label="生成速度"
+                      aria-label={uiText("生成速度")}
                       data-value={speedValue}
                       data-values={JSON.stringify(
                         speeds.map((option) => option.value),
@@ -506,9 +512,13 @@ function QuickModelOptions({
                       title={
                         speeds.length === 2
                           ? speedValue
-                            ? `${speed.label} · 点击恢复默认速度`
-                            : `切换至 ${speeds[1].label} · ${speeds[1].description || "可能增加费用"}`
-                          : `${speed.label} · 点击切换速度`
+                            ? uiText("{0} · 点击恢复默认速度", speed.label)
+                            : uiText(
+                                "切换至 {0} · {1}",
+                                speeds[1].label,
+                                speeds[1].description || uiText("可能增加费用"),
+                              )
+                          : uiText("{0} · 点击切换速度", speed.label)
                       }
                       disabled={blocked}
                       onClick={() =>
@@ -527,7 +537,7 @@ function QuickModelOptions({
                   <button
                     type="button"
                     className="modelQuickModel"
-                    aria-label="切换模型"
+                    aria-label={uiText("切换模型")}
                     data-model={draft.model}
                     disabled={blocked || saving}
                     onClick={() => setView("models")}
@@ -550,7 +560,7 @@ function QuickModelOptions({
                       step={1}
                       value={effortIndex}
                       data-values={JSON.stringify(effortValues)}
-                      aria-label="思考强度"
+                      aria-label={uiText("思考强度")}
                       aria-valuetext={effortLabel}
                       title={
                         efforts.find(
@@ -586,16 +596,20 @@ function QuickModelOptions({
                     <span
                       title={
                         selected.compatibility.effortSource === "fallback"
-                          ? "网关没有提供思考档位列表。这里显示兼容选项，实际支持情况由网关决定。"
-                          : "默认不发送额外参数。点击刷新可更新模型和可用档位。"
+                          ? uiText(
+                              "网关没有提供思考档位列表。这里显示兼容选项，实际支持情况由网关决定。",
+                            )
+                          : uiText(
+                              "默认不发送额外参数。点击刷新可更新模型和可用档位。",
+                            )
                       }
                     >
                       {selected.compatibility.effortSource === "catalog"
-                        ? "网关提供的档位"
+                        ? uiText("网关提供的档位")
                         : selected.compatibility.effortSource === "fallback"
-                          ? "内置兼容档位"
-                          : "兼容参数"}
-                      {hasSpeed && " · Fast 可能额外计费"}
+                          ? uiText("内置兼容档位")
+                          : uiText("兼容参数")}
+                      {hasSpeed && uiText(" · Fast 可能额外计费")}
                     </span>
                     {customized && resetOptions}
                   </div>
@@ -604,11 +618,15 @@ function QuickModelOptions({
             )}
             {loading && (
               <div className="modelQuickStatus" role="status">
-                {hasCapabilities ? "正在更新模型列表…" : "正在读取模型…"}
+                {hasCapabilities
+                  ? uiText("正在更新模型列表…")
+                  : uiText("正在读取模型…")}
               </div>
             )}
             {!loading && !catalog.models.length && !error && (
-              <div className="modelQuickStatus">暂未读取到可用模型。</div>
+              <div className="modelQuickStatus">
+                {uiText("暂未读取到可用模型。")}
+              </div>
             )}
             {error && (
               <div className="modelQuickError" role="alert">

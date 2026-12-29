@@ -1,3 +1,4 @@
+import { uiText } from "./language";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import {
   ChevronDown,
@@ -53,7 +54,7 @@ export function MessageSearch({
     { id, q: query },
     0,
   );
-  const group = "当前会话 · 从新到旧";
+  const group = uiText("当前会话 · 从新到旧");
   const options: Option[] = rows.map((match) => ({
     id: "message:" + match.id,
     label: [match.prefix, match.hit, match.suffix].join(""),
@@ -66,7 +67,7 @@ export function MessageSearch({
   if (error || more)
     options.push({
       id: error ? "retry" : "more",
-      label: error ? "重新加载匹配消息" : "更多匹配消息",
+      label: error ? uiText("重新加载匹配消息") : uiText("更多匹配消息"),
       icon: error ? Search : ChevronDown,
       run: error ? retry : load,
       group,
@@ -106,7 +107,7 @@ export function CommandMenu({
   function addChats(chats: Chat[]) {
     for (const chat of chats)
       options.push({
-        group: query ? "会话" : "最近会话",
+        group: query ? uiText("会话") : uiText("最近会话"),
         id: "chat:" + chat.id,
         label: chat.title,
         detail: chat.folderName || undefined,
@@ -119,19 +120,19 @@ export function CommandMenu({
     if (matchesCommand(query, command.label, command.keywords ?? ""))
       options.push({
         ...command,
-        group: "命令",
+        group: uiText("命令"),
         id: "command:" + command.label,
       });
   }
   if (query) {
     for (const folder of folders) {
-      const kind = folder.kind === "project" ? "项目" : "分组";
+      const kind = folder.kind === "project" ? uiText("项目") : uiText("分组");
       if (matchesCommand(query, folder.name, kind))
         options.push({
-          group: "项目与分组",
+          group: uiText("项目与分组"),
           id: "folder:" + folder.id,
           label: folder.name,
-          detail: "在" + kind + "中新建对话",
+          detail: uiText("在{0}中新建对话", kind),
           icon: FolderClosed,
           run: () => startChat(folder.id),
         });
@@ -140,9 +141,9 @@ export function CommandMenu({
   }
   if (error || (query && more))
     options.push({
-      group: query ? "会话" : "最近会话",
+      group: query ? uiText("会话") : uiText("最近会话"),
       id: error ? "retry" : "more",
-      label: error ? "重新加载会话" : "更多会话",
+      label: error ? uiText("重新加载会话") : uiText("更多会话"),
       icon: error ? Search : ChevronDown,
       run: load,
     });
@@ -173,7 +174,9 @@ function CommandPicker({
   const listId = useId();
   const list = useRef<HTMLDivElement>(null);
   const query = value.trim();
-  const label = find ? "在当前会话中查找" : "搜索会话、项目或命令";
+  const label = find
+    ? uiText("在当前会话中查找")
+    : uiText("搜索会话、项目或命令");
   // Track the option by ID so an async search cannot move a keyboard selection.
   const index = Math.max(
     0,
@@ -198,7 +201,7 @@ function CommandPicker({
 
   return (
     <Modal
-      title={find ? label : "搜索与命令"}
+      title={find ? label : uiText("搜索与命令")}
       className="commandMenu"
       close={close}
     >
@@ -240,7 +243,12 @@ function CommandPicker({
             }
           }}
         />
-        <button type="button" title="关闭" aria-label="关闭" onClick={close}>
+        <button
+          type="button"
+          title={uiText("关闭")}
+          aria-label={uiText("关闭")}
+          onClick={close}
+        >
           <X />
         </button>
       </div>
@@ -248,7 +256,7 @@ function CommandPicker({
         id={listId}
         ref={list}
         role="listbox"
-        aria-label="搜索结果"
+        aria-label={uiText("搜索结果")}
         className="commandList"
       >
         {options.map(
@@ -272,7 +280,7 @@ function CommandPicker({
               >
                 {match ? (
                   <>
-                    <small>{match.user ? "你" : "AI"}</small>
+                    <small>{match.user ? uiText("你") : "AI"}</small>
                     <span>
                       {match.prefix}
                       <mark>{match.hit}</mark>
@@ -294,19 +302,20 @@ function CommandPicker({
         {loading || error || !active ? (
           <div className="commandStatus" role="status">
             {find && !query
-              ? "输入文字，查找这段会话中的全部消息"
+              ? uiText("输入文字，查找这段会话中的全部消息")
               : loading
-                ? "正在搜索…"
+                ? uiText("正在搜索…")
                 : error
-                  ? "会话加载失败，请重试"
+                  ? uiText("会话加载失败，请重试")
                   : find
-                    ? "当前会话没有匹配的消息"
-                    : "没有匹配的会话、项目或命令"}
+                    ? uiText("当前会话没有匹配的消息")
+                    : uiText("没有匹配的会话、项目或命令")}
           </div>
         ) : null}
       </div>
       <div className="commandHints">
-        <kbd>↑ ↓</kbd> 选择 <kbd>Enter</kbd> 打开 <kbd>Esc</kbd> 关闭
+        <kbd>↑ ↓</kbd> {uiText("选择")} <kbd>Enter</kbd> {uiText("打开")}{" "}
+        <kbd>Esc</kbd> {uiText("关闭")}
       </div>
     </Modal>
   );

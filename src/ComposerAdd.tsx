@@ -1,3 +1,4 @@
+import { uiText } from "./language";
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -129,7 +130,7 @@ export function ComposerAdd({
         onClick={() => choose(action)}
       >
         <Icon aria-hidden="true" />
-        {name}
+        {uiText(name)}
         {next && <ChevronRight aria-hidden="true" />}
       </button>
     );
@@ -140,8 +141,8 @@ export function ComposerAdd({
         ref={trigger}
         type="button"
         className="composeAdd"
-        title="添加"
-        aria-label="添加"
+        title={uiText("添加")}
+        aria-label={uiText("添加")}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
@@ -173,7 +174,7 @@ export function ComposerAdd({
             ref={panel}
             id={menuId}
             role="menu"
-            aria-label="添加"
+            aria-label={uiText("添加")}
             className="composeAddMenu"
             style={position}
             onKeyDown={navigate}
@@ -183,32 +184,32 @@ export function ComposerAdd({
                 type="button"
                 role="menuitem"
                 className="composeBack"
-                aria-label="返回上一级"
+                aria-label={uiText("返回上一级")}
                 onClick={back}
               >
                 <ArrowLeft aria-hidden="true" />
-                {page === "more" ? "更多" : "文档模板"}
+                {page === "more" ? uiText("更多") : uiText("文档模板")}
               </button>
             )}
             {items.map(row)}
             {page === "more" &&
               browserAvailable &&
-              row(["browser", "内置浏览器", Globe])}
+              row(["browser", uiText("内置浏览器"), Globe])}
             {page === "more" &&
               project &&
-              row(["code", "代码工作区", FolderCode])}
+              row(["code", uiText("代码工作区"), FolderCode])}
             {page === "templates" && (
               <div
                 className="composeFormats"
                 role="group"
-                aria-label="文件格式"
+                aria-label={uiText("文件格式")}
               >
                 {formats.map((name, index) => (
                   <button
                     type="button"
                     role="menuitem"
                     key={name}
-                    aria-label={workflows[index + 4]}
+                    aria-label={uiText(workflows[index + 4])}
                     data-action={"workflow-" + (index + 4)}
                     onClick={() => choose("workflow-" + (index + 4))}
                   >

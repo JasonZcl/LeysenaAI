@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 export type GenerationOptions = {
   effortSource?: "catalog" | "fallback";
   defaultReasoningEffort?: string;
@@ -164,7 +165,7 @@ export function readModelCatalog(
         entries.get(key) !== current ||
         modelCatalogConnection(profile) !== connection
       )
-        throw Error("连接配置已变化，请重新读取模型。");
+        throw Error(uiText("连接配置已变化，请重新读取模型。"));
       current.value = value;
       current.at = Date.now();
       current.revision = revision;

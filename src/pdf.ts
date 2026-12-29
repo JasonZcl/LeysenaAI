@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 import { PDFDocument, PageSizes, rgb, type PDFPage } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 import { unwrap, divider, markdownTable, inline } from "./sheets.ts";
@@ -19,7 +20,7 @@ async function unpackFont(data: Uint8Array) {
   if (source.getUint32(0) !== 0x774f4646) return data;
   const n = source.getUint16(12),
     size = source.getUint32(16);
-  if (n > 256 || size > 16000000) throw Error("内置字体无效");
+  if (n > 256 || size > 16000000) throw Error(uiText("内置字体无效"));
   const bytes = new Uint8Array(size);
   const output = new DataView(bytes.buffer);
   const log = Math.floor(Math.log2(n));
@@ -46,7 +47,7 @@ async function unpackFont(data: Uint8Array) {
                 .pipeThrough(new DecompressionStream("deflate")),
             ).arrayBuffer(),
           );
-    if (table.byteLength !== len) throw Error("内置字体数据不完整");
+    if (table.byteLength !== len) throw Error(uiText("内置字体数据不完整"));
     output.setUint32(q, source.getUint32(p));
     output.setUint32(q + 4, source.getUint32(p + 16));
     output.setUint32(q + 8, offset);
@@ -68,7 +69,8 @@ export async function makePdf(body: string, fontData: Uint8Array) {
   let page: PDFPage = doc.addPage(PageSizes.A4),
     y = top;
   function next() {
-    if (doc.getPageCount() >= 600) throw Error("PDF 超过 600 页，请拆分后导出");
+    if (doc.getPageCount() >= 600)
+      throw Error(uiText("PDF 超过 600 页，请拆分后导出"));
     page = doc.addPage(PageSizes.A4);
     y = top;
   }
@@ -86,7 +88,11 @@ export async function makePdf(body: string, fontData: Uint8Array) {
         continue;
       }
       if (!supported.has(ch.codePointAt(0)!))
-        throw Error("内置字体缺少字符「" + ch + "」，请使用系统打印保存 PDF");
+        throw Error(
+          uiText("内置字体缺少字符「") +
+            ch +
+            uiText("」，请使用系统打印保存 PDF"),
+        );
       if (!widths.has(ch)) widths.set(ch, font.widthOfTextAtSize(ch, 1));
       const w = widths.get(ch)! * size;
       if (line && used + w > room - 0.6) {
@@ -136,7 +142,8 @@ export async function makePdf(body: string, fontData: Uint8Array) {
   }
   function table(rows: string[][]) {
     const n = rows.reduce((len, r) => Math.max(len, r.length), 0);
-    if (n > 256) throw Error("PDF 表格最多支持 256 列，请拆分或导出为 Excel");
+    if (n > 256)
+      throw Error(uiText("PDF 表格最多支持 256 列，请拆分或导出为 Excel"));
     // Repeat the first column when wide tables span more than one group.
     for (let offset = 1; offset < Math.max(n, 2); offset += 6) {
       const columns = [
@@ -175,7 +182,7 @@ export async function makePdf(body: string, fontData: Uint8Array) {
       const head = lines(rows[0]);
       const headHeight = count(head) * step + 2 * pad;
       if (headHeight > top - bottom - step - 2 * pad)
-        throw Error("PDF 表头过长，请缩短表头或使用系统打印");
+        throw Error(uiText("PDF 表头过长，请缩短表头或使用系统打印"));
       function paint(
         cells: string[][],
         start: number,
@@ -228,7 +235,7 @@ export async function makePdf(body: string, fontData: Uint8Array) {
             heading();
             fits = Math.floor((y - bottom - 2 * pad) / step);
           }
-          if (fits <= 0) throw Error("表头过长，请缩短后重试");
+          if (fits <= 0) throw Error(uiText("表头过长，请缩短后重试"));
           const amount = Math.min(len - start, fits);
           paint(cells, start, amount);
           start += amount;

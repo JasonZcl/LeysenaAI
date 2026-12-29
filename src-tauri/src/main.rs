@@ -6,6 +6,7 @@ mod agent_children;
 mod agent_protocol;
 mod appearance;
 mod auto_project;
+mod backup;
 mod browser;
 mod browser_pane;
 mod capabilities;
@@ -32,8 +33,10 @@ mod snippets;
 mod stock;
 mod store;
 mod summary_git;
+mod support;
 mod task_center;
 mod tool_providers;
+mod updates;
 mod usage_status;
 mod web_artifacts;
 mod web_tasks;
@@ -71,6 +74,9 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
         return Err("此窗口无权访问工作区".into());
     }
     if text(&a, "op") == "startupStatus" {
+        if let Some(failure) = app.try_state::<backup::StartupFailure>() {
+            return Ok(json!({"ready":false,"failed":true,"canReturn":failure.can_return()}));
+        }
         return Ok(json!({"ready": app.try_state::<Workspace>().is_some()}));
     }
     if text(&a, "op") == "appearance" {
@@ -79,6 +85,15 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
         return Ok(V::Null);
     }
     if app.try_state::<Workspace>().is_none() {
+        if text(&a, "op") == "returnToOriginal" {
+            let failure = app
+                .try_state::<backup::StartupFailure>()
+                .ok_or("工作区尚未就绪")?;
+            failure.return_to_original(a["confirmed"] == true)?;
+            #[cfg(not(feature = "smoke"))]
+            app.request_restart();
+            return Ok(V::Null);
+        }
         if text(&a, "op") == "closeStartup" {
             webview.window().close().map_err(err)?;
             return Ok(V::Null);
@@ -120,6 +135,24 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
             let key = format!("{}:{}", op, text(&a, "id"));
             *READ_COUNTS.lock().map_err(err)?.entry(key).or_default() += 1;
         }
+    }
+    if matches!(
+        text(&a, "op"),
+        "updateStatus" | "checkUpdate" | "downloadUpdate" | "installUpdate"
+    ) {
+        return updates::handle(&app, &a).await;
+    }
+    if matches!(
+        text(&a, "op"),
+        "workspaceCopies"
+            | "switchWorkspace"
+            | "backupWorkspace"
+            | "restoreWorkspace"
+            | "restartWorkspace"
+    ) {
+        return tauri::async_runtime::spawn_blocking(move || backup::handle(&app, &a))
+            .await
+            .map_err(err)?;
     }
     if matches!(text(&a, "op"), "signInChatGPT" | "cancelChatGPT") {
         let ws = app.state::<Workspace>();
@@ -226,6 +259,7 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
         "web"
             | "proxy"
             | "testProxy"
+            | "probeEndpoint"
             | "publicModels"
             | "catalog"
             | "testModel"
@@ -367,6 +401,8 @@ async fn action(webview: tauri::Webview, app: AppHandle, a: V) -> Result<V> {
               app.exit(0);
               Ok(V::Null)
             }
+            "supportReport"=>support::report(&db),
+            "clientStatus"=>support::client_status(&a),
             "summaryAttachments"=>chat_summary::attachments(&db,text(&a,"id")),
             "summaryActivity"=>chat_summary::activity(&db,text(&a,"id")),
             "summaryChatDiff"=>chat_summary::file_diff(&db,text(&a,"id"),text(&a,"path")),
@@ -548,6 +584,7 @@ fn main() {
         context
     };
     tauri::Builder::default()
+        .manage(updates::Updates::default())
         .manage(browser::dock::Dock::default())
         .manage(web_tasks::local::Imports::default())
         .manage(web_tasks::local::QuickResults::default())
@@ -594,9 +631,17 @@ fn main() {
                 // No workspace commands or scheduled jobs run without the lock.
                 return Ok(());
             }
-            let path = root.join("workspace.sqlite3");
-            let db = connect(&path)?;
-            store::setup(&db)?;
+            let opened = backup::Workspaces::load(root.clone()).and_then(|(copies, path)| {
+                let db = connect(&path)?;
+                store::setup(&db)?;
+                Ok((copies, path))
+            });
+            let Ok((copies, path)) = opened else {
+                app.manage(backup::StartupFailure::new(root, lock));
+                return Ok(());
+            };
+            copies.credentials();
+            app.manage(copies);
             let http = reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(18))
                 .redirect(reqwest::redirect::Policy::none())

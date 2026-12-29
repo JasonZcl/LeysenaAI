@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 export type UsageWindow = {
   minutes?: number;
   label?: string;
@@ -117,7 +118,7 @@ export function parseUsage(
         return email && email[0].toLowerCase() !== expected.toLowerCase();
       })
   )
-    throw Error("页面邮箱与绑定账号不符，请核对后重试");
+    throw Error(uiText("页面邮箱与绑定账号不符，请核对后重试"));
   const lines = input
     .replaceAll("％", "%")
     .split(/[\r\n]+/)

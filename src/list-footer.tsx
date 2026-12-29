@@ -1,3 +1,4 @@
+import { uiText } from "./language";
 export function ListFooter({
   label,
   hasRows,
@@ -16,7 +17,8 @@ export function ListFooter({
   if (loading)
     return (
       <small className="hint" role="status">
-        正在加载{hasRows ? "更多" : ""}
+        {uiText("正在加载")}
+        {hasRows ? uiText("更多") : ""}
         {label}…
       </small>
     );
@@ -24,16 +26,19 @@ export function ListFooter({
     return (
       <div className="row">
         <small className="danger" role="alert" title={error}>
-          {label}加载失败{hasRows ? "，已保留现有结果" : ""}
+          {label}
+          {uiText("加载失败")}
+          {hasRows ? uiText("，已保留现有结果") : ""}
         </small>
         <button type="button" className="outline" onClick={load}>
-          重新加载{label}
+          {uiText("重新加载")}
+          {label}
         </button>
       </div>
     );
   return more ? (
     <button type="button" onClick={load}>
-      加载更多
+      {uiText("加载更多")}
     </button>
   ) : null;
 }

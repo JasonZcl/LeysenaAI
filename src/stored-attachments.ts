@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 import type { Attachment, Picture } from "./core.ts";
 
 export type StoredAttachments = {
@@ -42,20 +43,20 @@ function decodeItems<T>(
 }
 
 export function storedFileLabel(raw: unknown): string {
-  if (typeof raw !== "string") return "附件";
+  if (typeof raw !== "string") return uiText("附件");
   try {
     const names: unknown = JSON.parse(raw);
-    if (!Array.isArray(names)) return "附件";
+    if (!Array.isArray(names)) return uiText("附件");
     return (
       names
         .filter(
           (name): name is string =>
             typeof name === "string" && name.trim().length > 0,
         )
-        .join(" · ") || "附件"
+        .join(" · ") || uiText("附件")
     );
   } catch {
-    return "附件";
+    return uiText("附件");
   }
 }
 
@@ -79,7 +80,8 @@ export function storedPictures(raw: unknown): DecodedItems<Picture> {
     )
       return null;
     return {
-      name: typeof name === "string" && name.trim() ? name : "未命名图片",
+      name:
+        typeof name === "string" && name.trim() ? name : uiText("未命名图片"),
       mediaType,
       data,
     };
@@ -92,7 +94,9 @@ export type GeneratedPicture = Picture & {
 
 // Generated pictures have a separate 20 MiB limit and can include WebP.
 // Match the signatures accepted by the backend without decoding the entire file.
-export function storedGeneratedPictures(raw: unknown): DecodedItems<GeneratedPicture> {
+export function storedGeneratedPictures(
+  raw: unknown,
+): DecodedItems<GeneratedPicture> {
   return decodeItems<GeneratedPicture>(raw, ({ name, mediaType, data }) => {
     const limit = 20 * 1024 * 1024;
     if (
@@ -125,7 +129,9 @@ export function storedGeneratedPictures(raw: unknown): DecodedItems<GeneratedPic
     else return null;
     return {
       name:
-        typeof name === "string" && name.trim() ? name : `LeysenaAI.${extension}`,
+        typeof name === "string" && name.trim()
+          ? name
+          : `LeysenaAI.${extension}`,
       mediaType,
       data,
       extension,
@@ -165,7 +171,9 @@ export function storedDownloads(
       !/^[A-Za-z0-9_-]+$/.test(file) ||
       (cached !== undefined && typeof cached !== "boolean") ||
       (origin !== undefined &&
-        (typeof origin !== "string" || !origin.trim() || source.id === undefined))
+        (typeof origin !== "string" ||
+          !origin.trim() ||
+          source.id === undefined))
     )
       return null;
     return {
@@ -199,14 +207,25 @@ export async function readAnalysisFile(
   if (!(await approveRemote()) || stopped()) return null;
   const remote = await download({ ...file.request, cached: false });
   if (stopped()) return null;
-  if (remote === null) throw Error("未能下载分析文件，请稍后重试。");
+  if (remote === null) throw Error(uiText("未能下载分析文件，请稍后重试。"));
   return remote;
 }
 
 // Keep direct exports and independent archives aligned with the native format list.
 const analysisFormats = new Set([
-  "md", "txt", "csv", "xlsx", "docx", "pptx", "png", "jpg", "webp",
-  "pdf", "json", "zip", "tsv",
+  "md",
+  "txt",
+  "csv",
+  "xlsx",
+  "docx",
+  "pptx",
+  "png",
+  "jpg",
+  "webp",
+  "pdf",
+  "json",
+  "zip",
+  "tsv",
 ]);
 
 export function analysisFileInfo(filename: string) {
@@ -216,8 +235,9 @@ export function analysisFileInfo(filename: string) {
   const safe = leaf
     .replace(/[\u0000-\u001f\u007f:*?"<>|]/g, "_")
     .replace(/[. ]+$/, "");
-  const zipName = Array.from(safe).slice(-140).join("") || "分析文件";
-  const name = (ext ? safe.replace(/\.[^.]+$/, "") : safe).trim() || "分析文件";
+  const zipName = Array.from(safe).slice(-140).join("") || uiText("分析文件");
+  const name =
+    (ext ? safe.replace(/\.[^.]+$/, "") : safe).trim() || uiText("分析文件");
   return {
     name,
     ext,

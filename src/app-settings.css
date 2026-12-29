@@ -33,6 +33,26 @@
   font-size: 13px;
   flex-shrink: 0;
 }
+@media (min-width: 851px) {
+  :lang(en).appSettings {
+    grid-template-columns: 210px minmax(0, 1fr);
+  }
+}
+:lang(en).appSettingsNav > button {
+  text-align: left;
+  white-space: normal;
+  line-height: 1.35;
+}
+:lang(en).appSettingsNav > button svg {
+  flex-shrink: 0;
+}
+:lang(en).appPreference {
+  flex-wrap: wrap;
+  gap: 12px;
+}
+:lang(en).appSettingsMain .tabs {
+  flex-wrap: wrap;
+}
 .appSettingsVersion {
   margin: auto 12px 0;
   padding-top: 24px;

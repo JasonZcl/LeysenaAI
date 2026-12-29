@@ -1,0 +1,239 @@
+.firstRun {
+  margin: 0 4px 22px;
+  color: var(--text);
+}
+.firstRunTop,
+.supportBox header,
+.workspaceList > div,
+.supportActions,
+.languageChoice,
+.firstRun ol,
+.firstRun li,
+.firstRunPrivacy,
+.supportBox h3,
+.connectionHealth dl div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.firstRunTop strong {
+  font-size: 16px;
+}
+.firstRun h2 {
+  margin: 18px 0 6px;
+  font-size: 24px;
+  letter-spacing: -0.4px;
+}
+.firstRun p,
+.supportStack p,
+.connectionHealth p,
+.workspaceList small {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.firstRun ol {
+  padding: 0;
+  margin: 18px 0;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.firstRun li {
+  font-size: 12px;
+  color: var(--muted);
+  gap: 6px;
+  font-weight: 550;
+}
+.firstRun li[aria-current] {
+  color: var(--accent);
+}
+.firstRun li + li:before {
+  content: "";
+  width: 28px;
+  margin-right: 10px;
+  height: 1px;
+  background: var(--line);
+}
+.firstRunPrivacy {
+  align-items: flex-start;
+}
+.firstRunPrivacy svg {
+  margin-top: 2px;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.languageChoice {
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--shade);
+  gap: 2px;
+  flex-shrink: 0;
+}
+.languageChoice button {
+  padding: 6px 11px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.languageChoice button[aria-pressed="true"] {
+  background: var(--paper);
+  box-shadow: var(--shadow);
+  color: var(--accent);
+  font-weight: 600;
+}
+.supportActions {
+  flex-wrap: wrap;
+  margin-top: 13px;
+}
+.supportActions button,
+.supportBox select,
+.connectionHealth button,
+.workspaceList button,
+.updateAvailable {
+  font-size: 12px;
+}
+.supportStack {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+}
+.supportStack h3,
+.supportArticle h3 {
+  font-size: 14px;
+}
+.supportBox,
+.supportArticle {
+  min-width: 0;
+}
+.supportBox {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 18px;
+  background: var(--paper);
+}
+.supportStack p {
+  margin-top: 7px;
+}
+.supportBox header,
+.workspaceList > div {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+.supportBox header select {
+  width: auto;
+  max-width: 100%;
+}
+.supportBox summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 550;
+}
+.supportBox details,
+.workspaceList > div {
+  margin-top: 14px;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+.workspaceList > div {
+  font-size: 13px;
+}
+.workspaceList small {
+  display: block;
+}
+.updateAvailable,
+.workspaceList strong {
+  color: var(--accent);
+}
+.updateStatus:not(:empty),
+.connectionHealth [role="status"] {
+  color: var(--accent);
+  font-size: 13px;
+  margin-top: 10px;
+}
+.supportBox code,
+.connectionHealth code,
+.reportPreview {
+  display: block;
+  border-radius: 9px;
+  font:
+    12px/1.65 Consolas,
+    monospace;
+  background: var(--shade);
+  padding: 12px;
+  margin: 10px 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.connectionHealth {
+  margin: 14px 0;
+  min-width: 0;
+}
+.connectionHealth .healthDisclosure {
+  width: 100%;
+  padding: 9px 12px;
+  color: var(--accent);
+  border-radius: 10px;
+  background: var(--shade);
+  text-align: left;
+}
+.healthDisclosure[aria-expanded="true"] svg:last-child {
+  transform: rotate(180deg);
+}
+.connectionHealth section {
+  margin: 0 2px;
+}
+.connectionHealth p {
+  margin: 10px 0;
+  font-size: 12px;
+}
+.connectionHealth [role="alert"] {
+  color: var(--danger);
+}
+.connectionHealth dl {
+  margin: 8px 0 16px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(225px, 100%), 1fr));
+  column-gap: 18px;
+}
+.connectionHealth dl div {
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  padding: 7px 0;
+}
+.connectionHealth dd {
+  margin: 0;
+  text-align: right;
+  color: var(--muted);
+}
+.connectionHealth [data-support="adapter"] dd,
+.connectionHealth [data-support="local"] dd {
+  color: var(--accent);
+}
+@media (max-width: 930px) {
+  .supportActions {
+    gap: 6px;
+  }
+  .firstRunTop {
+    flex-wrap: wrap;
+  }
+  .firstRun ol {
+    gap: 10px;
+  }
+  .firstRun li + li:before {
+    display: none;
+  }
+  .appPreference:has(.languageChoice) {
+    flex-wrap: wrap;
+  }
+}
+@media (max-height: 700px) {
+  .firstRun h2 {
+    margin-top: 10px;
+    font-size: 20px;
+  }
+  .firstRun ol {
+    margin: 9px 0;
+  }
+}

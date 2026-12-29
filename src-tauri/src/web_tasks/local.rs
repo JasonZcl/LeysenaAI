@@ -28,6 +28,19 @@ const CANCELLED: &str = "已停止导入网页";
 // interrupt a new request for the same chat message.
 #[derive(Default)]
 pub(crate) struct Imports(Mutex<HashMap<i64, Running>>);
+pub(crate) fn has_imports(app: &AppHandle) -> Result<bool> {
+    Ok(!app.state::<Imports>().0.lock().map_err(err)?.is_empty())
+}
+// Keep the idle check and the snapshot under one guard. A new export must
+// never publish files between the database snapshot and the file copy.
+pub(crate) fn while_idle<T>(app: &AppHandle, action: impl FnOnce() -> Result<T>) -> Result<T> {
+    let state = app.state::<Imports>();
+    let jobs = state.0.lock().map_err(err)?;
+    if !jobs.is_empty() {
+        return Err("请先等待任务和网页导出结束".into());
+    }
+    action()
+}
 struct Running {
     id: String,
     stop: CancellationToken,

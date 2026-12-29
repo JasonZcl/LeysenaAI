@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 export type SubagentState =
   | "queued"
   | "running"
@@ -51,7 +52,7 @@ export function subagents(value: unknown): Subagent[] {
         {
           id,
           mid: count(row.mid),
-          name: text(row.name) || `子智能体 ${id}`,
+          name: text(row.name) || uiText("子智能体 {0}", id),
           task: text(row.task),
           state,
           steps: count(row.steps),
@@ -77,14 +78,14 @@ export function subagentStatus(
       ? "paused"
       : child.state;
   const labels = {
-    queued: "排队中",
-    running: "运行中",
-    paused: "已暂停",
-    done: "已完成",
-    failed: "失败",
-    stopped: "已停止",
-    interrupted: "已中断",
-    unknown: "状态未知",
+    queued: uiText("排队中"),
+    running: uiText("运行中"),
+    paused: uiText("已暂停"),
+    done: uiText("已完成"),
+    failed: uiText("失败"),
+    stopped: uiText("已停止"),
+    interrupted: uiText("已中断"),
+    unknown: uiText("状态未知"),
   };
   return { state, label: labels[state] } as const;
 }
@@ -136,16 +137,16 @@ export function subagentDisplayOrder(children: readonly Subagent[]) {
 
 export function subagentResultPlaceholder(state: SubagentState) {
   return state === "queued"
-    ? "排队中，尚未开始。"
+    ? uiText("排队中，尚未开始。")
     : state === "running"
-      ? "尚未返回结果。"
+      ? uiText("尚未返回结果。")
       : state === "stopped"
-        ? "已停止，未返回结果。"
+        ? uiText("已停止，未返回结果。")
         : state === "failed"
-          ? "执行失败，未返回结果。"
+          ? uiText("执行失败，未返回结果。")
           : state === "interrupted"
-            ? "执行中断，未返回结果。"
-            : "未保存结果文本。";
+            ? uiText("执行中断，未返回结果。")
+            : uiText("未保存结果文本。");
 }
 
 export function parseSubagentConcurrency(
@@ -160,7 +161,7 @@ export function parseSubagentConcurrency(
     value < 0 ||
     value > 2147483647
   )
-    return { error: "请输入 1～2147483647 的整数，或清空使用自动。" };
+    return { error: uiText("请输入 1～2147483647 的整数，或清空使用自动。") };
   return { value };
 }
 
@@ -180,7 +181,10 @@ export function delegateTasks(input: unknown) {
     const task = record(item);
     if (typeof task.task !== "string") return [];
     return [
-      { name: text(task.name) || `子任务 ${index + 1}`, task: task.task },
+      {
+        name: text(task.name) || uiText("子任务 {0}", index + 1),
+        task: task.task,
+      },
     ];
   });
 }

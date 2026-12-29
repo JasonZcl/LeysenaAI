@@ -1,3 +1,4 @@
+import { uiText } from "./language.ts";
 import type { Profile } from "./core";
 import directory from "../src-tauri/tool-providers.json" with { type: "json" };
 
@@ -59,7 +60,7 @@ export function toolRestriction(
     return "";
   const vendor = toolVendor(p.url);
   if (p.protocol === "acp")
-    return "客户端账号不能直接提供远程工具，请另选 API 连接";
+    return uiText("客户端账号不能直接提供远程工具，请另选 API 连接");
   if (
     (p.member || p.memberToolsOnly) &&
     !(
@@ -69,25 +70,27 @@ export function toolRestriction(
       primary.model === p.model
     )
   )
-    return "会员仅支持当前连接单独搜索，请另选 API 连接";
+    return uiText("会员仅支持当前连接单独搜索，请另选 API 连接");
   if (tool === "voice" && vendor !== "openai")
-    return "实时语音需要 OpenAI 官方 API";
+    return uiText("实时语音需要 OpenAI 官方 API");
   if (
     tool === "image" &&
     vendor &&
     !Object.hasOwn(directory.imageModels, vendor)
   )
-    return "此连接没有直接绘图接口，请另选绘图 API";
+    return uiText("此连接没有直接绘图接口，请另选绘图 API");
   if ((tool === "compute" || tool === "auto") && !nativeCompute(p)) {
     return tool === "compute"
-      ? "此连接或型号不支持云端计算，请在工具与权限中绑定数据分析 API"
-      : "此连接不能同时声明搜索和计算，请将智能工具设为跟随聊天并分别绑定所需服务";
+      ? uiText("此连接或型号不支持云端计算，请在工具与权限中绑定数据分析 API")
+      : uiText(
+          "此连接不能同时声明搜索和计算，请将智能工具设为跟随聊天并分别绑定所需服务",
+        );
   }
   return "";
 }
 
 export function referenceRestriction(p: Service, count: number) {
-  if (count > 4) return "单轮最多使用四张参考图";
+  if (count > 4) return uiText("单轮最多使用四张参考图");
   const all: Record<
     string,
     Record<string, { min: number; max: number }>
@@ -95,11 +98,12 @@ export function referenceRestriction(p: Service, count: number) {
   const rules = all[toolVendor(p.url)];
   const rule = rules?.[p.model] ?? rules?.["*"];
   if (!rule) return "";
-  if (count < rule.min) return p.model + " 至少需要 " + rule.min + " 张参考图";
+  if (count < rule.min)
+    return p.model + uiText(" 至少需要 ") + rule.min + uiText(" 张参考图");
   if (count > rule.max)
     return rule.max
-      ? p.model + " 最多接受 " + rule.max + " 张参考图"
-      : p.model + " 仅支持文生图，请为编辑另选绘图服务或型号";
+      ? p.model + uiText(" 最多接受 ") + rule.max + uiText(" 张参考图")
+      : p.model + uiText(" 仅支持文生图，请为编辑另选绘图服务或型号");
   return "";
 }
 
@@ -111,9 +115,9 @@ export function plannedSearchRestriction(
   job: { fixedModel?: string; service?: string; service_model?: string },
   settings: { searchService?: string; searchModel?: string },
 ) {
-  if (!main || !target) return "请重新选择计划的模型和搜索连接";
+  if (!main || !target) return uiText("请重新选择计划的模型和搜索连接");
   if (main.protocol === "acp")
-    return "客户端账号不支持定时任务，请选择其他主连接";
+    return uiText("客户端账号不支持定时任务，请选择其他主连接");
   const model = job.fixedModel?.trim() || main.model;
   const route =
     !job.service || job.service === settings.searchService
@@ -153,7 +157,7 @@ export function toolBindingOption(p: Service, tool: string, override = "") {
   const disabled = !!toolRestriction({ ...p, model: "" }, tool);
   return {
     disabled,
-    reason: disabled ? reason : "请填写支持云端计算的模型 ID",
+    reason: disabled ? reason : uiText("请填写支持云端计算的模型 ID"),
     model,
   };
 }
