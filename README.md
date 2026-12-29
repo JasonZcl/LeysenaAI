@@ -16,7 +16,7 @@
 
 Windows 优先使用原生客户端，也可识别 Codex、[Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/quickstart/) 和 [Kimi Code](https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/guides/getting-started.md) 的全局 npm 安装。后两者使用 npm 安装时需要能找到对应版本的 Node.js。应用直接把已知入口文件交给 Node.js，无需执行 `.cmd` 或 `.ps1` 启动脚本。标题栏跟随应用的深色和浅色外观切换。
 
-1. 在 Apple Silicon Mac 上打开本机生成的 `release/LeysenaAI.app`，或先解压同目录的 `LeysenaAI-macOS-arm64.zip`。此预览包采用本机临时签名，未公证。在 Windows x64 上双击项目目录下的 `release/LeysenaAI.exe`。若尚未生成，在仓库根目录用 PowerShell 运行 `.\Publish-LeysenaAI.ps1`。当前为未签名的预览构建，电脑需有 Microsoft Edge WebView2 运行时。
+1. 在 Windows x64 上双击 `release/LeysenaAI_0.5.0_x64-setup.exe`，按向导安装后从开始菜单启动。若尚未生成安装包，在仓库根目录用 PowerShell 运行 `.\Publish-LeysenaAI.ps1`。当前为未签名的预览构建，电脑需有 Microsoft Edge WebView2 运行时。在 Apple Silicon Mac 上打开本机生成的 `release/LeysenaAI.app`，或先解压同目录的 `LeysenaAI-macOS-arm64.zip`。Mac 预览包采用本机临时签名，未公证。
 2. 打开左下角的 **设置 → 模型连接 → 添加连接**，先选模型服务商，再选 **账号登录** 或 **API 密钥**。用 ChatGPT 时选 **OpenAI → 账号登录 → ChatGPT → 使用 ChatGPT 登录**，在浏览器授权。已有连接可从左侧选择。新增连接和切换授权来源均不会转移原密钥。
 3. 直接输入任务，按 Enter 发送，Shift+Enter 换行。尚未配置连接时，点击发送会打开模型连接页并保留草稿。点击左下角的 **＋** 可添加文件、引用资料库、联网搜索或绘图。**＋ → 更多** 里有文档模板、数据分析、读取网页和智能工具。点击模型名可切换模型、思考强度和速度，按会话保存。API 和本地连接还可以手填模型 ID。生成期间可停止接收，服务商仍有可能计费。
 4. 需要迁移数据时，先退出旧应用，点击 **设置 → 数据管理 → 导入旧版数据**，选择原工作区根目录。默认位置为 `%LOCALAPPDATA%\LeysenaAI`。自行指定过 `LEYSENAAI_DATA_DIR` 时选择该目录。工程源代码目录与工作区分开。
@@ -327,8 +327,7 @@ ChatGPT 会员通道和 Responses API 会核对流式内容与最终回复，补
 | --- | --- |
 | 开发模式启动桌面窗口 | `npm start` |
 | 只检查前端类型 | `npm run check` |
-| 构建前端和桌面程序 | `npm run build:desktop` |
-| 在 Windows 将应用发布到项目内的 `release` 目录 | `.\Publish-LeysenaAI.ps1` |
+| 在 Windows 生成安装包并将其放入 `release` | `.\Publish-LeysenaAI.ps1` |
 | 运行额度、办公、指令等离线测试 | `npm run test:unit` |
 | 模型适配器、协议参数和计划保存回归（仅本机模拟） | `npm run test:providers` |
 | 桌面回归测试（构建测试版并依次运行 21 组场景） | `npm run test:chat` |
@@ -336,7 +335,6 @@ ChatGPT 会员通道和 Responses API 会核对流式内容与最终回复，补
 | 额外在隔离桌面测试版内逐页检查合成画布 | `npm run test:canvas` |
 | 仅探测 14 个公开 HTTPS 预设地址，需联网 | `npm run check:public` |
 | 构建双语离线官网、帮助、隐私和兼容性页面 | `npm run build:site` |
-| Windows 本地生成安装包后组装邀请分发包 | `npm run package` 然后 `npm run pack:pilot` |
 | 自动生成并验证 1,000 个会话、40,000 条消息及 200 份文档的迁移 | `npm run test:migration` |
 | 运行发布配置的 Rust 测试 | `npm run test:release` |
 
@@ -355,7 +353,7 @@ npm start
 
 Windows x64 在 Windows 上运行 `npm run tauri -- build --bundles nsis`。macOS 在 Mac 上运行 `npm run tauri -- build --bundles app,dmg`。默认使用本机架构。安装包位于 `src-tauri/target/release/bundle`。正式分发前，需要完成对应平台签名、macOS 公证和真机测试。仓库带有可手动触发的双平台构建工作流。
 
-Windows 上的 `npm run package` 和 `npm run tauri -- build --bundles nsis` 使用 [Tauri 的 `--no-binary-patching` 选项](https://v2.tauri.app/reference/cli/) 保留原始程序，避免打包时反复改写正在被占用的文件。当前 Windows 仅提供 NSIS 安装包，未使用按安装包类型区分的更新功能。如增加其他安装格式或接入对应的更新功能，请重新核对这一选项。
+Windows 默认使用 `.\Publish-LeysenaAI.ps1`。脚本运行 `npm run package`，只将当前版本、架构对应的 NSIS 安装包复制到 `release`。例如 `release/LeysenaAI_0.5.0_x64-setup.exe`。编译和测试用的程序留在构建目录。打包使用 [Tauri 的 `--no-binary-patching` 选项](https://v2.tauri.app/reference/cli/)，避免反复改写正在被占用的文件。
 
 若已编译成功且在生成 NSIS 安装包时遇到 `os error 32`，脚本等待 1.5 秒，用已编译的程序重试一次打包。重试失败仍会返回错误。编译失败和其他参数组合不会触发重试。
 
